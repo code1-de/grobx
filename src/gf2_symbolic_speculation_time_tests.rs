@@ -119,11 +119,12 @@ fn calls_return_what_they_return_without_the_window() {
         texts.extend(systems_on(n));
     }
     for (name, text) in &texts {
-        assert_eq!(checked(text).certified, Some(true), "{name}: certified");
+        // `checked` returns only an outcome the exact checker certified.
+        checked(text);
         for order in [MonomialOrder::Grevlex, MonomialOrder::Lex] {
             for signatures in [false, true] {
                 let mut params = reported(order.clone());
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 if built(&params).is_err() {
                     continue;
                 }

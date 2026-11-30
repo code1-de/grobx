@@ -518,7 +518,7 @@ fn the_append_writes_in_place() {
                 spent = b.spent()
             );
             let step = crt.step(p, 1);
-            crt.push(step);
+            crt.push(step).expect("no ceiling refuses a test's room");
             images.push((p, coefs));
             let m = crt.modulus();
             assert_eq!(part.len(), n);

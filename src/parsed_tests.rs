@@ -14,7 +14,6 @@ use std::fmt::Write;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
-use crate::Error;
 use crate::budget::Budget;
 use crate::field::{Field, Gf31, Gf31Pair, Gf64, Gf64Pair};
 use crate::module::Rank1;
@@ -25,6 +24,7 @@ use crate::shared_tests::{LEARN0, LEARN1, P, P31, P61, REPLAY0, REPLAY1};
 use crate::systems::Rng;
 use crate::table::Table;
 use crate::text::{Header, Unread};
+use crate::{BadGenerator, Error, Place};
 
 /// A table of the format `M` for n variables.
 pub(crate) fn table<M: Format>(n: usize) -> Table<M> {
@@ -307,39 +307,59 @@ fn error<F: Field>(field: &F, text: &str) -> Error {
     }
 }
 
+/// `Error::NoInverse` in the generator `index`, written `generator`.
+fn no_inverse(index: usize, generator: &str) -> Error {
+    Error::NoInverse {
+        at: BadGenerator::new(index, generator),
+    }
+}
+
+/// `Error::Overflow` in the generator `index`, written `generator`.
+fn overflow(index: usize, generator: &str) -> Error {
+    Error::Overflow {
+        at: Some(BadGenerator::new(index, generator)),
+    }
+}
+
 /// Test 2, run-generators-time.3: each text gives the error of its first
 /// break in the text's order, a denominator 0 mod p before a break of the
 /// grammar among them.
 #[test]
 fn errors_in_the_reader_order() {
     let f = Gf31::prime(P);
-    // Line 3 x+y, 4 x-y, 5 the denominator 65521, 6 y, 7 the syntax error.
+    // 0 x+y, 1 x-y, 2 the denominator 65521, 3 y, 4 the syntax error.
     let text = "x,y\n0\nx+y,\nx-y,\n1/65521*x,\ny,\nx+*y\n";
-    assert_eq!(error(&f, text), Error::NoInverse { line: 5 });
-    // The syntax error at line 4, before the denominator at line 6.
+    assert_eq!(error(&f, text), no_inverse(2, "1/65521*x"));
+    // The syntax error in generator 1, before the denominator in 3.
     let text = "x,y\n0\nx+y,\nx+*y,\ny,\n1/65521*x\n";
-    assert!(
-        matches!(error(&f, text), Error::Syntax { line: 4, .. }),
-        "{text}"
+    assert_eq!(
+        error(&f, text),
+        Error::Syntax {
+            place: Place::Generator(BadGenerator::new(1, "x+*y")),
+            expected: "a term",
+        }
     );
     // A denominator 0 mod p before an unknown variable in one term.
     let text = "x,y\n0\nx+y,\n1/65521*x*q\n";
-    assert_eq!(error(&f, text), Error::NoInverse { line: 4 });
+    assert_eq!(error(&f, text), no_inverse(1, "1/65521*x*q"));
     // The unknown variable before the denominator in one term.
     let text = "x,y\n0\nx+y,\nq*1/65521*x\n";
-    assert!(
-        matches!(error(&f, text), Error::UnknownVariable { line: 4, ref name } if name == "q"),
-        "{text}"
+    assert_eq!(
+        error(&f, text),
+        Error::UnknownVariable {
+            at: BadGenerator::new(1, "q*1/65521*x"),
+            name: "q".to_string(),
+        }
     );
-    // A denominator 65521 written over two lines: the denominator's line.
+    // A denominator 65521 written over two lines: the string on one.
     let text = "x,y\n0\nx+y,\n3\n/\n65521*x\n";
-    assert_eq!(error(&f, text), Error::NoInverse { line: 6 });
-    // A degree of 200 at line 5: past Dense8, within Dense16.
+    assert_eq!(error(&f, text), no_inverse(1, "3 / 65521*x"));
+    // A degree of 200 in generator 2: past Dense8, within Dense16.
     let text = "x,y\n0\nx+y,\ny^2,\nx^150*y^50+1\n";
     let header = Header::read(text, &mut Budget::unbounded()).unwrap();
     let mut t8: Table<Dense8> = table(2);
     let e = generators(&header, &f, &mut t8, &Grevlex).unwrap_err();
-    assert_eq!(e, Error::Overflow { line: Some(5) });
+    assert_eq!(e, overflow(2, "x^150*y^50+1"));
     let mut t16: Table<Dense16> = table(2);
     assert_eq!(
         generators(&header, &f, &mut t16, &Grevlex).unwrap().len(),
@@ -349,24 +369,24 @@ fn errors_in_the_reader_order() {
     let text = format!("x,y\n0\nx+y,\nx-1/{LEARN0}*y\n");
     assert_eq!(
         error(&Gf31Pair::primes(LEARN0, LEARN1), &text),
-        Error::NoInverse { line: 4 }
+        no_inverse(1, &format!("x-1/{LEARN0}*y"))
     );
     // A degree past Dense32, whose monomial the parse numbers none,
     // before and after a denominator 0 mod p, and written twice.
     let text = "x,y\n0\nx+y,\nx^2147483648*y+1/65521\n";
-    assert_eq!(error(&f, text), Error::Overflow { line: Some(4) });
+    assert_eq!(error(&f, text), overflow(1, "x^2147483648*y+1/65521"));
     let text = "x,y\n0\nx+y,\n1/65521*x^2147483648*y\n";
-    assert_eq!(error(&f, text), Error::NoInverse { line: 4 });
+    assert_eq!(error(&f, text), no_inverse(1, "1/65521*x^2147483648*y"));
     let text = "x,y\n0\nx+y,\nx^99999999999999999999999,\nx^99999999999999999999999\n";
-    assert_eq!(error(&f, text), Error::Overflow { line: Some(4) });
+    assert_eq!(error(&f, text), overflow(1, "x^99999999999999999999999"));
     // A denominator 0 mod p after a term past Dense8, in Dense8: the
-    // overflow comes first, at its term's line.
+    // overflow comes first, in its term's generator.
     let text = "x,y\n0\nx^200,\n1/65521*y\n";
     let header = Header::read(text, &mut Budget::unbounded()).unwrap();
     let mut t8: Table<Dense8> = table(2);
     assert_eq!(
         generators(&header, &f, &mut t8, &Grevlex).unwrap_err(),
-        Error::Overflow { line: Some(3) }
+        overflow(0, "x^200")
     );
 }
 
@@ -439,7 +459,7 @@ fn one_header_many_fields() {
     let mut t8: Table<Dense8> = table(2);
     assert_eq!(
         generators(&header, &f, &mut t8, &Grevlex).unwrap_err(),
-        Error::Overflow { line: Some(3) }
+        overflow(0, "x^100*y^100+3*x")
     );
     let mut t16: Table<Dense16> = table(2);
     same(

@@ -21,11 +21,11 @@ fn systems(p: u64, variables: std::ops::RangeInclusive<usize>) -> Vec<(String, S
 /// none and a basis, the second the same outcome and a report.
 fn both(case: &str, text: &str) -> (grobx::Outcome, Vec<Line>) {
     let p = params(0x2e9);
-    let off = grobx::groebner(text, &p).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+    let off =
+        grobx::groebner(text, &p).unwrap_or_else(|e| panic!("{case}: failed or stopped: {e:?}"));
     assert_eq!(off.report, None, "{case}");
-    assert!(off.basis.is_some(), "{case}: stopped");
     let mut on = p.clone();
-    on.report = true;
+    on.options.report = true;
     let on = grobx::groebner(text, &on).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     assert_eq!(
         without_report(&on),

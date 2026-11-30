@@ -9,13 +9,12 @@ use crate::common::sources::{literals, stale_skip_notes, workspace_sources};
 
 /// Each file of the checker with the literals `checker-literals` names, as
 /// its code wrote them.
-const LITERALS: [(&str, &[&str]); 3] = [
+const LITERALS: [(&str, &[&str]); 2] = [
     (
-        "checker/src/divisors.rs",
+        "src/checker/divisors.rs",
         &["2 * self.values.len() > self.slots.len()", "h >> 32"],
     ),
-    ("checker/src/cheap.rs", &["vec![false; 1 << 16]"]),
-    ("checker/src/parse.rs", &["(1 << 31) - 1"]),
+    ("src/checker/cheap.rs", &["vec![false; 1 << 16]"]),
 ];
 
 // hygiene.4 design-checked -- the skip-note scan and the copy scan run as tests of grobx's suite beside the rule scans, over `workspace_sources`, not as a script outside the test command (not measured)

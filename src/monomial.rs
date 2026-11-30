@@ -201,7 +201,7 @@ pub trait Format: Copy + Debug + Send + Sync + 'static {
     /// `out`, whatever their sum: a bound for `divides`, or exponents of no
     /// table that an order compares; not a monomial of the table.
     fn pack(&self, exponents: &[u32], out: &mut [Self::Word]);
-    // many-variables-time.3 cited-checked:roune-2012 §C.3.2 -- 64-bit divmasks have been slower in their experiments, the increased hit rate not making up for the extra overhead of dealing with more bits
+    // many-variables-time.3 cited-checked: roune-2012 §C.3.2 -- 64-bit divmasks have been slower in their experiments, the increased hit rate not making up for the extra overhead of dealing with more bits
     /// The divisor mask: a | b implies mask(a) & !mask(b) == 0. A variable
     /// of a sets a bit of mask(a), so masks that share no bit belong to
     /// monomials that share no variable. Each bit is set where an exponent
@@ -277,7 +277,7 @@ impl Exponent for u32 {
 }
 
 // f4-gfp.11 design-checked -- a monomial is a dense vector of fixed-width exponents, one for every variable, with its total degree beside it, not Groebner.jl's packed exponents, which hold at most 31 variables and degree 127 (log 0013-1)
-// monomial-time.1 cited-checked:bachmann-1998 §3, attributes parts of it to PoSSo 1995 [14] -- monomial operations are performed on machine words instead of directly on exponents, which sped up the computations by 1.1 to 1.7 with exponents of 16 bits and by 1.2 to 2.0 with exponents of 8 bits (Table 1)
+// monomial-time.1 cited-checked: bachmann-1998 §3, attributes parts of it to PoSSo 1995 [14] -- monomial operations are performed on machine words instead of directly on exponents, which sped up the computations by 1.1 to 1.7 with exponents of 16 bits and by 1.2 to 2.0 with exponents of 8 bits (Table 1)
 /// One lane of type `W` per variable, packed into 64-bit words, the total
 /// degree beside it. The exponent of variable i is lane i mod L of word
 /// ⌊i/L⌋, L = 64 / `W::BITS` lanes, the low lanes first.
@@ -292,7 +292,7 @@ pub struct Dense<W> {
     word: PhantomData<W>,
 }
 
-// monomial-formats.1 cited-checked:bachmann-1998 §3 -- ideally switch dynamically from one exponent size to the next larger one whenever it becomes necessary; the more exponents per machine word, the faster, `char` exponents at most 127; monagan-2007 §4.2, Table 3 -- 1, 2, 4, and 8 exponents per 64-bit word, 16-bit exponents place only modest restrictions on the total degree
+// monomial-formats.1 cited-checked: bachmann-1998 §3 -- ideally switch dynamically from one exponent size to the next larger one whenever it becomes necessary; the more exponents per machine word, the faster, `char` exponents at most 127; monagan-2007 §4.2, Table 3 -- 1, 2, 4, and 8 exponents per 64-bit word, 16-bit exponents place only modest restrictions on the total degree
 // gf2-monomial-time.1 cited-checked: bachmann-1998 §3 -- the more exponents are encoded into one machine word, the faster the computation, as one operation handles more exponents and less memory is used, and the smaller the bound on a single exponent; monagan-2014 §2 -- b = ⌊64/(n+1)⌋ bits for each exponent and for the total degree, as few as 2, and a product computed with no overflow detection where its degree lies below 2^b
 /// Lanes of 4 bits, total degree at most 7.
 pub type Dense4 = Dense<U4>;
@@ -375,7 +375,7 @@ impl<W: Exponent> Dense<W> {
         (h >> (W::BITS - 1)).wrapping_mul(Self::LANE)
     }
 
-    // monomial-time.8 practice-checked:SWAR -- lcm and the S-pair's signature take each lane's maximum or minimum from the top bits of (a | HIGH) − b, word by word, not exponent by exponent
+    // monomial-time.8 practice-checked: SWAR -- lcm and the S-pair's signature take each lane's maximum or minimum from the top bits of (a | HIGH) − b, word by word, not exponent by exponent
     #[inline(always)]
     fn max(a: u64, b: u64) -> u64 {
         let m = Self::widen(Self::ge(a, b));
@@ -388,7 +388,7 @@ impl<W: Exponent> Dense<W> {
         (b & m) | (a & !m)
     }
 
-    // monomial-time.10 practice-checked:SWAR -- whether two monomials share a variable is read from the top bits of a + (HIGH − ONES), which mark each nonzero lane, not exponent by exponent
+    // monomial-time.10 practice-checked: SWAR -- whether two monomials share a variable is read from the top bits of a + (HIGH − ONES), which mark each nonzero lane, not exponent by exponent
     /// The top bit set in each nonzero lane. A lane computes
     /// `a_i` + 2^(B−1) − 1 < 2^B, with no carry.
     #[inline(always)]
@@ -396,7 +396,7 @@ impl<W: Exponent> Dense<W> {
         (a + (Self::HIGH - Self::ONES)) & Self::HIGH
     }
 
-    // monomial-time.9 practice-checked:SWAR -- the degree of a monomial built on words is the sum of its lanes, taken a word at a time, not lane by lane through `exponent`
+    // monomial-time.9 practice-checked: SWAR -- the degree of a monomial built on words is the sum of its lanes, taken a word at a time, not lane by lane through `exponent`
     // pair-update-rest-time.2 practice-checked: SWAR lane sum by one multiplication (popcount's last step) -- the lanes of 8 and 16 bits are summed by one multiplication by ONES, the sum read off the word's top lane, not folded in pairs; 32-bit lanes keep the one fold
     // gf2-monomial-time.4 design-checked -- the lanes of 4 bits are summed by the same multiplication, a word's sum at most 14 below 2^4, not folded into bytes before it (log 0136-1, 0136-2)
     /// The sum of the lanes, which lies below 2^B: a monomial of the format
@@ -405,7 +405,7 @@ impl<W: Exponent> Dense<W> {
     /// times `ONES` holds in its top lane the sum of every lane, with no
     /// carry between the lanes while every partial sum lies below 2^B. The
     /// test profile checks the sum against the fold. Two 32-bit lanes are
-    /// summed by one fold, since their sum may pass 2^32.
+    /// summed by one fold (pair-update-rest-time.2).
     #[inline(always)]
     fn lane_sum(w: u64) -> u64 {
         if W::BITS == u32::BITS {
@@ -515,7 +515,7 @@ impl<W: Exponent> Dense<W> {
 
 impl<W: Exponent> Format for Dense<W> {
     type Word = u64;
-    // f4-gfp.12 cited-checked:bachmann-1998 §2.2 -- bounds on the exponents can be checked by degree bound checks, which makes exponent checks in the monomial operations unnecessary
+    // f4-gfp.12 cited-checked: bachmann-1998 §2.2 -- bounds on the exponents can be checked by degree bound checks, which makes exponent checks in the monomial operations unnecessary
     /// No exponent exceeds the total degree, so every exponent fits a lane,
     /// its top bit clear, where the degree does.
     const MAX_DEGREE: u32 = W::MAX;
@@ -644,7 +644,7 @@ impl<W: Exponent> Format for Dense<W> {
         Ok(d)
     }
 
-    // monomial-time.2 cited-checked:bachmann-1998 §3, attributes it to PoSSo 1995 [14] -- the PoSSo library uses the idea to speed up monomial additions, assignments, and tests for equalities
+    // monomial-time.2 cited-checked: bachmann-1998 §3, attributes it to PoSSo 1995 [14] -- the PoSSo library uses the idea to speed up monomial additions, assignments, and tests for equalities
     /// The lanes of a + b lie below 2^B, so the word sum is the lane sums
     /// and no carry makes a false equality.
     fn is_product(&self, a: &[u64], b: &[u64], c: &[u64]) -> bool {
@@ -664,7 +664,7 @@ impl<W: Exponent> Format for Dense<W> {
         a + b
     }
 
-    // monomial-time.3 cited-checked:bachmann-1998 §3, Lemma 1 (4) and `MonDivBy` -- α divides β iff every exponent of b − a lies below 2^(s_e−1), tested on whole words with a mask of the top bits
+    // monomial-time.3 cited-checked: bachmann-1998 §3, Lemma 1 (4) and `MonDivBy` -- α divides β iff every exponent of b − a lies below 2^(s_e−1), tested on whole words with a mask of the top bits
     // pair-update-rest-time.6 practice-checked: branch-free code -- the copies of `divides` and `coprime` for one to eight words OR their words' tests into one word and test it once, not a test per word with an early exit, which the copy for any count keeps
     /// Where `b_i` ≥ `a_i` the lane of b − a keeps its top bit clear. The
     /// lowest lane with `b_i` < `a_i` borrows and sets it, whatever the
@@ -756,7 +756,7 @@ impl<W: Exponent> Format for Dense<W> {
         Ok(d.narrow())
     }
 
-    // monomial-time.5 cited-checked:bachmann-1998 §3, Lemma 1 (2) and `MonComp` -- the degree compared first, then the words from the last on a little-endian machine, the exponents in their order for reverse lexicographical orders
+    // monomial-time.5 cited-checked: bachmann-1998 §3, Lemma 1 (2) and `MonComp` -- the degree compared first, then the words from the last on a little-endian machine, the exponents in their order for reverse lexicographical orders
     /// With the low lanes first, a word's most significant differing lane
     /// is its last differing variable, and the smaller word holds the
     /// smaller exponent there.
@@ -888,8 +888,8 @@ impl<W: Exponent> Format for Dense<W> {
         if self.bits <= 2 {
             // divisibility-time.5: a word at a time.
             let step = self.bits * Narrow::<u32>::narrow(Self::LANES);
-            // bivium-signature-gap.2 design-checked -- the gathers of a monomial's lanes, its mask's, its support's, and its variables', pass over a word that holds no variable, not every word gathered, so that a monomial of a few of hundreds of variables costs its words that hold one (log 0183-1)
-            // bivium-signature-gap.4 design-checked -- the passes over a word of no variable hold in every format and at every count of variables, not past 32 variables or past COPIED_WORDS words alone: on few variables a word holds one as a rule and the pass costs a test a word (log 0183-1)
+            // bivium-signature-gap.2 design-checked -- the gathers of a monomial's lanes, its mask's of at most two bits a variable, its support's, and its variables', pass over a word that holds no variable, not every word gathered, so that a monomial of a few of hundreds of variables costs its words that hold one (log 0183-1)
+            // bivium-signature-gap.4 design-checked -- those passes over a word of no variable hold in every format and at every count of variables whose lanes are gathered, not past 32 variables or past COPIED_WORDS words alone: on few variables a word holds one as a rule and the pass costs a test a word (log 0183-1)
             for &x in m {
                 if x == 0 {
                     pos = (pos + step) % u32::BITS;

@@ -24,8 +24,8 @@ use crate::sig::{Sig, Signatures};
 use crate::table::{Limit, Table};
 
 /// Exponents of n variables, each drawn in [0, top], their sum at most
-/// `cap`.
-fn draw(r: &mut Xoshiro256PlusPlus, n: usize, top: u32, cap: u32) -> Vec<u32> {
+/// `cap`. `symbolic_threads_lookup_tests.rs` takes it too.
+pub(crate) fn draw(r: &mut Xoshiro256PlusPlus, n: usize, top: u32, cap: u32) -> Vec<u32> {
     let mut left = cap;
     (0..n)
         .map(|_| {

@@ -4,25 +4,20 @@
 //! (`iterations/0164-plain-zero-pairs-time/plan.md`, _Test code_, 2 and
 //! 3).
 
-use grobx_checker::Mode;
-
 use crate::common::systems::{boolean, cubics};
-use crate::common::{EDGE_GENERATORS, P, agree, assert_accepted, run, with};
+use crate::common::{EDGE_GENERATORS, P, agree, checked, run_certified, with};
 use crate::large::over;
 
 /// The plain run's basis of `text` is the signature run's, and the plain
-/// run's call with cofactors returns it too, which the checker certifies
-/// in its exact mode.
+/// run's call with the exact checker returns it too, which the call
+/// certifies.
 fn settled(name: &str, text: &str, seed: u64) {
     let plain = with(seed, false, false);
     let basis = agree(name, text, &plain);
-    let outcome = run(text, &with(seed, false, true));
-    assert_accepted(name, text, &outcome, Mode::Exact);
-    assert_eq!(
-        outcome.basis.as_deref(),
-        Some(basis.as_str()),
-        "{name}: with cofactors"
-    );
+    let mut tracked = checked(seed);
+    tracked.options.signatures = false;
+    let outcome = run_certified(text, &tracked);
+    assert_eq!(outcome.basis, basis, "{name}: with the checker");
 }
 
 /// Test 2 (plain-zero-pairs-time.1 to .3): the edge cases of

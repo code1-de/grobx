@@ -25,7 +25,7 @@ use crate::shared_tests::{CASE_DEADLINE, RANDOM_PRIMES, rng};
 use crate::systems::{dense, random_square, random_system};
 use crate::table::{Limit, Table};
 use crate::trace::{NoLearner, NoTrace, Record, Recording, Trace};
-use crate::{CheckerMode, Error, Outcome, Params, Threads};
+use crate::{BadGenerator, CheckerMode, Error, Outcome, Params, Threads};
 
 const WIDTHS: [Width; 3] = [Width::W8, Width::W16, Width::W32];
 
@@ -34,9 +34,9 @@ const WIDTHS: [Width; 3] = [Width::W8, Width::W16, Width::W32];
 pub(crate) fn params(order: &str, cofactors: bool) -> Params {
     let order = order.parse().expect("a name of the family");
     let mut p = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), 0x5eed);
-    p.cofactors = cofactors;
+    p.options.cofactors = cofactors;
     if cofactors {
-        p.checker = Some(CheckerMode::Exact);
+        p.options.checker = Some(CheckerMode::Exact);
     }
     p
 }
@@ -90,10 +90,7 @@ pub(crate) fn heard(
 fn one_outcome(name: &str, text: &str, params: &Params) -> Option<Outcome> {
     let outcomes: Vec<Result<Outcome, Error>> =
         WIDTHS.iter().map(|&w| alone(text, params, w)).collect();
-    let stopped = |o: &Result<Outcome, Error>| match o {
-        Ok(o) => o.stopped.is_some(),
-        Err(_) => false,
-    };
+    let stopped = |o: &Result<Outcome, Error>| o.as_ref().err().map(Error::name) == Some("Stopped");
     if outcomes.iter().any(stopped) {
         return None;
     }
@@ -144,7 +141,7 @@ fn every_width(cases: &[(String, String)]) {
                 if built(&p).is_err() {
                     continue;
                 }
-                p.deadline = Some(CASE_DEADLINE);
+                p.options.deadline = Some(CASE_DEADLINE);
                 total += 1;
                 if one_outcome(name, text, &p).is_some() {
                     compared += 1;
@@ -243,14 +240,17 @@ fn the_outcome_and_the_record_agree_in_every_width() {
             ("block:1", false),
         ] {
             let mut p = params(order, false);
-            p.signatures = signatures;
-            p.deadline = Some(CASE_DEADLINE);
+            p.options.signatures = signatures;
+            p.options.deadline = Some(CASE_DEADLINE);
             let (first, _, record) = heard(text, &p, Width::W8, Width::W8);
-            let first = first.unwrap();
-            if first.stopped.is_some() {
-                eprintln!("{order} {signatures}: stopped by the deadline\n{text}");
-                continue;
-            }
+            let first = match first {
+                Ok(first) => first,
+                Err(Error::Stopped { .. }) => {
+                    eprintln!("{order} {signatures}: stopped by the deadline\n{text}");
+                    continue;
+                }
+                Err(e) => panic!("{order} {signatures}: {e:?}\n{text}"),
+            };
             for w in [Width::W16, Width::W32] {
                 let (got, _, r) = heard(text, &p, w, w);
                 assert_eq!(got.unwrap(), first, "{order} {signatures} {w:?}\n{text}");
@@ -300,14 +300,14 @@ fn each_bound_starts_the_call_over() {
                 if built(&p).is_err() {
                     continue;
                 }
-                p.signatures = signatures;
+                p.options.signatures = signatures;
                 let case =
                     format!("{text:?} in {order}, cofactors {cofactors}, signatures {signatures}");
                 match alone(text, &p, past) {
                     // An input that passes the width does so in its one
-                    // generator, on line 3.
-                    Err(Error::Overflow { line }) => {
-                        assert_eq!(line, input.then_some(3), "{case}");
+                    // generator.
+                    Err(Error::Overflow { at }) => {
+                        assert_eq!(at.map(|a| a.index), input.then_some(0), "{case}");
                     }
                     got @ (Ok(_) | Err(_)) => panic!("{case}: {past:?} alone: {got:?}"),
                 }
@@ -319,16 +319,10 @@ fn each_bound_starts_the_call_over() {
                     );
                 }
                 let next = past.wider().unwrap();
-                let held = alone(text, &p, next).unwrap();
-                assert!(held.basis.is_some(), "{case}: {next:?}: {held:?}");
-                if cofactors {
-                    assert_eq!(
-                        held.certified,
-                        Some(true),
-                        "{case}: {flaw:?}",
-                        flaw = held.flaw
-                    );
-                }
+                // An outcome holds a basis, one the checker accepted where
+                // the call tracks cofactors.
+                let held =
+                    alone(text, &p, next).unwrap_or_else(|e| panic!("{case}: {next:?}: {e:?}"));
                 assert_eq!(
                     call(text, &p, Width::W8, Width::W32).unwrap(),
                     held,
@@ -365,7 +359,7 @@ fn each_bound_holds_its_own() {
             }
             let case = format!("{text:?} in {order}, cofactors {cofactors}");
             let held = alone(text, &p, w).unwrap_or_else(|e| panic!("{case}: {w:?}: {e:?}"));
-            assert!(held.basis.is_some(), "{case}");
+            assert!(!held.basis.is_empty(), "{case}");
             for v in WIDTHS {
                 let got = alone(text, &p, v);
                 if v < w {
@@ -386,15 +380,15 @@ fn each_bound_holds_its_own() {
     }
 }
 
-/// Past 2^31 − 1 every width is `Error::Overflow`: in the run, no line; in
-/// the input, its line.
+/// Past 2^31 − 1 every width is `Error::Overflow`: in the run, no
+/// generator; in the input, its generator.
 #[test]
 fn past_the_widest_width() {
     let cases = [
         ("x,y\n65521\nx^1500000000*y-1,\nx*y^1500000000-1\n", None),
-        ("x,y\n65521\nx^2147483648-y\n", Some(3)),
+        ("x,y\n65521\nx^2147483648-y\n", Some("x^2147483648-y")),
     ];
-    for (text, line) in cases {
+    for (text, generator) in cases {
         for order in ["grevlex", "lex", "block:1"] {
             let p = params(order, false);
             for w in WIDTHS {
@@ -405,7 +399,8 @@ fn past_the_widest_width() {
                 );
             }
             let got = call(text, &p, Width::W8, Width::W32);
-            assert_eq!(got, Err(Error::Overflow { line }), "{text:?} {order}");
+            let at = generator.map(|g| BadGenerator::new(0, g));
+            assert_eq!(got, Err(Error::Overflow { at }), "{text:?} {order}");
         }
     }
 }
@@ -421,12 +416,12 @@ fn a_call_that_starts_over_hears_every_run() {
     for (text, order) in cases {
         for signatures in [true, false] {
             let mut p = params(order, false);
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             let (all, all_trace, all_record) = heard(text, &p, Width::W8, Width::W32);
             let (w8, trace8, _) = heard(text, &p, Width::W8, Width::W8);
             let (w16, trace16, record16) = heard(text, &p, Width::W16, Width::W16);
             assert!(
-                matches!(w8, Err(Error::Overflow { line: None })),
+                matches!(w8, Err(Error::Overflow { at: None })),
                 "{text:?}: {w8:?}"
             );
             let mut want = trace8.0;
@@ -478,7 +473,7 @@ fn a_replay_in_every_width() {
         let (_, _, record) = heard(text, &p, Width::W8, Width::W32);
         let got = replay_in(text, &p, &record, Width::W8, Width::W8, &mut NoTrace);
         assert!(
-            matches!(got, Err(Error::Overflow { line: None })),
+            matches!(got, Err(Error::Overflow { at: None })),
             "{order}: {got:?}\n{text}"
         );
     }
@@ -596,7 +591,7 @@ fn a_lex_staircase_past_w8() {
         let p = params("lex", false);
         let got = alone(&text, &p, Width::W8);
         assert!(
-            matches!(got, Err(Error::Overflow { line: None })),
+            matches!(got, Err(Error::Overflow { at: None })),
             "seed {seed}: {got:?}"
         );
         let held = alone(&text, &p, Width::W16).unwrap();

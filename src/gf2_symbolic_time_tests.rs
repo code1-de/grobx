@@ -26,7 +26,7 @@ use crate::halt::Halt;
 use crate::id::{ElementId, MonoId, RowSource};
 use crate::linear_substitution_time_tests::untimed;
 use crate::mask_scan_tests::rule;
-use crate::matrix::{self, Buffers};
+use crate::matrix::Buffers;
 use crate::module::Rank1;
 use crate::monomial::{Dense4, Dense8, Dense16, Format, SUPPORT_BITS};
 use crate::order::Grevlex;
@@ -36,6 +36,7 @@ use crate::shared_tests::{below, rng};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::placed;
 use crate::table::Table;
+use crate::waves;
 use crate::{MonomialOrder, Outcome, Params};
 
 /// `f` with `FILED_FORCED` at `forced`, and the forcing lifted after it.
@@ -390,7 +391,7 @@ fn calls_return_what_they_return_with_the_scan() {
         for order in [MonomialOrder::Grevlex, MonomialOrder::Lex] {
             for signatures in [false, true] {
                 let mut params = reported(order.clone());
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 if built(&params).is_err() {
                     continue;
                 }
@@ -460,7 +461,7 @@ fn divisor_free(budget: &mut Budget) -> Result<usize, Halt> {
             multiplier,
         }));
     }
-    let m = matrix::build(
+    let m = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -489,7 +490,8 @@ fn a_filed_search_spends() {
                 | Halt::Size
                 | Halt::Misfit(_)
                 | Halt::Handover
-                | Halt::Outworked),
+                | Halt::Outworked
+                | Halt::Threads),
             ) => panic!("the build: {halt:?}"),
         }
     };

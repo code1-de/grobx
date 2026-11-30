@@ -18,8 +18,8 @@ pub(crate) fn reported(seed: u64, signatures: bool) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         seed,
     );
-    params.report = true;
-    params.signatures = signatures;
+    params.options.report = true;
+    params.options.signatures = signatures;
     params
 }
 
@@ -36,10 +36,9 @@ pub(crate) fn forcing<T>(forced: Option<u64>, f: impl FnOnce() -> T) -> T {
 /// `params`, with `WORK_FORCED` at `forced` (`forcing`).
 pub(crate) fn call(text: &str, params: &Params, forced: Option<u64>) -> (String, Vec<Line>) {
     let outcome = forcing(forced, || crate::groebner(text, params));
-    let outcome = outcome.unwrap_or_else(|e| panic!("the call failed: {e:?}"));
-    assert!(outcome.stopped.is_none(), "the call stopped: {outcome:?}");
+    let outcome = outcome.unwrap_or_else(|e| panic!("the call failed or stopped: {e:?}"));
     let report = outcome.report.clone().unwrap();
-    (outcome.basis.unwrap(), lines(&report))
+    (outcome.basis, lines(&report))
 }
 
 /// A `run`, `ran`, or `carry` line by its kind and the fields that tell

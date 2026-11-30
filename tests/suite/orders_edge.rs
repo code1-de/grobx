@@ -2,16 +2,17 @@
 //! orders, hand-computed bases, one variable, the signatures switch, the
 //! checker parameter, and the bounds (plan.md, _Edge cases_). The overflow
 //! in lex is tested in `formats.rs` (monomial-formats.7).
-//! Every basis computed with cofactors is canonical in its order and
-//! accepted by the checker in it.
+//! Every basis computed with the checker is canonical in its order and
+//! certified by it.
 
-use std::num::NonZeroU32;
 use std::time::Duration;
 
-use grobx::{Cancel, CheckerMode, Stop};
-use grobx_checker::Mode;
+use grobx::{Cancel, CheckerMode, Error, Stop};
 
-use crate::common::{dense, params_in, random_square, random_system, run};
+use crate::common::{
+    bounded, checked_with_cofactors_in, dense, params_in, random_square, random_system, run,
+    run_certified,
+};
 use crate::orders::{accepted_in, lex_as_blocks, names};
 
 /// The edge cases of `OBJECTIVES.md`, _Domain specifics the workflow points at_, on two or more
@@ -55,8 +56,8 @@ const EDGE: &[(&str, &str, Option<&str>)] = &[
 ];
 
 /// Every edge case in lex, in `block:1`, and on three variables in
-/// `block:1,1`, accepted in the exact mode. A basis written above is the
-/// text. Lex is `block:1,…,1`.
+/// `block:1,1`, certified by the exact checker. A basis written above is
+/// the text. Lex is `block:1,…,1`.
 #[test]
 fn the_edge_cases() {
     for &(name, text, want) in EDGE {
@@ -66,13 +67,13 @@ fn the_edge_cases() {
             orders.push("block:1,1");
         }
         for order in orders {
-            let outcome = accepted_in(name, text, order, Mode::Exact);
-            let basis = outcome.basis.unwrap();
+            let outcome = accepted_in(name, text, order);
+            let basis = outcome.basis;
             if let Some(want) = want {
                 assert_eq!(basis, want, "{name} in {order}");
             }
             if order == "lex" {
-                let blocks = run(text, &params_in(&lex_as_blocks(n), 1)).basis.unwrap();
+                let blocks = run(text, &params_in(&lex_as_blocks(n), 1)).basis;
                 assert_eq!(
                     basis,
                     blocks,
@@ -98,16 +99,14 @@ fn a_zero_generator_changes_nothing() {
 #[test]
 fn a_lex_basis_is_its_own() {
     let text = dense(2, 3, 65521, 1);
-    let lex = accepted_in("cubic-2", &text, "lex", Mode::Exact)
-        .basis
-        .unwrap();
+    let lex = accepted_in("cubic-2", &text, "lex").basis;
     let elements = lex
         .trim_end()
         .trim_start_matches('[')
         .trim_end_matches("]:");
     let line = text.lines().next().unwrap();
     let again = format!("{line}\n65521\n{elements}\n");
-    assert_eq!(run(&again, &params_in("lex", 1)).basis.unwrap(), lex);
+    assert_eq!(run(&again, &params_in("lex", 1)).basis, lex);
 }
 
 /// Bases computed by hand.
@@ -166,8 +165,8 @@ fn hand_computed_bases() {
         ),
     ];
     for &(text, order, want) in cases {
-        let outcome = accepted_in(order, text, order, Mode::Exact);
-        assert_eq!(outcome.basis.unwrap(), want, "{order} on {text:?}");
+        let outcome = accepted_in(order, text, order);
+        assert_eq!(outcome.basis, want, "{order} on {text:?}");
     }
 }
 
@@ -175,7 +174,7 @@ fn hand_computed_bases() {
 #[test]
 fn one_variable() {
     for text in ["x\n65521\nx^3-1,\nx^2-1\n", "x\n7\nx^4-1,\nx^6-1\n"] {
-        let lex = accepted_in("one", text, "lex", Mode::Exact);
+        let lex = accepted_in("one", text, "lex");
         assert_eq!(
             lex.basis,
             run(text, &params_in("grevlex", 1)).basis,
@@ -210,9 +209,9 @@ fn signatures_do_not_matter_outside_grevlex() {
     }
     for (name, text, order) in cases {
         let mut on = params_in(order, 3);
-        on.signatures = true;
+        on.options.signatures = true;
         let mut off = params_in(order, 3);
-        off.signatures = false;
+        off.options.signatures = false;
         let (on, off) = (run(&text, &on), run(&text, &off));
         assert_eq!(on.basis, off.basis, "{name} in {order}\n{text}");
     }
@@ -222,33 +221,22 @@ fn signatures_do_not_matter_outside_grevlex() {
 #[test]
 fn the_checker_parameter() {
     for (stem, text, order) in small() {
-        for mode in [
-            CheckerMode::Exact,
-            CheckerMode::Cheap {
-                points: NonZeroU32::new(6).unwrap(),
-            },
-        ] {
+        for mode in [CheckerMode::Exact, bounded()] {
             let mut p = params_in(order, 5);
-            p.checker = Some(mode);
-            let outcome = run(&text, &p);
-            assert_eq!(
-                outcome.certified,
-                Some(true),
-                "{stem} in {order}, {mode:?}: {flaw:?}",
-                flaw = outcome.flaw
-            );
-            assert_eq!(outcome.flaw, None);
-            assert_eq!(outcome.cofactors, None);
+            p.options.checker = Some(mode);
+            let outcome = run_certified(&text, &p);
+            assert_eq!(outcome.cofactors, None, "{stem} in {order}, {mode:?}");
         }
     }
 }
 
-/// The cofactors the call returns in an order are the ones the checker
-/// accepts in it, and a call with them returns the basis of one without.
+/// A call with cofactors in an order returns them, the exact checker
+/// certifies it, and it returns the basis of one without. The cofactor
+/// matrix itself is `cofactor_matrix_tests`'.
 #[test]
 fn cofactors_in_an_order() {
     for (stem, text, order) in small() {
-        let with = accepted_in(stem, &text, order, Mode::Exact);
+        let with = run_certified(&text, &checked_with_cofactors_in(order, 0x0de7));
         assert!(with.cofactors.is_some(), "{stem} in {order}");
         assert_eq!(
             with.basis,
@@ -264,23 +252,47 @@ fn every_bound_stops_the_run() {
     let text = dense(8, 3, 65521, 1);
     for order in ["lex", "block:4"] {
         let mut p = params_in(order, 1);
-        p.deadline = Some(Duration::ZERO);
-        let outcome = grobx::groebner(&text, &p).unwrap();
-        assert_eq!(outcome.stopped, Some(Stop::Deadline), "{order}");
-        assert_eq!(outcome.basis, None);
+        p.options.deadline = Some(Duration::ZERO);
+        let got = grobx::groebner(&text, &p);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Stopped {
+                    stop: Stop::Deadline,
+                    ..
+                })
+            ),
+            "{order}: {got:?}"
+        );
 
         let mut p = params_in(order, 1);
         let cancel = Cancel::new();
         cancel.set();
-        p.cancel = Some(cancel);
-        let outcome = grobx::groebner(&text, &p).unwrap();
-        assert_eq!(outcome.stopped, Some(Stop::Cancel), "{order}");
-        assert_eq!(outcome.basis, None);
+        p.options.cancel = Some(cancel);
+        let got = grobx::groebner(&text, &p);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Stopped {
+                    stop: Stop::Cancel,
+                    ..
+                })
+            ),
+            "{order}: {got:?}"
+        );
 
         let mut p = params_in(order, 1);
-        p.memory = Some(1);
-        let outcome = grobx::groebner(&text, &p).unwrap();
-        assert_eq!(outcome.stopped, Some(Stop::Memory), "{order}");
-        assert_eq!(outcome.basis, None);
+        p.options.memory = Some(1);
+        let got = grobx::groebner(&text, &p);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Stopped {
+                    stop: Stop::Memory,
+                    ..
+                })
+            ),
+            "{order}: {got:?}"
+        );
     }
 }

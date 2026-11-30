@@ -27,6 +27,7 @@ use crate::poly::{Basis, Poly};
 use crate::shared_tests::{L1, L2, W1, W2, budget, passed_after};
 use crate::signature_zero_tests::{Made, Round, failing, made};
 use crate::table::Table;
+use crate::waves;
 
 /// The three scans; the first, the dense scan of every column, is what
 /// the others are compared with.
@@ -211,7 +212,7 @@ fn chain(w: u32, c: u64, h: &[(u32, u64)]) -> (Gf31, Basis<Gf31, Rank1>, matrix:
             multiplier: table.intern(&[0], &mut Budget::unbounded()).unwrap(),
         },
     ];
-    let matrix = matrix::build(
+    let matrix = waves::build(
         &mut table,
         &basis,
         &Grevlex,

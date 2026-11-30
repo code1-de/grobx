@@ -9,12 +9,11 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use grobx::{Cancel, CheckerMode, Stop};
-use grobx_checker::Mode;
+use grobx::{Cancel, CheckerMode, Error, Stop};
 
 use crate::common::{
-    EDGE_GENERATORS, P, P31, assert_accepted, dense, generous, params, params_in, random_square,
-    run, with_cofactors, with_cofactors_in,
+    EDGE_GENERATORS, P, P31, dense, generous, params, params_in, random_square, run, run_certified,
+    with_cofactors, with_cofactors_in,
 };
 use crate::orders::{accepted_in, assert_canonical, lex_as_blocks, names};
 use crate::q::accepted_q;
@@ -31,12 +30,20 @@ fn the_square_systems_stop_soon() {
         let blocks = lex_as_blocks(names(&text).len());
         assert_eq!(blocks, "block:1,1,1", "seed {seed}: four variables");
         let mut p = params_in(&blocks, 1);
-        p.deadline = Some(DEADLINE);
+        p.options.deadline = Some(DEADLINE);
         let start = Instant::now();
-        let outcome = grobx::groebner(&text, &p).expect("the call runs");
+        let got = grobx::groebner(&text, &p);
         let took = start.elapsed();
-        assert_eq!(outcome.stopped, Some(Stop::Deadline), "seed {seed}");
-        assert_eq!(outcome.basis, None, "seed {seed}");
+        assert!(
+            matches!(
+                got,
+                Err(Error::Stopped {
+                    stop: Stop::Deadline,
+                    ..
+                })
+            ),
+            "seed {seed}: {got:?}"
+        );
         assert!(
             took < DEADLINE + Duration::from_secs(1),
             "seed {seed}: returned {late:?} past the deadline",
@@ -73,16 +80,25 @@ fn every_bound_is_read_at_the_checks() {
     let long = dense(8, 3, P, 1);
     let cancel = Cancel::new();
     let mut p = params(1);
-    p.cancel = Some(cancel.clone());
+    p.options.cancel = Some(cancel.clone());
     let stopper = thread::spawn(move || {
         thread::sleep(Duration::from_millis(100));
         cancel.set();
         Instant::now()
     });
-    let outcome = grobx::groebner(&long, &p).expect("the call runs");
+    let got = grobx::groebner(&long, &p);
     let ended = Instant::now();
     let raised = stopper.join().unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel));
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert!(
         ended.duration_since(raised) < Duration::from_secs(1),
         "{took:?} after the raise",
@@ -90,28 +106,30 @@ fn every_bound_is_read_at_the_checks() {
     );
 
     let mut p = params(1);
-    p.memory = Some(1);
-    let outcome = grobx::groebner(&long, &p).expect("the call runs");
-    assert_eq!(outcome.stopped, Some(Stop::Memory));
+    p.options.memory = Some(1);
+    let got = grobx::groebner(&long, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Memory,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 
     let text = dense(3, 3, P, 1);
     let mut p = generous(with_cofactors(1));
-    p.checker = Some(CheckerMode::Exact);
-    let outcome = run(&text, &p);
-    assert_eq!(
-        outcome.certified,
-        Some(true),
-        "{flaw:?}",
-        flaw = outcome.flaw
-    );
+    p.options.checker = Some(CheckerMode::Exact);
+    let outcome = run_certified(&text, &p);
     assert_eq!(outcome.basis, run(&text, &params(1)).basis);
-    assert_accepted("cubic-3", &text, &outcome, Mode::Exact);
 }
 
 /// Test 7, .1: the edge cases over GF(65521), GF(2^31 − 1), and ℚ, in
 /// grevlex, lex, and `block:1`. With generous bounds each basis is the one
-/// without bounds, canonical, and accepted with cofactors by the exact
-/// checker; with a deadline of zero each call stops with `Deadline`.
+/// without bounds, canonical, and certified by the exact checker; with a
+/// deadline of zero each call stops with `Deadline`.
 #[test]
 fn the_edge_cases() {
     for (case, generators) in EDGE_GENERATORS {
@@ -119,23 +137,31 @@ fn the_edge_cases() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for order in ["grevlex", "lex", "block:1"] {
                 let name = format!("{case} over {p} in {order}");
-                let free = run(&text, &params_in(order, 0x0d6e)).basis.unwrap();
+                let free = run(&text, &params_in(order, 0x0d6e)).basis;
                 let bounded = run(&text, &generous(params_in(order, 0x0d6e)));
-                assert_eq!(bounded.basis.as_deref(), Some(free.as_str()), "{name}");
+                assert_eq!(bounded.basis, free, "{name}");
                 if p == 0 {
                     accepted_q(&name, &text, order);
                 } else {
                     assert_canonical(&name, &text, &free, order);
-                    accepted_in(&name, &text, order, Mode::Exact);
+                    accepted_in(&name, &text, order);
                 }
                 let with = run(&text, &generous(with_cofactors_in(order, 0x0d6e)));
-                assert_eq!(with.basis.as_deref(), Some(free.as_str()), "{name}");
+                assert_eq!(with.basis, free, "{name}");
 
                 let mut zero = params_in(order, 0x0d6e);
-                zero.deadline = Some(Duration::ZERO);
-                let outcome = grobx::groebner(&text, &zero).expect("the call runs");
-                assert_eq!(outcome.stopped, Some(Stop::Deadline), "{name}");
-                assert_eq!(outcome.basis, None, "{name}");
+                zero.options.deadline = Some(Duration::ZERO);
+                let got = grobx::groebner(&text, &zero);
+                assert!(
+                    matches!(
+                        got,
+                        Err(Error::Stopped {
+                            stop: Stop::Deadline,
+                            ..
+                        })
+                    ),
+                    "{name}: {got:?}"
+                );
             }
         }
     }

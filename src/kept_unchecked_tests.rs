@@ -8,14 +8,14 @@
 
 use num_bigint::BigUint;
 
-use crate::Outcome;
+use crate::Ended;
 use crate::catch_up_tests::{b, b_open, fits, image, minus_b, wang, wrong_keep};
 use crate::lift::{Reconstruct, Report, lift_text_with};
 use crate::shared_tests::{L1, L2, L3, basis, lift_params, small_primes};
 
 /// The lift of Wang's reconstruction alone of `text` with the primes
 /// `forced` first: its outcome, which must hold a basis.
-fn lift(text: &str, forced: &[u64]) -> Outcome {
+fn lift(text: &str, forced: &[u64]) -> Ended {
     let mut report = Report::default();
     let outcome = lift_text_with(
         text,

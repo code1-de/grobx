@@ -12,6 +12,7 @@
 //! The module reads its rows through the caller, and knows no matrix.
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, Site};
 use crate::columns::{Row, by_width};
 use crate::id::Column;
@@ -69,6 +70,7 @@ impl Sketch {
         budget: &mut Budget,
     ) -> Result<(), Stop> {
         self.words.clear();
+        blocks::room_for(&self.words, columns)?;
         self.words.resize(columns, 0);
         for c in (0..columns).rev() {
             let w = match pivot(c) {

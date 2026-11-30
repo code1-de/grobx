@@ -184,16 +184,13 @@ pub fn crate_call(text: &str, params: &Params) -> Outcome {
     grobx::groebner(text, params).unwrap_or_else(|e| panic!("the crate refuses the text: {e}"))
 }
 
-/// The line the CLI writes to standard error for the checker's verdict, as
-/// the test reads `outcome`.
-pub fn verdict(outcome: &Outcome) -> String {
-    match outcome.certified {
+/// The line the CLI writes to standard error for the checker's verdict on
+/// a call under `params` that `crate_call` returned, which the checker
+/// accepted where `params` asks for it.
+pub fn verdict(params: &Params) -> String {
+    match params.options.checker {
         None => String::new(),
-        Some(true) => "grobx: checker: certified\n".to_string(),
-        Some(false) => match &outcome.flaw {
-            Some(flaw) => format!("grobx: checker: rejected: {flaw}\n"),
-            None => "grobx: checker: rejected\n".to_string(),
-        },
+        Some(_) => "grobx: checker: certified\n".to_string(),
     }
 }
 

@@ -28,6 +28,7 @@ use crate::poly::{Basis, Poly};
 use crate::shared_tests::{Random, budget, passed_after, read_all, rows};
 use crate::systems::Rng;
 use crate::table::Table;
+use crate::waves;
 
 /// The primes of the band: below 2^16, from 2^16, and the largest below
 /// 2^31, each past the combinations' bound of 46341.
@@ -131,7 +132,7 @@ impl Random {
             rows.push(row);
             rows.push(row);
         }
-        let matrix = matrix::build(
+        let matrix = waves::build(
             &mut table,
             &basis,
             &Grevlex,
@@ -219,7 +220,8 @@ fn a_band_forms_four_combinations_in_one_pass() {
             let width = m.matrix.columns();
             let mut bufs = Buffers::new();
             let mut b = budget();
-            let mut red = Reducer::new(f, &m.basis, &m.matrix, &mut bufs, &b);
+            let mut red =
+                Reducer::new(f, &m.basis, &m.matrix, &mut bufs, &b).expect("room with no ceiling");
             assert!(red.band.is_empty(), "{name}: a band before the first row");
             let mut dense: [Vec<i64>; BAND] = std::array::from_fn(|_| vec![0i64; width]);
             let mut rng = Rng::new(seed ^ p.rotate_left(3));

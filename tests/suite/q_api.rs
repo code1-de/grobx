@@ -2,14 +2,13 @@
 //! with its bounds, its seed, its trace, the checker parameter, and what it
 //! refuses (plan.md, _Edge cases_).
 
-use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use grobx::id::RowId;
 use grobx::trace::{NoTrace, RowSource, Trace};
 use grobx::{Cancel, CheckerMode, Error, Stop};
 
-use crate::common::{dense, params, run};
+use crate::common::{bounded, dense, params, run, run_certified};
 
 /// A trace that counts the matrices it hears of.
 #[derive(Default)]
@@ -28,11 +27,19 @@ impl Trace for Count {
 fn bounds_stop_a_call_over_q() {
     let text = dense(5, 3, 0, 1);
     let mut p = params(1);
-    p.deadline = Some(Duration::from_millis(50));
+    p.options.deadline = Some(Duration::from_millis(50));
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline));
-    assert_eq!(outcome.basis, None);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert!(
         start.elapsed() < Duration::from_secs(5),
         "{elapsed:?}",
@@ -42,15 +49,32 @@ fn bounds_stop_a_call_over_q() {
     let mut p = params(1);
     let cancel = Cancel::new();
     cancel.set();
-    p.cancel = Some(cancel);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel));
+    p.options.cancel = Some(cancel);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 
     let mut p = params(1);
-    p.memory = Some(1);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Memory));
-    assert_eq!(outcome.basis, None);
+    p.options.memory = Some(1);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Memory,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -75,7 +99,6 @@ fn learn_replay_and_the_reader_refuse_q() {
         Err(Error::Characteristic { .. })
     ));
     let (_, record) = grobx::learn(gfp, &params(1), &mut NoTrace).unwrap();
-    let record = record.unwrap();
     assert!(matches!(
         grobx::replay(q, &params(1), &record, &mut NoTrace),
         Err(Error::Characteristic { .. })
@@ -92,8 +115,7 @@ fn learn_replay_and_the_reader_refuse_q() {
 fn the_trace_hears_every_run() {
     let text = dense(3, 3, 0, 1);
     let mut over_q = Count::default();
-    let outcome = grobx::groebner_with(&text, &params(1), &mut over_q).unwrap();
-    assert!(outcome.basis.is_some());
+    grobx::groebner_with(&text, &params(1), &mut over_q).unwrap();
     let one_prime = text.replacen("\n0\n", "\n1073741827\n", 1);
     let mut over_p = Count::default();
     grobx::groebner_with(&one_prime, &params(1), &mut over_p).unwrap();
@@ -110,22 +132,10 @@ fn the_trace_hears_every_run() {
 fn the_checker_parameter_over_q() {
     let text = dense(3, 3, 0, 1);
     let basis = run(&text, &params(3)).basis;
-    for mode in [
-        CheckerMode::Exact,
-        CheckerMode::Cheap {
-            points: NonZeroU32::new(3).unwrap(),
-        },
-    ] {
+    for mode in [CheckerMode::Exact, bounded()] {
         let mut p = params(3);
-        p.checker = Some(mode);
-        let outcome = run(&text, &p);
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{mode:?}: {flaw:?}",
-            flaw = outcome.flaw
-        );
-        assert_eq!(outcome.flaw, None);
+        p.options.checker = Some(mode);
+        let outcome = run_certified(&text, &p);
         assert_eq!(outcome.basis, basis, "{mode:?}");
         assert_eq!(outcome.cofactors, None, "{mode:?}");
     }
@@ -133,8 +143,5 @@ fn the_checker_parameter_over_q() {
 
 #[test]
 fn a_characteristic_of_zeros_is_q() {
-    assert_eq!(
-        run("x\n000\nx-1/2\n", &params(1)).basis.as_deref(),
-        Some("[2*x-1]:\n")
-    );
+    assert_eq!(run("x\n000\nx-1/2\n", &params(1)).basis, "[2*x-1]:\n");
 }

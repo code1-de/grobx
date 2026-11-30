@@ -25,11 +25,11 @@ use crate::order::Grevlex;
 use crate::poly::Poly;
 use crate::rebuilt_reducer_tests::reported;
 use crate::report_tests::Line;
-use crate::shared_tests::{FIELDS, P, P31, budget, report};
+use crate::shared_tests::{FIELDS, P, P31, budget, error_report, report};
 use crate::substitute::{SUBSTITUTE, Substituted, substitute};
 use crate::systems::{Rng, dense, random_sparse};
 use crate::trace::NoTrace;
-use crate::{CheckerMode, MonomialOrder, Outcome, Params, Stop};
+use crate::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop};
 
 /// Linear generators over x1 to x4, and over x1 to x5, that test 1 adds:
 /// over each field of `FIELDS` their echelon leads with x1 and x2, and
@@ -141,11 +141,16 @@ fn shortened(p: u64, seed: u64) -> String {
 }
 
 /// The call of `text` with the substitution on or off.
-pub(crate) fn call(text: &str, params: &Params, on: bool) -> Outcome {
+fn attempt(text: &str, params: &Params, on: bool) -> Result<Outcome, Error> {
     SUBSTITUTE.set(on);
     let outcome = crate::groebner(text, params);
     SUBSTITUTE.set(true);
-    outcome.unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
+    outcome
+}
+
+/// As `attempt`, where the call returns an outcome.
+pub(crate) fn call(text: &str, params: &Params, on: bool) -> Outcome {
+    attempt(text, params, on).unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
 }
 
 /// The report's `substitute` lines.
@@ -163,9 +168,8 @@ fn pair(name: &str, text: &str, params: &Params) -> Outcome {
     let on = call(text, params, true);
     assert_eq!(on.basis, off.basis, "{name}: the bases");
     assert_eq!(on.cofactors, off.cofactors, "{name}: the cofactor texts");
-    assert_eq!(on.stopped, off.stopped, "{name}: the stops");
-    assert_eq!(on.certified, off.certified, "{name}: the verdicts");
-    assert_eq!(on.flaw, off.flaw, "{name}: the flaws");
+    // Both returned an outcome: neither stopped, and the checker, where
+    // asked, accepted both.
     assert!(
         substitutes(&off).is_empty(),
         "{name}: no substitution where SUBSTITUTE is false"
@@ -210,10 +214,10 @@ fn every_result_stays() {
         for (system, text, linear) in &texts {
             for signatures in [false, true] {
                 let mut params = reported(MonomialOrder::Grevlex);
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 let name = format!("{system} over {p}, signatures {signatures}");
                 let outcome = pair(&name, text, &params);
-                assert!(outcome.basis.is_some(), "{name}: a basis");
+                assert!(!outcome.basis.is_empty(), "{name}: a basis");
                 if *linear {
                     let lines = substitutes(&outcome);
                     assert!(!lines.is_empty(), "{name}: a substitute line");
@@ -237,16 +241,16 @@ fn every_result_stays() {
     }
     for p in [65521, 0] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if built(&params).is_err() {
             continue;
         }
         let name = format!("shortened-p{p}-1 with cofactors");
         let text = shortened(p, 1);
         let outcome = pair(&name, &text, &params);
+        // `pair` returned an outcome of the exact checker: it certified.
         assert!(outcome.cofactors.is_some(), "{name}: the cofactor text");
-        assert_eq!(outcome.certified, Some(true), "{name}: certified");
         assert!(
             substitutes(&outcome).is_empty(),
             "{name}: no substitution with cofactors"
@@ -312,13 +316,13 @@ fn the_substitute_line() {
         "SUBSTITUTE false"
     );
     let mut no_echelon = reported(MonomialOrder::Grevlex);
-    no_echelon.echelon = false;
+    no_echelon.options.echelon = false;
     assert!(
         substitutes(&call(text, &no_echelon, true)).is_empty(),
         "the echelon off"
     );
     let mut cofactors = reported(MonomialOrder::Grevlex);
-    cofactors.cofactors = true;
+    cofactors.options.cofactors = true;
     if built(&cofactors).is_ok() {
         assert!(
             substitutes(&call(text, &cofactors, true)).is_empty(),
@@ -437,14 +441,10 @@ fn the_replay_follows() {
     for text in &texts {
         for signatures in [false, true] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.signatures = signatures;
+            params.options.signatures = signatures;
             let (outcome, record) = crate::learn(text, &params, &mut NoTrace)
                 .unwrap_or_else(|e| panic!("{e:?} on\n{text}"));
             assert!(!substitutes(&outcome).is_empty(), "the learn substitutes");
-            let Some(record) = record else {
-                assert!(outcome.basis.is_none(), "a basis and no record");
-                continue;
-            };
             let at = over(text, P31);
             let want = crate::groebner(&at, &params).unwrap().basis;
             let got = crate::replay(&at, &params, &record, &mut NoTrace)
@@ -479,19 +479,26 @@ fn a_stop_in_the_substitution() {
     );
     let params = reported(MonomialOrder::Grevlex);
     let full = call(&text, &params, true);
-    assert!(full.basis.is_some(), "the call without a deadline");
     for ms in [0, 1, 2, 4, 8, 16, 32] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.deadline = Some(Duration::from_millis(ms));
-        let outcome = call(&text, &params, true);
-        match outcome.stopped {
-            None => assert_eq!(outcome.basis, full.basis, "{ms} ms"),
-            Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{ms} ms"),
-            Some(other) => panic!("{ms} ms: stopped by {other:?}"),
-        }
+        params.options.deadline = Some(Duration::from_millis(ms));
+        let got = attempt(&text, &params, true);
+        let lines = match &got {
+            Ok(outcome) => {
+                assert_eq!(outcome.basis, full.basis, "{ms} ms");
+                report(outcome)
+            }
+            Err(
+                e @ Error::Stopped {
+                    stop: Stop::Deadline,
+                    ..
+                },
+            ) => error_report(e),
+            Err(e) => panic!("{ms} ms: {e:?}"),
+        };
         if ms == 0 {
             assert!(
-                report(&outcome)
+                lines
                     .iter()
                     .any(|l| l.is("ran", &[("outcome", "stop"), ("at", "substitute")])),
                 "0 ms: the run stops in the substitution"

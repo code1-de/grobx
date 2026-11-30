@@ -30,6 +30,7 @@ use crate::shared_tests::{COMBINING, budget, params, rows};
 use crate::systems::{Rng, dense, random_system};
 use crate::table::Table;
 use crate::trace::NoTrace;
+use crate::waves;
 
 /// The primes of each row on its own: 7, below the combinations' bound,
 /// and the two of `COMBINING`.
@@ -171,7 +172,7 @@ impl Random {
             rows.push(row);
         }
         let rows = edit(&mut table, &basis, rows);
-        let matrix = matrix::build(
+        let matrix = waves::build(
             &mut table,
             &basis,
             order,
@@ -619,13 +620,9 @@ fn a_record_learned_from_the_right_replays() {
     for (name, text) in &texts {
         for signatures in [false, true] {
             let mut learn_params = params(0x6a94);
-            learn_params.signatures = signatures;
-            let (outcome, record) = crate::learn(text, &learn_params, &mut NoTrace)
+            learn_params.options.signatures = signatures;
+            let (_, record) = crate::learn(text, &learn_params, &mut NoTrace)
                 .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-            let Some(record) = record else {
-                assert!(outcome.basis.is_none(), "{name}: a basis and no record");
-                continue;
-            };
             for q in PRIMES {
                 let at_q = over(text, q);
                 let want = crate::groebner(&at_q, &params(0x6a95))

@@ -1,17 +1,15 @@
 //! early-handover-time, the item's test code (early-handover-time.1): the
 //! edge cases of `OBJECTIVES.md` over GF(p) and ℚ, signatures on and
-//! off, with cofactors and the checker (plan.md, _Test code_, 4).
+//! off, with the checker (plan.md, _Test code_, 4).
 
-use grobx_checker::Mode;
-
-use crate::common::{EDGE_BASES, P, P31, assert_accepted, params, run, with_cofactors};
+use crate::common::{EDGE_BASES, P, P31, checked, params, run, run_certified};
 use crate::orders::{accepted_in, assert_canonical};
 use crate::q::accepted_q;
 
 /// Test 4: the edge cases over 65521 and 2^31 − 1 in grevlex, signatures
-/// on and off, with cofactors and the checker in the exact mode, in lex
-/// and `block:1`, and over ℚ in grevlex: each basis canonical and
-/// accepted, and over 65521 in grevlex as written.
+/// on and off, with the exact checker, in lex and `block:1`, and over ℚ in
+/// grevlex: each basis canonical and certified, and over 65521 in grevlex
+/// as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
@@ -19,21 +17,20 @@ fn the_edge_cases() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
                 let mut plain = params(0x0b54);
-                plain.signatures = signatures;
-                let basis = run(&text, &plain).basis.unwrap();
-                let mut params = with_cofactors(0x0b54);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
+                plain.options.signatures = signatures;
+                let basis = run(&text, &plain).basis;
+                let mut params = checked(0x0b54);
+                params.options.signatures = signatures;
+                let outcome = run_certified(&text, &params);
                 let name = format!("{case} over {p}, signatures {signatures}");
-                assert_eq!(outcome.basis.as_deref(), Some(basis.as_str()), "{name}");
+                assert_eq!(outcome.basis, basis, "{name}");
                 assert_canonical(&name, &text, &basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
             }
             for order in ["lex", "block:1"] {
-                accepted_in(&format!("{case} over {p}"), &text, order, Mode::Exact);
+                accepted_in(&format!("{case} over {p}"), &text, order);
             }
         }
         let text = format!("x,y,z\n0\n{generators}\n");

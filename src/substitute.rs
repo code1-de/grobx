@@ -1,6 +1,6 @@
 //! A run's generators of degree 2 or more with the variables its linear
-//! generators lead substituted (ccode-newton-gap.1 to .8, .12 to .16, .19;
-//! gf2-input-time.6 to .12; linear-substitution-time.1 to .9).
+//! generators lead substituted (ccode-newton-gap.1 to .8, .13 to .16, .19;
+//! gf2-input-time.6 to .12; linear-substitution-time.1 to .10).
 
 #[cfg(test)]
 use std::cell::Cell;
@@ -18,7 +18,7 @@ use crate::order::Order;
 use crate::pairs::per_words;
 use crate::poly::Poly;
 use crate::sort::{self, RUN, sort_runs};
-use crate::table::{LOAD, Limit, Table};
+use crate::table::{LOAD, Limit, Table, home, shift_of};
 
 #[cfg(test)]
 thread_local! {
@@ -34,22 +34,22 @@ thread_local! {
 /// Whether a run that takes its echelon substitutes: always, or in the
 /// test profile what `SUBSTITUTE` holds.
 pub(crate) fn substitutes() -> bool {
+    #[cfg(not(test))]
+    let substitutes = true;
     #[cfg(test)]
-    if !SUBSTITUTE.get() {
-        return false;
-    }
-    true
+    let substitutes = SUBSTITUTE.get();
+    substitutes
 }
 
 // linear-substitution-time.9 design-checked -- in the test profile a thread-local, INDICES, turns the keys off, not a parameter of the call (not measured)
 /// Whether a substitution takes the keys where they apply (`keyed`):
 /// always, or in the test profile what `INDICES` holds.
-fn indices() -> bool {
+pub(crate) fn indices() -> bool {
+    #[cfg(not(test))]
+    let indices = true;
     #[cfg(test)]
-    if !INDICES.get() {
-        return false;
-    }
-    true
+    let indices = INDICES.get();
+    indices
 }
 
 /// A run's generators after `substitute`, with its counts.
@@ -467,7 +467,7 @@ impl<F: Field, W: Copy + Eq> Sum<F, W> {
             hashes: Vec::new(),
             coefs: Vec::new(),
             slots: vec![0; SUM_SLOTS],
-            shift: 64 - SUM_SLOTS.trailing_zeros(),
+            shift: shift_of(SUM_SLOTS),
             stamp: 1,
         }
     }
@@ -489,11 +489,7 @@ impl<F: Field, W: Copy + Eq> Sum<F, W> {
     ) -> Result<(), Halt> {
         let w = word.len();
         let last = self.slots.len() - 1;
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "the shift keeps the slot below the sum's slot count"
-        )]
-        let mut slot = (hash >> self.shift) as usize;
+        let mut slot = home(hash, self.shift);
         loop {
             let s = self.slots[slot];
             if (s >> u32::BITS) as u32 != self.stamp {
@@ -528,15 +524,11 @@ impl<F: Field, W: Copy + Eq> Sum<F, W> {
         let size = 2 * self.slots.len();
         self.slots.clear();
         self.slots.resize(size, 0);
-        self.shift -= 1;
+        self.shift = shift_of(size);
         self.stamp = 1;
         let last = size - 1;
         for (index, &hash) in (0u64..).zip(&self.hashes) {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the shift keeps the slot below the sum's slot count"
-            )]
-            let mut slot = (hash >> self.shift) as usize;
+            let mut slot = home(hash, self.shift);
             while self.slots[slot] != 0 {
                 slot = (slot + 1) & last;
             }
@@ -763,12 +755,26 @@ pub(crate) fn substitute<F: Field, M: Format, O: Order<M>, D: Module>(
         return Ok(out);
     }
     let keys = indices() && keyed(n, top_degree(table, &out.generators, &linear, budget)?);
-    // ccode-newton-gap.19 cited-checked:demin-2024 §4.1 -- the specialized functions that implement monomial arithmetic are compiled and inlined, which relocates the work from running time to compile time; bachmann-1998 §3 -- loop unrolling and pointer arithmetic
-    if keys {
-        each::<1, _, _, _, _, _>(
+    // ccode-newton-gap.19 cited-checked: demin-2024 §4.1 -- the specialized functions that implement monomial arithmetic are compiled and inlined, which relocates the work from running time to compile time
+    let mut finish = |made: &mut Vec<(MonoId, F::Coef)>,
+                      table: &Table<M>,
+                      position: D::Position,
+                      budget: &mut Budget| {
+        sort::poly(
+            made,
             field,
             table,
             order,
+            position,
+            budget,
+            Site::Substitute,
+        )
+    };
+    if keys {
+        each::<1, _, _, _, _>(
+            field,
+            table,
+            &mut finish,
             Indices(format),
             &leads,
             &linear,
@@ -778,10 +784,10 @@ pub(crate) fn substitute<F: Field, M: Format, O: Order<M>, D: Module>(
     } else {
         per_words!(
             w,
-            each::<_, _, _, _, _>(
+            each::<_, _, _, _>(
                 field,
                 table,
-                order,
+                &mut finish,
                 Exponents(format),
                 &leads,
                 &linear,
@@ -793,6 +799,15 @@ pub(crate) fn substitute<F: Field, M: Format, O: Order<M>, D: Module>(
     Ok(out)
 }
 
+/// The order's last step in `each`: the terms of a substitute sorted into
+/// the order and made a polynomial.
+type Finish<'a, F, M, D> = &'a mut dyn FnMut(
+    &mut Vec<(MonoId, <F as Field>::Coef)>,
+    &Table<M>,
+    <D as Module>::Position,
+    &mut Budget,
+) -> Result<Poly<F, D>, Stop>;
+
 /// For a monomial of N words of the encoding (`pairs::per_words`): in
 /// `out`, each generator of degree 2 or more, by `linear`, that holds a
 /// pivot replaced by its substitute where that is shorter, and the counts
@@ -802,10 +817,12 @@ pub(crate) fn substitute<F: Field, M: Format, O: Order<M>, D: Module>(
     clippy::too_many_arguments,
     reason = "the substitution's state: the field, the table, the order, the encoding, the pivots' rows, the linear generators, the result, and the budget"
 )]
-fn each<const N: usize, F: Field, M: Format, O: Order<M>, D: Module, E: Encoding<M>>(
+fn each<const N: usize, F: Field, M: Format, D: Module, E: Encoding<M>>(
     field: &F,
     table: &mut Table<M>,
-    order: &O,
+    // The order enters only here, to sort a substitute's terms: through a `dyn`, so that the function, the
+    // largest of the substitution, is not instantiated once more for each order.
+    finish: Finish<F, M, D>,
     encoding: E,
     leads: &[(usize, &Poly<F, D>)],
     linear: &[bool],
@@ -889,7 +906,8 @@ fn each<const N: usize, F: Field, M: Format, O: Order<M>, D: Module, E: Encoding
                 Site::Substitute,
             )?;
         }
-        let result = horner::<N, F, M, E>(
+        // ccode-newton-gap.16 tuned-checked -- a generator's substitute replaces it only where it has fewer terms than the generator, not every substitute, which made the denser generators' rounds larger, nor every substitute of as many terms or fewer, whose equal ones changed phc-rps10's path (log 0118-1)
+        let Some(result) = horner::<N, F, M, E>(
             field,
             &encoding,
             &pivots.list,
@@ -900,20 +918,15 @@ fn each<const N: usize, F: Field, M: Format, O: Order<M>, D: Module, E: Encoding
             g.len(),
             &mut scratch,
             budget,
-        )?;
-        // ccode-newton-gap.16 tuned-checked -- a generator's substitute replaces it only where it has fewer terms than the generator, not every substitute, which made the denser generators' rounds larger, nor every substitute of as many terms or fewer, whose equal ones changed phc-rps10's path (log 0118-1)
-        let result = match result {
-            Some(result) if result.len() < g.len() => result,
-            Some(result) => {
-                out.stayed += 1;
-                scratch.give(result);
-                continue;
-            }
-            None => {
-                out.stayed += 1;
-                continue;
-            }
+        )?
+        else {
+            out.stayed += 1;
+            continue;
         };
+        debug_assert!(
+            result.len() < g.len(),
+            "g holds a pivot, so Horner's last step is a sum cut at g's length"
+        );
         // gf2-input-time.10 design-checked -- Horner's intermediate polynomials hold their terms' words, the run's or the keys (linear-substitution-time.2), and only the result's monomials enter the run's table, the part of ccode-newton-gap.9 that stands, not every product interned in the run's table and summed by its id (log 0158-3)
         made.clear();
         for j in 0..result.len() {
@@ -933,15 +946,7 @@ fn each<const N: usize, F: Field, M: Format, O: Order<M>, D: Module, E: Encoding
         }
         budget.spend((made.len() % RUN) * (PROBE + w), Site::Substitute)?;
         scratch.give(result);
-        let substitute = sort::poly(
-            &mut made,
-            field,
-            table,
-            order,
-            g.position,
-            budget,
-            Site::Substitute,
-        )?;
+        let substitute = finish(&mut made, table, g.position, budget)?;
         out.changed += 1;
         out.terms += g.len();
         out.after += substitute.len();

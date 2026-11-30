@@ -1,18 +1,16 @@
 //! The item's test code, `gfp-large-primes`: `grobx::groebner` over the
 //! primes from 2^31 to 2^64 (plan.md, _Test code_). Every result computed
-//! with cofactors is accepted by the checker (`OBJECTIVES.md`, _Domain
+//! with the checker is certified by it (`OBJECTIVES.md`, _Domain
 //! specifics the workflow points at_: the oracle).
 
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use grobx::trace::NoTrace;
 use grobx::{CheckerMode, Error};
-use grobx_checker::Mode;
 
 use crate::common::{
-    accept, assert_accepted, degree_bound, dense, params, plain, points, random_square,
-    random_system, run, with_cofactors,
+    accept, bounded, bounded_checked, dense, params, plain, random_square, random_system, run,
+    run_certified,
 };
 use crate::large::{LARGE, LARGEST, LEAST, over};
 use crate::orders::finished_in;
@@ -173,7 +171,7 @@ fn coefficients_as_written() {
         );
         let name = format!("written-{p}");
         let basis = accept(&name, &text, None, SEED);
-        assert_eq!(basis, run(&reduced, &params(3)).basis.unwrap(), "{name}");
+        assert_eq!(basis, run(&reduced, &params(3)).basis, "{name}");
         // A denominator that is 0 mod p.
         for d in [q, 2 * q] {
             let text = format!("x\n{p}\n1/{d}*x+1\n");
@@ -218,14 +216,9 @@ fn what_the_engine_refuses() {
         "[y^2+{minus_one}*x,\nx*y+1,\nx^2+y]:\n",
         minus_one = LARGEST - 1
     );
+    assert_eq!(run(&tiny(&LARGEST.to_string()), &params(1)).basis, want);
     assert_eq!(
-        run(&tiny(&LARGEST.to_string()), &params(1)).basis.unwrap(),
-        want
-    );
-    assert_eq!(
-        run(&tiny(&format!("0000{LARGEST}")), &params(1))
-            .basis
-            .unwrap(),
+        run(&tiny(&format!("0000{LARGEST}")), &params(1)).basis,
         want
     );
 }
@@ -240,9 +233,9 @@ fn random_systems_over(p: u64) {
         let text = random_system(p, 0x1a7e + seed);
         let name = format!("random-p{p}-{seed}");
         let basis = accept(&name, &text, None, SEED);
-        let without = run(&text, &params(seed)).basis.unwrap();
+        let without = run(&text, &params(seed)).basis;
         assert_eq!(without, basis, "{name} without cofactors");
-        let combined = run(&text, &plain(seed)).basis.unwrap();
+        let combined = run(&text, &plain(seed)).basis;
         assert_eq!(combined, basis, "{name} with signatures off");
     }
 }
@@ -260,22 +253,15 @@ fn systems() -> Vec<(String, String)> {
     list
 }
 
-/// Each of `systems` read over p, with cofactors and accepted in the cheap
-/// mode, k chosen as checker-cheap.16 chooses it, and the same basis with
-/// signatures off.
+/// Each of `systems` read over p, with the checker at an error bound, k
+/// chosen as checker-cheap.16 chooses it, and certified by it, and the same
+/// basis with signatures off.
 fn systems_over(p: u64) {
     for (stem, text) in systems() {
         let text = over(&text, p);
         let name = format!("{stem}-over-{p}");
-        let outcome = run(&text, &with_cofactors(0x7a11));
-        let k = points(p, degree_bound(&text, &outcome));
-        let mode = Mode::Cheap {
-            points: NonZeroU32::new(k).unwrap(),
-            seed: 0xc4ec ^ p,
-        };
-        assert_accepted(&name, &text, &outcome, mode);
-        let basis = outcome.basis.unwrap();
-        let combined = run(&text, &plain(1)).basis.unwrap();
+        let basis = run_certified(&text, &bounded_checked(0x7a11)).basis;
+        let combined = run(&text, &plain(1)).basis;
         assert_eq!(combined, basis, "{name} with signatures off");
     }
 }
@@ -286,7 +272,6 @@ fn assert_replays(name: &str, text: &str, from: u64, to: u64) {
     let learned = over(text, from);
     let (_, record) = grobx::learn(&learned, &params(5), &mut NoTrace)
         .unwrap_or_else(|e| panic!("{name}: learn over {from}: {e:?}"));
-    let record = record.unwrap_or_else(|| panic!("{name}: no record over {from}"));
     let other = over(text, to);
     let replayed = grobx::replay(&other, &params(5), &record, &mut NoTrace)
         .unwrap_or_else(|e| panic!("{name}: replay over {to} of {from}'s record: {e:?}"));
@@ -342,9 +327,10 @@ fn replays_from_the_largest_prime() {
 const DEADLINE: Duration = Duration::from_secs(10);
 
 /// Random square systems over every prime of `LARGE` in lex, changed by
-/// FGLM where the ideal is zero-dimensional, and in `block:1`, with
-/// cofactors and a deadline of 10 s, canonical in the order and accepted
-/// by the checker in it; nine in ten finish (fglm-lex.24, order-family.19).
+/// FGLM where the ideal is zero-dimensional, and in `block:1`, with the
+/// exact checker and a deadline of 10 s, canonical in the order and
+/// certified by the checker; nine in ten finish (fglm-lex.24,
+/// order-family.19).
 #[test]
 fn lex_and_a_block_order() {
     for order in ["lex", "block:1"] {
@@ -354,7 +340,7 @@ fn lex_and_a_block_order() {
                 let text = random_square(p, seed);
                 let name = format!("square-p{p}-{seed}");
                 total += 1;
-                if finished_in(&name, &text, order, Mode::Exact, DEADLINE).is_some() {
+                if finished_in(&name, &text, order, DEADLINE).is_some() {
                     finished += 1;
                 }
             }
@@ -366,27 +352,16 @@ fn lex_and_a_block_order() {
     }
 }
 
-/// The checker parameter certifies a result over a large prime in both
-/// modes.
+/// The checker parameter certifies a result over a large prime, exact and
+/// at an error bound.
 #[test]
 fn the_checker_parameter() {
     for p in [LEAST, LARGEST] {
         let text = dense(3, 3, p, 1);
-        for mode in [
-            CheckerMode::Exact,
-            CheckerMode::Cheap {
-                points: NonZeroU32::new(4).unwrap(),
-            },
-        ] {
+        for mode in [CheckerMode::Exact, bounded()] {
             let mut params = params(9);
-            params.checker = Some(mode);
-            let outcome = run(&text, &params);
-            assert_eq!(
-                outcome.certified,
-                Some(true),
-                "{p}, {mode:?}: {flaw:?}",
-                flaw = outcome.flaw
-            );
+            params.options.checker = Some(mode);
+            run_certified(&text, &params);
         }
     }
 }

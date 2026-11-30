@@ -67,7 +67,8 @@ fn a_back_substitution_in_bands_spends() {
                 | Halt::Size
                 | Halt::Misfit(_)
                 | Halt::Handover
-                | Halt::Outworked),
+                | Halt::Outworked
+                | Halt::Threads),
             ) => panic!("the reduction: {halt:?}"),
         }
     };

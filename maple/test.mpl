@@ -50,7 +50,7 @@ Agree := proc(label, F, T, p)
             Fail(sprintf("%s: cofactor row %d leaves %a", label, i, r));
         end if;
     end do;
-    for i in [exact, 3] do
+    for i in [0, 1e-20] do
         try
             if Grobx:-Basis(F, T, characteristic = p, checker = i) <> mine then
                 Fail(sprintf("%s: checker = %a changes the basis", label, i));
@@ -120,10 +120,23 @@ Refused("characteristic past 2^64", () -> Grobx:-Basis([x - y], tdeg(x, y), char
 Refused("denominator 0 mod p", () -> Grobx:-Basis([x/7 + y], tdeg(x, y), characteristic = 7), "grobx:");
 Refused("method", () -> Grobx:-Basis([x - y], tdeg(x, y), method = fgb), "method");
 Refused("seed past 2^64", () -> Grobx:-Basis([x - y], tdeg(x, y), seed = 2^64), "seed below 2^64");
-Refused("points past 2^32", () -> Grobx:-Basis([x - y], tdeg(x, y), checker = 2^32), "points below 2^32");
+Refused("error bound 1", () -> Grobx:-Basis([x - y], tdeg(x, y), checker = 1), "error bound in [0, 1)");
+Refused("checker exact", () -> Grobx:-Basis([x - y], tdeg(x, y), checker = exact), "invalid input");
 Refused("PolynomialIdeal", () -> Grobx:-Basis(PolynomialIdeals:-PolynomialIdeal([x - y]), tdeg(x, y)), "invalid input");
 Refused("deadline", () -> Grobx:-Basis([x + y + z, x*y + y*z + z*x, x*y*z - 1], tdeg(x, y, z), deadline = 0),
         "the deadline stopped the call");
+Refused("a stop names its given seed",
+        () -> Grobx:-Basis([x + y + z, x*y + y*z + z*x, x*y*z - 1], tdeg(x, y, z), deadline = 0, seed = 37),
+        "(seed 37)");
+# A drawn seed is digits; the error names them, never "not written".
+try
+    Grobx:-Basis([x + y + z, x*y + y*z + z*x, x*y*z - 1], tdeg(x, y, z), deadline = 0);
+    Fail("a stop under a drawn seed: no error");
+catch:
+    if StringTools:-RegMatch("\\(seed [0-9]+\\)", StringTools:-FormatMessage(lastexception[2 .. -1])) = false then
+        Fail(sprintf("a stop under a drawn seed: %s", StringTools:-FormatMessage(lastexception[2 .. -1])));
+    end if;
+end try;
 
 try
     if Grobx:-Basis([x^2 + y, x*y - 1], tdeg(x, y), characteristic = 7, seed = 1)

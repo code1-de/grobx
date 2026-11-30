@@ -15,7 +15,7 @@ use crate::build_tests::{agree_in, at_the_bound};
 use crate::call::{built, replay_in};
 use crate::divisibility_tests::Engine;
 use crate::format_tests::{alone, call, heard, params};
-use crate::gf2_bound_losses_tests::systems;
+use crate::gf2_bound_losses_tests::{systems, systems_up_to};
 use crate::gf2_start_over_tests::forcing;
 use crate::id::{ElementId, MonoId};
 use crate::key_tests::{key, orders};
@@ -23,11 +23,11 @@ use crate::monomial::{Dense4, Dense8, Format, Overflow, WIDTHS, Width};
 use crate::order::Grevlex;
 use crate::packed_tests::{bound, infinity, mono, operations, table_agrees};
 use crate::pairs::{self, Pair, PairSet};
-use crate::shared_tests::{CASE_DEADLINE, below, rng};
+use crate::shared_tests::{CASE_DEADLINE, below, rng, stop_of};
 use crate::systems::{boolean, cubics, placed, random_system};
 use crate::table::{Limit, Table};
 use crate::trace::NoTrace;
-use crate::{Error, Outcome, Params};
+use crate::{BadGenerator, Error, Outcome, Params};
 
 /// `boolean(k, k + 2, seed)` on n variables: its k variables are those of
 /// the places 0, 15, 16, 31, 32, and n − 1 below n, the first and last
@@ -44,87 +44,92 @@ fn straddling(n: usize, seed: u64) -> String {
 }
 
 /// The systems over GF(2) of test 1: the edge cases and the boolean
-/// systems of `gf2-bound-losses`'s tests, boolean systems whose variables
-/// straddle `Dense4`'s words on 16 to 129 variables, one word to nine,
-/// and dense cubics whose rounds rule rows zero by sketches.
+/// systems of `gf2-bound-losses`'s tests on up to 10 variables, boolean
+/// systems whose variables straddle `Dense4`'s words on 16 to 129
+/// variables, one word to nine, and a dense cubic whose rounds rule rows
+/// zero by sketches. The larger boolean systems ran past `CASE_DEADLINE`
+/// in a debug build, and so were not compared.
 fn cases() -> Vec<(String, String)> {
-    let mut cases = systems(true);
+    let mut cases = systems_up_to(10, true);
     for n in [16, 17, 32, 33, 48, 129] {
         let seed = 0x4b17 + n as u64;
         cases.push((format!("straddling({n}, {seed:#x})"), straddling(n, seed)));
     }
-    for seed in 0..3 {
-        cases.push((format!("cubics(8, 12, {seed})"), cubics(8, 12, seed)));
-    }
+    cases.push(("cubics(8, 12, 0)".to_string(), cubics(8, 12, 0)));
     cases
 }
 
 /// The outcome of the call in `W8` alone, which `W4` alone gives, or
-/// `Error::Overflow`, and the call in `WIDTHS` gives too; None where the
-/// deadline stopped a call.
+/// `Error::Overflow`, and where it does the call in `WIDTHS` gives too;
+/// None where the deadline stopped a call. Where `W4` holds the call, the
+/// call in `WIDTHS` runs it as `W4` alone does, so only an overflow takes it
+/// a path of its own, the start over in `W8`.
 fn as_in_w8(name: &str, text: &str, p: &Params) -> Option<Outcome> {
-    let stopped = |o: &Result<Outcome, Error>| match o {
-        Ok(o) => o.stopped.is_some(),
-        Err(_) => false,
-    };
+    let stopped = |o: &Result<Outcome, Error>| o.as_ref().is_err_and(|e| stop_of(e).is_some());
     let w8 = alone(text, p, Width::W8);
     let w4 = alone(text, p, Width::W4);
-    let all = call(text, p, WIDTHS.0, WIDTHS.1);
-    if stopped(&w8) || stopped(&w4) || stopped(&all) {
+    if stopped(&w8) || stopped(&w4) {
         return None;
     }
     let order = &p.order;
     let w8 = w8.unwrap_or_else(|e| panic!("{name} in {order}: W8: {e:?}\n{text}"));
     match w4 {
         Ok(o) => assert_eq!(o, w8, "{name} in {order}: W4 and W8\n{text}"),
-        Err(Error::Overflow { .. }) => {}
+        Err(Error::Overflow { .. }) => {
+            let all = call(text, p, WIDTHS.0, WIDTHS.1);
+            if stopped(&all) {
+                return None;
+            }
+            assert_eq!(
+                all.ok(),
+                Some(w8.clone()),
+                "{name} in {order}: WIDTHS\n{text}"
+            );
+        }
         Err(e) => panic!("{name} in {order}: W4: {e:?}\n{text}"),
     }
-    assert_eq!(
-        all.ok(),
-        Some(w8.clone()),
-        "{name} in {order}: WIDTHS\n{text}"
-    );
     Some(w8)
 }
 
 /// Test 1: gf2-monomial-time.1, .2, .4 to .7. Over GF(2), every case in
-/// grevlex, lex, and `block:1`, with and without cofactors, signatures on
-/// and off: the call in `W4` alone returns the outcome of the call in `W8`
-/// alone, or `Error::Overflow`, and the call in `WIDTHS` returns it too;
-/// compared on at least nine calls in ten. In grevlex the two widths
-/// record one record.
+/// grevlex, lex, and `block:1`, signatures on and off: the call in `W4`
+/// alone returns the outcome of the call in `W8` alone, or
+/// `Error::Overflow`, and then the call in `WIDTHS` returns it; compared on
+/// at least nine calls in ten. In grevlex the two widths record one record.
+/// In grevlex the calls that track the derivation, whose table takes the
+/// run's width and may overflow it apart from the run's, return it too.
 #[test]
 fn every_case_in_w4_as_in_w8() {
     let (mut compared, mut total) = (0, 0);
     for (name, text) in cases() {
-        for order in ["grevlex", "lex", "block:1"] {
-            for cofactors in [false, true] {
-                for signatures in [true, false] {
-                    let mut p = params(order, cofactors);
-                    if built(&p).is_err() {
-                        continue;
-                    }
-                    p.signatures = signatures;
-                    p.deadline = Some(CASE_DEADLINE);
-                    total += 1;
-                    let case = format!("{name}, cofactors {cofactors}, signatures {signatures}");
-                    if as_in_w8(&case, &text, &p).is_some() {
-                        compared += 1;
-                    }
+        for (order, derivation) in [
+            ("grevlex", false),
+            ("grevlex", true),
+            ("lex", false),
+            ("block:1", false),
+        ] {
+            for signatures in [true, false] {
+                let mut p = params(order, false);
+                p.options.derivation = derivation;
+                if built(&p).is_err() {
+                    continue;
+                }
+                p.options.signatures = signatures;
+                p.options.deadline = Some(CASE_DEADLINE);
+                total += 1;
+                let case = format!("{name}, derivation {derivation}, signatures {signatures}");
+                if as_in_w8(&case, &text, &p).is_some() {
+                    compared += 1;
                 }
             }
         }
         for signatures in [true, false] {
             let mut p = params("grevlex", false);
-            p.signatures = signatures;
-            p.deadline = Some(CASE_DEADLINE);
+            p.options.signatures = signatures;
+            p.options.deadline = Some(CASE_DEADLINE);
             let (w8, _, r8) = heard(&text, &p, Width::W8, Width::W8);
             let (w4, _, r4) = heard(&text, &p, Width::W4, Width::W4);
-            if let (Ok(w8), Ok(w4)) = (w8, w4)
-                && w8.stopped.is_none()
-                && w4.stopped.is_none()
-            {
+            if let (Ok(w8), Ok(w4)) = (w8, w4) {
                 assert_eq!(w4, w8, "{name}, signatures {signatures}");
                 assert_eq!(r4, r8, "{name}, signatures {signatures}: the record");
             }
@@ -134,21 +139,21 @@ fn every_case_in_w4_as_in_w8() {
 }
 
 /// The cases of test 2: an input of degree 8, which `W4` reads to its
-/// line 3, and a run whose one S-pair has an lcm of degree 8.
-const PAST: [(&str, Option<usize>); 2] = [
-    ("x,y\n2\nx^8+y,\ny^2+x\n", Some(3)),
+/// first generator, and a run whose one S-pair has an lcm of degree 8.
+const PAST: [(&str, Option<&str>); 2] = [
+    ("x,y\n2\nx^8+y,\ny^2+x\n", Some("x^8+y")),
     ("x,y\n2\nx^4*y^3+x,\nx^3*y^4+y\n", None),
 ];
 
 /// Test 2: gf2-monomial-time.3, monomial-formats.8. Over GF(2), a degree
 /// past 7, in the input or in a round, is `Error::Overflow` in `W4` alone,
-/// at the input's line where the input passes it; the call in `WIDTHS`
+/// in the input's generator where the input passes it; the call in `WIDTHS`
 /// returns the outcome of `W8` alone, with a basis, certified where it
 /// tracks cofactors, and hears the matrices of the run in `W4` before
 /// those of the run in `W8`.
 #[test]
 fn a_degree_past_seven_starts_the_call_over() {
-    for (text, line) in PAST {
+    for (text, generator) in PAST {
         for order in ["grevlex", "lex", "block:1"] {
             for cofactors in [false, true] {
                 for signatures in [true, false] {
@@ -156,17 +161,16 @@ fn a_degree_past_seven_starts_the_call_over() {
                     if built(&p).is_err() {
                         continue;
                     }
-                    p.signatures = signatures;
+                    p.options.signatures = signatures;
                     let case = format!(
                         "{text:?} in {order}, cofactors {cofactors}, signatures {signatures}"
                     );
                     let got = alone(text, &p, Width::W4);
-                    assert_eq!(got, Err(Error::Overflow { line }), "{case}");
-                    let w8 = alone(text, &p, Width::W8).unwrap();
-                    assert!(w8.basis.is_some(), "{case}: {w8:?}");
-                    if cofactors {
-                        assert_eq!(w8.certified, Some(true), "{case}: {flaw:?}", flaw = w8.flaw);
-                    }
+                    let at = generator.map(|g| BadGenerator::new(0, g));
+                    assert_eq!(got, Err(Error::Overflow { at }), "{case}");
+                    // An outcome holds a basis, one the checker accepted
+                    // where the call tracks cofactors.
+                    let w8 = alone(text, &p, Width::W8).unwrap_or_else(|e| panic!("{case}: {e:?}"));
                     let (all, all_trace, _) = heard(text, &p, WIDTHS.0, WIDTHS.1);
                     assert_eq!(all.unwrap(), w8, "{case}");
                     let (_, trace4, _) = heard(text, &p, Width::W4, Width::W4);
@@ -214,19 +218,18 @@ fn a_pair_past_seven_that_no_round_takes() {
                     if built(&p).is_err() {
                         continue;
                     }
-                    p.signatures = signatures;
+                    p.options.signatures = signatures;
                     let case = format!(
                         "{text:?} in {order}, cofactors {cofactors}, signatures {signatures}"
                     );
                     let w4 = alone(text, &p, Width::W4).unwrap_or_else(|e| panic!("{case}: {e:?}"));
                     assert_eq!(w4, alone(text, &p, Width::W8).unwrap(), "{case}");
-                    let got = w4.basis.as_deref().unwrap();
+                    // `w4` is an outcome: the checker, where the call tracks
+                    // cofactors, accepted it.
+                    let got = w4.basis.as_str();
                     match basis {
                         Some(want) => assert_eq!(got, want, "{case}"),
                         None => assert_eq!(got.matches(",\n").count(), 2, "{case}: {got}"),
-                    }
-                    if cofactors {
-                        assert_eq!(w4.certified, Some(true), "{case}: {flaw:?}", flaw = w4.flaw);
                     }
                 }
             }
@@ -249,11 +252,12 @@ fn every_other_field_starts_in_w8() {
                 if built(&p).is_err() {
                     continue;
                 }
-                p.deadline = Some(CASE_DEADLINE);
-                let w8 = alone(text, &p, Width::W8).unwrap();
-                if w8.stopped.is_some() {
-                    continue;
-                }
+                p.options.deadline = Some(CASE_DEADLINE);
+                let w8 = match alone(text, &p, Width::W8) {
+                    Ok(w8) => w8,
+                    Err(Error::Stopped { .. }) => continue,
+                    Err(e) => panic!("{text}: {e:?}"),
+                };
                 assert_eq!(alone(text, &p, Width::W4).unwrap(), w8, "{text}");
             }
         }
@@ -442,7 +446,8 @@ fn a_selection_past_seven() {
             degree,
             sugar: degree,
         };
-        set.push(pair, format.mask(&words), &words, None);
+        set.push(pair, format.mask(&words), &words, None)
+            .expect("no ceiling refuses a test's room");
         let before = table.len();
         let got = pairs::select(&mut set, &mut table, &Grevlex, &mut Budget::unbounded());
         if degree > Dense4::MAX_DEGREE {

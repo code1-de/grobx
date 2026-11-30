@@ -15,7 +15,7 @@ use crate::matrix::Matrix;
 use crate::monomial::{Format, Width};
 use crate::table::Table;
 
-// q-replay-time.3 cited-checked:parisse-2013 §4, steps 5 and 6 -- the lists of all possible monomials are recorded for further primes during the first prime's computation, and a row holds monomial indices relative to that ordered list
+// q-replay-time.3 cited-checked: parisse-2013 §4, steps 5 and 6 -- the lists of all possible monomials are recorded for further primes during the first prime's computation, and a row holds monomial indices relative to that ordered list
 /// What a full replay of a record built, kept for that record's replays
 /// at further primes: the replay's table, whose ids the matrices
 /// name, and the matrices.
@@ -33,7 +33,7 @@ pub(crate) struct Built {
     /// Per step of the record, in order, to the step where the replay
     /// ended.
     pub(crate) steps: Vec<Taken>,
-    // q-replay-time.11 cited-checked:berthomieu-2022a §3.4, Tracer over Q -- the computations that apply the learned data need no symbolic preprocessing
+    // q-replay-time.11 cited-checked: berthomieu-2022a §3.4, Tracer over Q -- the computations that apply the learned data need no symbolic preprocessing
     /// The inter-reduction's matrix. None where the replay ended at a
     /// constant element.
     pub(crate) inter: Option<Matrix>,
@@ -63,9 +63,9 @@ pub(crate) enum Shaping<'a> {
 /// The lift's slot for the shape of its record's replays, and its counts.
 #[derive(Default)]
 pub(crate) struct Kept {
-    // q-replay-time.9 design-checked -- the kept shape is a Box<dyn Any> with its width, which a run takes by a downcast to its format, not an enum with a variant per width (not measured)
+    // q-replay-time.9 design-checked -- the kept shape is a Box<dyn Any + Send> with its width, which a run takes by a downcast to its format, not an enum with a variant per width (not measured)
     /// The shape, the width of its format, and the `Shape<M>` boxed.
-    shape: Option<(Width, Box<dyn Any>)>,
+    shape: Option<(Width, Box<dyn Any + Send>)>,
     // q-replay-time.12 design-checked -- Kept counts the replays that ran from a shape and the shapes taken, not the test code timing the call (not measured)
     /// The replays from a kept shape whose solve ran to an end: an image, a
     /// misfit, a stop, or another error. A replay that ends at its read or

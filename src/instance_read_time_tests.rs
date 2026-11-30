@@ -28,7 +28,7 @@ use crate::shared_tests::{P, REPLAY0, REPLAY1};
 use crate::systems::Rng;
 use crate::table::Table;
 use crate::text::Header;
-use crate::{CheckerMode, Error, MonomialOrder, Params, Threads};
+use crate::{CheckerMode, Error, MonomialOrder, Params, Place, Threads};
 
 /// A drawn sparse system on n variables: 1 to 8 generators of 1 to 12
 /// terms, each term on 0 to 3 variables of exponents 1 to 3 and with 0 to
@@ -212,31 +212,34 @@ fn spellings_read_alike() {
 
 /// Test 3, instance-read-time.4 and .5: an unknown name right before a
 /// `*`, a sign, a comma, a line feed, or the text's end, and a factor
-/// missing after a `*` or a sign, give their errors at their lines.
+/// missing after a `*` or a sign, give their errors in their generator.
 #[test]
 fn errors_after_a_factor() {
-    let unknown = |text: &str, line: usize, name: &str| {
+    let unknown = |text: &str, name: &str| {
         let got = read(text);
-        let Err(Error::UnknownVariable { line: l, name: m }) = &got else {
+        let Err(Error::UnknownVariable { at, name: m }) = &got else {
             panic!("{got:?}: {text}");
         };
-        assert_eq!((*l, m.as_str()), (line, name), "{text}");
+        assert_eq!((at.index, m.as_str()), (1, name), "{text}");
     };
-    unknown("x,x1\n0\nx*x1,\nx2*x\n", 4, "x2");
-    unknown("x,x1\n0\nx*x1,\nx+x12\n", 4, "x12");
-    unknown("x,x1\n0\nx*x1,\nx1_,x\n", 4, "x1_");
-    unknown("x,x1\n0\nx*x1,\nx-\ny1\n", 5, "y1");
-    unknown("x,x1\n0\nx*x1,\nxx", 4, "xx");
-    for (text, line) in [
-        ("x,x1\n0\nx*x1,\nx*+x1\n", 4),
-        ("x,x1\n0\nx*x1,\nx1*\n,x\n", 5),
-        ("x,x1\n0\nx*x1,\nx1+-\nx\n", 4),
+    unknown("x,x1\n0\nx*x1,\nx2*x\n", "x2");
+    unknown("x,x1\n0\nx*x1,\nx+x12\n", "x12");
+    unknown("x,x1\n0\nx*x1,\nx1_,x\n", "x1_");
+    unknown("x,x1\n0\nx*x1,\nx-\ny1\n", "y1");
+    unknown("x,x1\n0\nx*x1,\nxx", "xx");
+    for text in [
+        "x,x1\n0\nx*x1,\nx*+x1\n",
+        "x,x1\n0\nx*x1,\nx1*\n,x\n",
+        "x,x1\n0\nx*x1,\nx1+-\nx\n",
     ] {
         let got = read(text);
-        let Err(Error::Syntax { line: l, .. }) = &got else {
-            panic!("{got:?}: {text}");
-        };
-        assert_eq!(*l, line, "{text}");
+        assert!(
+            matches!(
+                &got,
+                Err(Error::Syntax { place: Place::Generator(at), .. }) if at.index == 1
+            ),
+            "{got:?}: {text}"
+        );
     }
 }
 
@@ -248,7 +251,7 @@ pub(crate) fn checked(text: &str) -> crate::Outcome {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         1,
     );
-    params.checker = Some(CheckerMode::Exact);
+    params.options.checker = Some(CheckerMode::Exact);
     crate::groebner(text, &params).unwrap_or_else(|e| panic!("{e:?}: {text}"))
 }
 
@@ -269,10 +272,10 @@ fn edge_cases_certified() {
             ("x1-x10*1-x1_,x1^2*x10+x1_^2", None),
         ] {
             let text = format!("x1,x10,x1_\n{p}\n{gens}\n");
+            // `checked` returns only an outcome the exact checker certified.
             let out = checked(&text);
-            assert_eq!(out.certified, Some(true), "{text}: {out:?}");
             if let Some(want) = want {
-                assert_eq!(out.basis.as_deref(), Some(want), "{text}");
+                assert_eq!(out.basis, want, "{text}");
             }
         }
     }

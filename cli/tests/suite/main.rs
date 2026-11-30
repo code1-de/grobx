@@ -17,8 +17,12 @@
 // test-build-time.1 design-checked -- the package's integration tests are one test binary, each test file a module of it, not a test binary per file (log 0019-1)
 // test-build-time.2 design-checked -- the test files lie in tests/suite/ and cargo discovers the test targets, not autotests = false with the suite named as the one [[test]] target (not measured)
 
+// hard-memory-ceiling.4 design-checked -- the CLI's suite sets grobx's allocator as its global allocator, as the CLI's binary does, so that the crate's calls it compares the binary's with take a memory ceiling, not the memory switch's cases left out (not measured)
+#[global_allocator]
+static GLOBAL: grobx::Allocator = grobx::Allocator;
+
 mod call_report;
-mod checker_points;
+mod checker_values;
 #[cfg(unix)]
 mod cli_report_device;
 mod common;

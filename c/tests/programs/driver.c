@@ -1,17 +1,17 @@
 /* c-interface's test code: one call of grobx_groebner from C.
  *
  * driver <instance file> <order> <blocks -|k1,...,km> <threads> <seed>
- *        <deadline|-> <memory|-> <checker -|exact|points> <cofactors 0|1>
+ *        <deadline|-> <memory|-> <checker -|error> <cofactors 0|1>
  *        <cancel -|never|set|ms> <out dir>
  *
  * The order is its GROBX_* value. The text is the file's bytes and a NUL. `never` passes a cancel flag
  * that nothing raises, `set` raises it before the call, and a number of
  * milliseconds raises it from a thread of its own after that time. Each non-NULL text of the result goes to the
  * file of its name in the out dir, and standard output takes the status,
- * stopped, certified, the basis text's digest, and the version, a line
- * each. The result is freed twice. Exits 0, or 99 where the arguments or
- * the file cannot be read, an allocation fails, a text cannot be written
- * to the out dir, or the thread or grobx_digest fails.
+ * stopped, and the version, a line each. The result is freed
+ * twice. Exits 0, or 99 where the arguments or the file cannot be read, an
+ * allocation fails, a text cannot be written to the out dir, or the thread
+ * fails.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -64,6 +64,17 @@ static uint64_t number(const char *s) {
         fail(s);
     }
     return (uint64_t)v;
+}
+
+/* The decimal float `s`, which the library checks against [0, 1). */
+static double fraction(const char *s) {
+    char *end;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (errno || *end || !*s) {
+        fail(s);
+    }
+    return v;
 }
 
 /* The comma-separated sizes in `s`, their count in `*n`; NULL for `-`. */
@@ -146,13 +157,12 @@ int main(int argc, char **argv) {
     if (strcmp(argv[7], "-")) {
         p.memory = number(argv[7]);
     }
-    if (!strcmp(argv[8], "exact")) {
-        p.checker = GROBX_CHECKER_EXACT;
-    } else if (strcmp(argv[8], "-")) {
-        p.checker = GROBX_CHECKER_CHEAP;
-        p.points = (uint32_t)number(argv[8]);
+    if (strcmp(argv[8], "-")) {
+        p.checker = GROBX_CHECKER_ON;
+        p.error = fraction(argv[8]);
     }
-    p.cofactors = !strcmp(argv[9], "1");
+    if (!strcmp(argv[9], "1"))
+        p.flags |= GROBX_COFACTORS;
 #ifdef _WIN32
     HANDLE thread = NULL;
 #else
@@ -190,16 +200,11 @@ int main(int argc, char **argv) {
         pthread_join(thread, NULL);
 #endif
     }
-    char digest[65] = "-";
-    if (r.basis && grobx_digest(r.basis, digest) != GROBX_OK) {
-        fail("grobx_digest");
-    }
     put(argv[11], "basis", r.basis);
     put(argv[11], "cofactors", r.cofactors);
     put(argv[11], "flaw", r.flaw);
     put(argv[11], "error", r.error);
-    printf("status %d\nstopped %d\ncertified %d\ndigest %s\nversion %s\n", status, r.stopped,
-           r.certified, digest, grobx_version());
+    printf("status %d\nstopped %d\nversion %s\n", status, r.stopped, grobx_version());
     grobx_result_free(&r);
     grobx_result_free(&r);
     grobx_result_free(NULL);

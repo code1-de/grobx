@@ -1,23 +1,21 @@
 //! deglex-order, the item's test code: calls in the degree lexicographic
 //! order through the crate, over GF(p), GF(2), and ℚ, on the edge cases,
 //! bases computed by hand, and generated systems. Each result is canonical
-//! in deglex and accepted by the checker in it, in its matrix order of a
-//! row of ones and the unit rows of the first n − 1 variables
+//! in deglex and certified by the call's checker in it
 //! (`iterations/0157-deglex-order/plan.md`, _Test code_, 3 to 10).
 
 use std::time::Duration;
 
 use grobx::trace::NoTrace;
 use grobx::{Cancel, CheckerMode, Error, MonomialOrder, Stop};
-use grobx_checker::Mode;
 
 use crate::common::systems::boolean;
 use crate::common::{
-    EDGE_GENERATORS, P31, PRIMES, TINY, assert_accepted_in, dense, params_in, random_square,
-    random_system, reported, run, signatures_in, with_bases, with_cofactors_in,
+    EDGE_GENERATORS, P31, PRIMES, TINY, bounded, checked_in, dense, params_in, random_square,
+    random_system, reported, run, run_certified, signatures_in, with_bases,
 };
 use crate::large::over;
-use crate::orders::{Family, accepted_in, assert_ordered, learn, names};
+use crate::orders::{accepted_in, assert_ordered, learn};
 use crate::report::report;
 
 /// `EDGE_GENERATORS` with their bases over GF(65521) in deglex, each found
@@ -38,20 +36,16 @@ fn on_xyz(p: u64, generators: &str) -> String {
     format!("x,y,z\n{p}\n{generators}\n")
 }
 
-/// The outcome of `text` in deglex with cofactors, ordered in deglex and
-/// accepted by the checker in its exact mode; over GF(p) its leading
-/// coefficients 1 as well, over ℚ its scaling the checker's verdict on a
-/// reduced basis.
+/// The outcome of `text` in deglex with the exact checker, ordered in
+/// deglex and certified; over GF(p) its leading coefficients 1 as well,
+/// over ℚ its scaling the checker's verdict on a reduced basis.
 fn in_deglex(case: &str, text: &str) -> grobx::Outcome {
     if text.lines().nth(1) == Some("0") {
-        let outcome = run(text, &with_cofactors_in("deglex", 0x0de7));
-        let basis = outcome.basis.as_deref().unwrap();
-        assert_ordered(case, text, basis, "deglex");
-        let order = Family::Deglex.checker(names(text).len());
-        assert_accepted_in(case, text, &outcome, &order, Mode::Exact);
+        let outcome = run_certified(text, &checked_in("deglex", 0x0de7));
+        assert_ordered(case, text, &outcome.basis, "deglex");
         outcome
     } else {
-        accepted_in(case, text, "deglex", Mode::Exact)
+        accepted_in(case, text, "deglex")
     }
 }
 
@@ -62,7 +56,8 @@ fn the_name_of_deglex() {
     assert_eq!(order, MonomialOrder::Deglex);
     assert_eq!(order.to_string(), "deglex");
     let three = "x,y,z\n65521\nx*y-z,\ny^2-x*z,\nz^3-x\n";
-    assert!(run(three, &params_in("deglex", 1)).basis.is_some());
+    let got = grobx::groebner(three, &params_in("deglex", 1));
+    assert!(got.is_ok(), "{got:?}");
 }
 
 /// Test 4: the edge cases over GF(65521), each with its basis written above,
@@ -71,7 +66,7 @@ fn the_name_of_deglex() {
 fn the_edge_cases_in_deglex() {
     for (name, generators, want) in EDGE_DEGLEX {
         let text = on_xyz(65521, generators);
-        let basis = in_deglex(name, &text).basis.unwrap();
+        let basis = in_deglex(name, &text).basis;
         assert_eq!(basis, want, "{name}");
     }
     for p in [2, 0] {
@@ -97,11 +92,11 @@ fn bases_computed_by_hand() {
     ];
     for &(generators, p, want) in cases {
         let text = format!("x,y,z\n{p}\n{generators}\n");
-        let basis = in_deglex(generators, &text).basis.unwrap();
+        let basis = in_deglex(generators, &text).basis;
         assert_eq!(basis, want, "{generators} over {p}");
     }
     let text = on_xyz(65521, "x*z-y^2,\ny^3-1");
-    let grevlex = run(&text, &params_in("grevlex", 1)).basis.unwrap();
+    let grevlex = run(&text, &params_in("grevlex", 1)).basis;
     assert_eq!(
         grevlex,
         "[y^2+65520*x*z,\nx*y*z+65520,\nx^2*z^2+65520*y]:\n"
@@ -152,15 +147,15 @@ fn generated() -> Vec<(String, String)> {
     out
 }
 
-/// Test 7: every generated system in deglex, accepted by the checker in its
-/// exact mode, the same basis without cofactors, and the same with
+/// Test 7: every generated system in deglex, certified by the exact
+/// checker, the same basis without the checker, and the same with
 /// signatures off as with them on.
 #[test]
 fn generated_systems_in_deglex() {
     for (name, text) in generated() {
-        let cofactors = in_deglex(&name, &text).basis;
+        let checked = in_deglex(&name, &text).basis;
         let on = run(&text, &signatures_in("deglex", true, 3)).basis;
-        assert_eq!(cofactors, on, "{name}: with cofactors and without\n{text}");
+        assert_eq!(checked, on, "{name}: with the checker and without\n{text}");
         let off = run(&text, &signatures_in("deglex", false, 5)).basis;
         assert_eq!(on, off, "{name}: signatures on and off\n{text}");
     }
@@ -171,23 +166,11 @@ fn generated_systems_in_deglex() {
 #[test]
 fn the_checker_parameter_in_deglex() {
     for (name, text) in generated().into_iter().step_by(3) {
-        for mode in [
-            CheckerMode::Exact,
-            CheckerMode::Cheap {
-                points: std::num::NonZeroU32::new(6).unwrap(),
-            },
-        ] {
+        for mode in [CheckerMode::Exact, bounded()] {
             let mut p = params_in("deglex", 5);
-            p.checker = Some(mode);
-            let outcome = run(&text, &p);
-            assert_eq!(
-                outcome.certified,
-                Some(true),
-                "{name}, {mode:?}: {flaw:?}",
-                flaw = outcome.flaw
-            );
-            assert_eq!(outcome.flaw, None, "{name}");
-            assert_eq!(outcome.cofactors, None, "{name}");
+            p.options.checker = Some(mode);
+            let outcome = run_certified(&text, &p);
+            assert_eq!(outcome.cofactors, None, "{name}, {mode:?}");
         }
     }
 }
@@ -197,24 +180,48 @@ fn the_checker_parameter_in_deglex() {
 fn every_bound_stops_a_deglex_run() {
     let text = dense(8, 3, 65521, 1);
     let mut p = params_in("deglex", 1);
-    p.deadline = Some(Duration::ZERO);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline));
-    assert_eq!(outcome.basis, None);
+    p.options.deadline = Some(Duration::ZERO);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 
     let mut p = params_in("deglex", 1);
     let cancel = Cancel::new();
     cancel.set();
-    p.cancel = Some(cancel);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel));
-    assert_eq!(outcome.basis, None);
+    p.options.cancel = Some(cancel);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 
     let mut p = params_in("deglex", 1);
-    p.memory = Some(1);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Memory));
-    assert_eq!(outcome.basis, None);
+    p.options.memory = Some(1);
+    let got = grobx::groebner(&text, &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Memory,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }
 
 /// Test 10: the call report's `call` line and every `run` line name

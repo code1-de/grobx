@@ -20,18 +20,18 @@ use crate::rebuilt_reducer_tests::{TIMES, reported};
 use crate::report_tests::{Line, lines};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_sparse};
-use crate::{CheckerMode, MonomialOrder, Params, Stop};
+use crate::{CheckerMode, Error, MonomialOrder, Params, Stop};
 
 /// What a call returns: the basis text, the cofactor text, and the
 /// report's lines.
-type Call = (Option<String>, Option<String>, Vec<Line>);
+type Call = (String, Option<String>, Vec<Line>);
 
 /// The call of `text` under `bound`, which must not stop.
 fn call(text: &str, params: &Params, bound: Option<usize>) -> Call {
     NARROW_BOUND.set(bound);
-    let outcome = crate::groebner(text, params).unwrap_or_else(|e| panic!("{e:?} on\n{text}"));
+    let outcome = crate::groebner(text, params);
     NARROW_BOUND.set(None);
-    assert!(outcome.stopped.is_none(), "the call stopped: {outcome:?}");
+    let outcome = outcome.unwrap_or_else(|e| panic!("{e:?} on\n{text}"));
     (
         outcome.basis,
         outcome.cofactors,
@@ -109,7 +109,7 @@ fn the_calls_stay() {
             ] {
                 for signatures in [false, true] {
                     let mut params = reported(MonomialOrder::Grevlex);
-                    params.signatures = signatures;
+                    params.options.signatures = signatures;
                     let name = format!("{system}-p{p}-{s}, signatures {signatures}");
                     let (_, narrow) = pair(&name, &text, &params);
                     let w = widths(&narrow.2);
@@ -170,8 +170,8 @@ fn other_orders_and_cofactors() {
     }
     for p in [65521, 0] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if built(&params).is_err() {
             continue;
         }
@@ -196,19 +196,22 @@ fn the_edge_cases() {
 fn a_stop_inside_a_narrow_build() {
     let text = random_sparse(5, 65521, 1);
     let params = reported(MonomialOrder::Grevlex);
-    let full = call(&text, &params, None).0.unwrap();
+    let full = call(&text, &params, None).0;
     for bound in [None, Some(8)] {
         for ms in [0, 1, 2, 4, 8, 16, 32] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.deadline = Some(Duration::from_millis(ms));
+            params.options.deadline = Some(Duration::from_millis(ms));
             NARROW_BOUND.set(bound);
-            let outcome = crate::groebner(&text, &params).unwrap();
+            let got = crate::groebner(&text, &params);
             NARROW_BOUND.set(None);
             let name = format!("{ms} ms at {bound:?}");
-            match outcome.stopped {
-                Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{name}: {outcome:?}"),
-                None => assert_eq!(outcome.basis.unwrap(), full, "{name}"),
-                Some(Stop::Cancel | Stop::Memory) => panic!("{name}: {outcome:?}"),
+            match got {
+                Err(Error::Stopped {
+                    stop: Stop::Deadline,
+                    ..
+                }) => {}
+                Ok(outcome) => assert_eq!(outcome.basis, full, "{name}"),
+                Err(e) => panic!("{name}: {e:?}"),
             }
         }
     }

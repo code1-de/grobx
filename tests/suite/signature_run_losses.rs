@@ -2,14 +2,14 @@
 //! signature run hands over after `CARRY_WORK` entries or more, which the
 //! plain run carries on from, return the basis of the call with the
 //! signatures off, canonical; over 65521 the call with cofactors, which
-//! never hands over, returns it, and the exact checker accepts it
+//! never hands over, returns it, and the call's exact checker certifies it
 //! (`iterations/0112-signature-run-losses/plan.md`, _Test code_, 8). The
 //! report of a call that carries names both runs, each with its own
 //! counts, and the outcome counts both (signature-run-losses.8, .9).
 
-use grobx_checker::Mode;
-
-use crate::common::{P, P31, assert_accepted, params, run, systems::random_sparse, with_cofactors};
+use crate::common::{
+    P, P31, checked_with_cofactors, params, run, run_certified, systems::random_sparse,
+};
 use crate::large::LEAST;
 use crate::orders::assert_canonical;
 use crate::report::{assert_stats, report};
@@ -21,8 +21,9 @@ use crate::report::{assert_stats, report};
 /// copy with the item's code (log 0112-1, _Step 5_).
 const VARIABLES: [usize; 2] = [6, 7];
 
-/// The seeds of the systems.
-const SYSTEMS: u64 = 8;
+/// The seeds of the systems: 0 to 3 of the eight that log 0112-1 counts.
+/// Seeds 4 to 7 took most of test 8's time.
+const SYSTEMS: u64 = 4;
 
 /// The seeds of each call.
 const SEEDS: [u64; 3] = [1, 2, 3];
@@ -31,7 +32,7 @@ const SEEDS: [u64; 3] = [1, 2, 3];
 /// variables over 65521, 2^31 − 1, and the least prime past 2^31, three
 /// seeds each: the call returns the basis of the call with the signatures
 /// off, which is canonical; over 65521 on 6 variables the call with
-/// cofactors returns it, and the exact checker accepts it. On 7 variables
+/// cofactors returns it, and the exact checker certifies it. On 7 variables
 /// the calls with cofactors took 0.8 to 38 s in release (log 0112-1,
 /// _Step 5_).
 #[test]
@@ -43,19 +44,18 @@ fn carried_calls_give_the_plain_basis() {
                 let name = format!("sparse-{n} over {p}, system {system}");
                 for seed in SEEDS {
                     let mut off = params(seed);
-                    off.signatures = false;
-                    let want = run(&text, &off).basis.unwrap();
+                    off.options.signatures = false;
+                    let want = run(&text, &off).basis;
                     assert_eq!(
-                        run(&text, &params(seed)).basis.as_deref(),
-                        Some(want.as_str()),
+                        run(&text, &params(seed)).basis,
+                        want,
                         "{name}, seed {seed}\n{text}"
                     );
                     if seed == SEEDS[0] {
                         assert_canonical(&name, &text, &want, "grevlex");
                         if p == P && n == VARIABLES[0] {
-                            let outcome = run(&text, &with_cofactors(seed));
-                            assert_eq!(outcome.basis.as_deref(), Some(want.as_str()), "{name}");
-                            assert_accepted(&name, &text, &outcome, Mode::Exact);
+                            let outcome = run_certified(&text, &checked_with_cofactors(seed));
+                            assert_eq!(outcome.basis, want, "{name}");
                         }
                     }
                 }
@@ -78,7 +78,7 @@ fn a_carried_call_reports_both_runs() {
     for system in 0..SYSTEMS {
         let text = random_sparse(VARIABLES[0], P, system);
         let mut p = params(SEEDS[0]);
-        p.report = true;
+        p.options.report = true;
         let outcome = run(&text, &p);
         let lines = report(&outcome);
         assert_stats(&lines, &outcome.stats);

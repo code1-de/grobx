@@ -1,11 +1,8 @@
 //! redundant-round-pairs, the item's integration tests: under the
 //! production bounds of the split, a call with the signatures off, whose
 //! plain run selects every round's pairs, returns the basis of the call
-//! with them on, canonical, and the basis the exact checker accepts with
-//! cofactors (`iterations/0095-redundant-round-pairs/plan.md`, _Test code_,
-//! 6 and 7).
-
-use grobx_checker::Mode;
+//! with them on, canonical, and the basis the exact checker certifies
+//! (`iterations/0095-redundant-round-pairs/plan.md`, _Test code_, 6 and 7).
 
 use crate::common::{EDGE_GENERATORS, GF31_PRIMES, random_square, random_system, signatures_in};
 use crate::orders::{accepted_in, assert_canonical};
@@ -13,7 +10,7 @@ use crate::q::accepted_q;
 
 /// In grevlex over GF(p): the call with the signatures off returns the
 /// basis of the call with them on, canonical, and the basis of the call
-/// with cofactors, which the exact checker accepts.
+/// with the exact checker, which certifies it.
 pub(crate) fn same(case: &str, instance: &str) {
     let basis = |signatures: bool| {
         grobx::groebner(instance, &signatures_in("grevlex", signatures, 0x5e1f))
@@ -21,20 +18,14 @@ pub(crate) fn same(case: &str, instance: &str) {
             .basis
     };
     let off = basis(false);
-    assert!(off.is_some(), "{case}: no basis\n{instance}");
     assert_eq!(off, basis(true), "{case}: signatures on\n{instance}");
-    let off = off.unwrap();
     assert_canonical(case, instance, &off, "grevlex");
-    let accepted = accepted_in(case, instance, "grevlex", Mode::Exact);
-    assert_eq!(
-        accepted.basis.as_deref(),
-        Some(off.as_str()),
-        "{case}: cofactors\n{instance}"
-    );
+    let accepted = accepted_in(case, instance, "grevlex");
+    assert_eq!(accepted.basis, off, "{case}: with the checker\n{instance}");
 }
 
 /// Test 6: the edge cases of `OBJECTIVES.md` over 7, 65521, and 2^31 − 1 in
-/// grevlex, and in lex and `block:1` with cofactors; over ℚ in grevlex.
+/// grevlex, and in lex and `block:1` with the checker; over ℚ in grevlex.
 #[test]
 fn the_edge_cases() {
     for (case, generators) in EDGE_GENERATORS {
@@ -43,7 +34,7 @@ fn the_edge_cases() {
             let name = format!("{case} over {p}");
             same(&name, &instance);
             for order in ["lex", "block:1"] {
-                accepted_in(&name, &instance, order, Mode::Exact);
+                accepted_in(&name, &instance, order);
             }
         }
         accepted_q(

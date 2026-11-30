@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::num::NonZeroUsize;
 
-use crate::f4::{Handover, LARGE, LARGE_DIVISIBLE, LARGE_LEAST, LARGE_ZEROS};
+use crate::f4::{EARLY_ZEROS, Handover, LARGE, LARGE_DIVISIBLE, LARGE_LEAST, LARGE_ZEROS};
 use crate::report_tests::lines;
 use crate::shared_tests::systems;
 use crate::{CheckerMode, MonomialOrder, Params, Threads};
@@ -43,7 +43,7 @@ fn the_large_round_reads_its_shares() {
     let (made, d, z) = (LARGE, least_divisible(LARGE), most_zeros(LARGE));
     for combines in [true, false] {
         let calls = Cell::new(0);
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         assert!(after(&mut h, made, z, d, &calls), "combines {combines}");
         assert_eq!(h.tests().large, Some(true), "combines {combines}");
         assert_eq!(h.tests().outgrown, Some(false), "combines {combines}");
@@ -54,12 +54,12 @@ fn the_large_round_reads_its_shares() {
             ("one zero more", made, z + 1, d),
         ];
         for (case, made, zeros, n) in cases {
-            let mut h = Handover::new(combines);
+            let mut h = Handover::new(combines, EARLY_ZEROS);
             assert!(!after(&mut h, made, zeros, n, &calls), "{case}");
             assert_eq!(h.tests().large, Some(false), "{case}");
         }
         let short = LARGE - 1;
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         let n = least_divisible(short);
         assert!(!after(&mut h, short, 0, n, &calls), "one element short");
         assert_eq!(h.tests().large, None, "one element short");
@@ -73,7 +73,7 @@ fn the_large_round_reads_its_shares() {
 #[test]
 fn the_large_round_reads_every_round() {
     let calls = Cell::new(0);
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     let made = 2 * LARGE;
     // Too many zeros, then too few divisible elements: the run stays.
     assert!(!after(&mut h, made, most_zeros(made) + 1, made / 2, &calls));
@@ -101,26 +101,26 @@ fn the_earlier_tests_go_first() {
     let made = LARGE;
     let (d, z) = (least_divisible(made), most_zeros(made));
     // The early round, which reduced fewer rows to zero than a quarter.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(h.after_round(true, false, made, z, || Ok(d)).unwrap());
     assert_eq!(h.tests().early, Some(true));
     assert_eq!(h.tests().large, None);
     // The gap round, which reduced fewer rows to zero than half.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(h.after_round(false, true, made, z, || Ok(d)).unwrap());
     assert_eq!(h.tests().gap, Some(true));
     assert_eq!(h.tests().large, None);
     // An outgrown round: 8 in 10 of its elements divisible.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(after(&mut h, made, z, made * 8 / 10, &calls));
     assert_eq!(h.tests().outgrown, Some(true));
     assert_eq!(h.tests().large, None);
     // The large-round test hands over, and the run asks no pair-work test.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(after(&mut h, made, z, d, &calls));
     assert_eq!(h.tests().pair_work, None);
     // It keeps the run, and the pair-work test reads the round.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(!after(&mut h, made, z + 1, d, &calls));
     assert!(h.after_pairs(u64::MAX, 1));
     assert_eq!(h.tests().large, Some(false));
@@ -135,7 +135,7 @@ fn reported(seed: u64) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         seed,
     );
-    params.report = true;
+    params.options.report = true;
     params
 }
 
@@ -153,7 +153,7 @@ fn call(text: &str, params: &Params, least: Option<usize>) -> Option<(String, Ve
         .filter(|l| l.kind == "handover")
         .filter_map(|l| l.get("large").map(str::to_string))
         .collect();
-    Some((outcome.basis.unwrap(), large))
+    Some((outcome.basis, large))
 }
 
 /// Test 4: cyclic-9-unsolved.1 and .5 with the large-round test lowered to
@@ -178,8 +178,8 @@ fn lowered_large_rounds_leave_every_basis() {
     assert!(handed > 0, "no call handed over by the lowered test");
     for (i, text) in systems(65521, 12, 4).iter().enumerate() {
         let mut params = reported(0x1a7f ^ i as u64);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         let Some((want, _)) = call(text, &params, None) else {
             continue;
         };

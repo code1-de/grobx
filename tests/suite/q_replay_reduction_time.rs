@@ -61,7 +61,7 @@ fn systems(p: u64, small: bool) -> Vec<(String, String)> {
 
 fn plain(order: &str, signatures: bool) -> Params {
     let mut p = params_in(order, 1);
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
@@ -72,13 +72,14 @@ fn a_public_record_is_whole() {
         let mut learned = Counts::default();
         let (outcome, record) = grobx::learn(&text, &params, &mut learned)
             .unwrap_or_else(|e| panic!("{name}: {e:?}\n{text}"));
-        let record = record.unwrap_or_else(|| panic!("{name}: no record"));
         let mut replayed = Counts::default();
         let there = over(&text, P31);
-        let replay = grobx::replay(&there, &params, &record, &mut replayed)
-            .unwrap_or_else(|e| panic!("{name}: the replay failed: {e:?}\n{text}"));
-        assert!(replay.basis.is_some(), "{name}: the replay stopped");
-        let unit = outcome.basis.as_deref() == Some("[1]:\n");
+        let got = grobx::replay(&there, &params, &record, &mut replayed);
+        assert!(
+            got.is_ok(),
+            "{name}: the replay failed or stopped: {got:?}\n{text}"
+        );
+        let unit = outcome.basis == "[1]:\n";
         let rounds = |c: &Counts| {
             let n = if unit {
                 c.0.len()
@@ -103,14 +104,15 @@ fn calls_over_q_skip_and_keep_their_basis() {
             for signatures in [false, true] {
                 let name = format!("{name}, {order}, signatures {signatures}");
                 let mut checked = plain(order, signatures);
-                checked.cofactors = true;
-                checked.checker = Some(CheckerMode::Exact);
-                checked.report = true;
+                checked.options.cofactors = true;
+                checked.options.checker = Some(CheckerMode::Exact);
+                checked.options.report = true;
+                // Certified: a rejection is `Error::Rejected`, on which the
+                // unwrap panics.
                 let with = grobx::groebner(&text, &checked)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}\n{text}"));
-                assert_eq!(with.certified, Some(true), "{name}: {with:?}");
                 let mut reported = plain(order, signatures);
-                reported.report = true;
+                reported.options.report = true;
                 let without = grobx::groebner(&text, &reported)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}\n{text}"));
                 assert_eq!(with.basis, without.basis, "{name}");

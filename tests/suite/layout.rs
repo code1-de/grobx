@@ -2,7 +2,8 @@
 //! test of the inventory, the tests the 32 integration test binaries ran
 //! but those removed on purpose since (test-build-time.7), every test
 //! file of the workspace is a module of its package's suite
-//! (test-build-time.6), and grobx-python's lib holds no unit test, since
+//! (test-build-time.6) but grobx's `tests/foreign_allocator.rs`
+//! (hard-memory-ceiling.3), and grobx-python's lib holds no unit test, since
 //! cargo compiles it as no test binary (test-build-time.5).
 
 use std::collections::BTreeSet;
@@ -61,11 +62,10 @@ fn every_test_of_the_inventory_is_listed() {
 }
 
 /// The `tests/` directory of each package of the workspace.
-fn test_dirs() -> [PathBuf; 5] {
+fn test_dirs() -> [PathBuf; 4] {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     [
         root.join("tests"),
-        root.join("checker").join("tests"),
         root.join("python").join("tests"),
         root.join("cli").join("tests"),
         root.join("c").join("tests"),
@@ -93,11 +93,23 @@ fn declared(main: &str) -> BTreeSet<&str> {
         .collect()
 }
 
+// the refusal under another global allocator is tested in a test binary of its own, which sets none, as the suite's global allocator is grobx's
+/// The one test binary beside grobx's suite, whose program sets no global
+/// allocator.
+fn beside() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("foreign_allocator.rs")
+}
+
 // test-build-time.6 design-checked -- a test fails where a test file lies outside its package's suite or a file of the suite is not declared, not a comment in main.rs asking for it (log 0019-1)
 #[test]
 fn every_test_file_is_a_module_of_the_suite() {
     for tests in test_dirs() {
-        let loose: Vec<PathBuf> = entries(&tests).into_iter().filter(|p| is_rust(p)).collect();
+        let loose: Vec<PathBuf> = entries(&tests)
+            .into_iter()
+            .filter(|p| is_rust(p) && *p != beside())
+            .collect();
         assert!(
             loose.is_empty(),
             "{tests}: test files outside tests/suite/, each compiled as a test binary of its own: \

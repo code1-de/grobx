@@ -14,7 +14,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::budget::Budget;
 use crate::field::{Field, Gf31};
 use crate::id::{MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, KEPT_BOUND, KEPT_OFF, Matrix};
+use crate::matrix::{Buffers, KEPT_BOUND, KEPT_OFF, Matrix};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
@@ -24,7 +24,8 @@ use crate::shared_tests::reported_budget;
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_sparse};
 use crate::table::Table;
-use crate::{MonomialOrder, Params, Stop, Threads};
+use crate::waves;
+use crate::{Error, MonomialOrder, Params, Stop, Threads};
 
 /// The stage times of a round line, which the two calls of a pair differ
 /// in.
@@ -36,19 +37,18 @@ pub(crate) const TIMES: [&str; 8] = [
 /// report on, the signatures off.
 pub(crate) fn reported(order: MonomialOrder) -> Params {
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), 1);
-    params.report = true;
-    params.signatures = false;
+    params.options.report = true;
+    params.options.signatures = false;
     params
 }
 
 /// What a call returns: the basis text and the report's lines.
-pub(crate) type Call = (Option<String>, Vec<Line>);
+pub(crate) type Call = (String, Vec<Line>);
 
 /// The basis text and the report's lines of a call of `text` that must
 /// not stop.
 pub(crate) fn call(text: &str, params: &Params) -> Call {
     let outcome = crate::groebner(text, params).unwrap_or_else(|e| panic!("{e:?} on\n{text}"));
-    assert!(outcome.stopped.is_none(), "the call stopped: {outcome:?}");
     (outcome.basis, lines(outcome.report.as_deref().unwrap()))
 }
 
@@ -227,15 +227,17 @@ fn kept_rows_are_counted() {
 fn a_stop_inside_a_build_that_holds_kept_rows() {
     let text = random_sparse(5, 65521, 1);
     let params = reported(MonomialOrder::Grevlex);
-    let full = call(&text, &params).0.unwrap();
+    let full = call(&text, &params).0;
     for ms in [0, 1, 2, 4, 8, 16, 32] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.deadline = Some(Duration::from_millis(ms));
-        let outcome = crate::groebner(&text, &params).unwrap();
-        match outcome.stopped {
-            Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{ms} ms: {outcome:?}"),
-            None => assert_eq!(outcome.basis.unwrap(), full, "{ms} ms"),
-            Some(Stop::Cancel | Stop::Memory) => panic!("{ms} ms: {outcome:?}"),
+        params.options.deadline = Some(Duration::from_millis(ms));
+        match crate::groebner(&text, &params) {
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            }) => {}
+            Ok(outcome) => assert_eq!(outcome.basis, full, "{ms} ms"),
+            Err(e) => panic!("{ms} ms: {e:?}"),
         }
     }
 }
@@ -323,7 +325,7 @@ fn a_kept_row_is_taken_and_the_rest_compacted() {
     let mut second = first.clone();
     second.extend(halves(&mut table, &basis, 2, 4));
     let mut bufs: Buffers<Gf31> = Buffers::new();
-    let m1 = matrix::build(
+    let m1 = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -335,7 +337,7 @@ fn a_kept_row_is_taken_and_the_rest_compacted() {
     let reducers: Vec<RowSource> = m1.rows[m1.given..].to_vec();
     assert_eq!(reducers.len(), 2, "round 1's reducers");
     bufs.keep(m1);
-    let m2 = matrix::build(
+    let m2 = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -345,7 +347,7 @@ fn a_kept_row_is_taken_and_the_rest_compacted() {
     )
     .unwrap();
     let mut fresh: Buffers<Gf31> = Buffers::new();
-    let m2_fresh = matrix::build(
+    let m2_fresh = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -364,7 +366,7 @@ fn a_kept_row_is_taken_and_the_rest_compacted() {
     // Under a bound of 0 the kept rows go at the first row, and the matrix
     // is the same still.
     let mut again: Buffers<Gf31> = Buffers::new();
-    let m1_again = matrix::build(
+    let m1_again = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -375,7 +377,7 @@ fn a_kept_row_is_taken_and_the_rest_compacted() {
     .unwrap();
     again.keep(m1_again);
     KEPT_BOUND.set(Some(0));
-    let m2_bounded = matrix::build(
+    let m2_bounded = waves::build(
         &mut table,
         &basis,
         &Grevlex,

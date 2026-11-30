@@ -31,6 +31,9 @@ pub(crate) enum Halt {
     // gf2-signature-losses.6 design-checked -- a run past its bound on the row work halts with a variant of the crate's halt, not a variant of the public Stop nor a flag the call reads after a cancel (not measured)
     /// The run's row work passed the bound set on it (`Budget::outworked`).
     Outworked,
+    /// A thread the call asks for that the system refuses to start
+    /// (`Budget::crew`).
+    Threads,
 }
 
 impl From<Overflow> for Halt {

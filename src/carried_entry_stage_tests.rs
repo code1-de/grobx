@@ -163,9 +163,9 @@ fn entries(case: &str, lines: &[Line]) -> Vec<Entry> {
 /// as `signatures` says, and cofactors as `cofactors` says.
 fn params(order: MonomialOrder, seed: u64, signatures: bool, cofactors: bool) -> Params {
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), seed);
-    params.report = true;
-    params.signatures = signatures;
-    params.cofactors = cofactors;
+    params.options.report = true;
+    params.options.signatures = signatures;
+    params.options.cofactors = cofactors;
     params
 }
 

@@ -12,7 +12,7 @@ use crate::pairs::{self, Pair, PairSet, SPLIT_BOUNDS, SPLIT_LEAST, SPLIT_TAKE};
 use crate::report_tests::lines;
 use crate::shared_tests::{OFF, rng, systems};
 use crate::table::Table;
-use crate::{CheckerMode, MonomialOrder, Params, Threads};
+use crate::{CheckerMode, Error, MonomialOrder, Params, Threads};
 
 /// The degree of the lcms of `Lcms`.
 const LCM_DEGREE: u32 = 16_000;
@@ -60,7 +60,8 @@ impl Lcms {
     /// number after the last.
     fn push(&self, set: &mut PairSet<u64>, from: usize, n: usize, sugar: u32) -> usize {
         for k in from..from + n {
-            set.push(Self::pair(k, sugar), 1, &self.words[k..=k], None);
+            set.push(Self::pair(k, sugar), 1, &self.words[k..=k], None)
+                .expect("no ceiling refuses a test's room");
         }
         from + n
     }
@@ -206,14 +207,15 @@ fn dropped_pairs_are_neither_counted_nor_taken() {
 /// its report and the signatures as `signatures` says.
 fn reported(order: MonomialOrder, seed: u64, signatures: bool) -> Params {
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), seed);
-    params.report = true;
-    params.signatures = signatures;
+    params.options.report = true;
+    params.options.signatures = signatures;
     params
 }
 
 /// The basis text of the call of `text` and the `deferred` counts of its
 /// report's round lines, under the split `bounds`; None where an error
-/// ended the call.
+/// ended the call. A stop and the checker's rejection fail the test, as the
+/// callers skip a None.
 fn call(
     text: &str,
     params: &Params,
@@ -222,6 +224,10 @@ fn call(
     SPLIT_BOUNDS.set(bounds);
     let outcome = crate::groebner(text, params);
     SPLIT_BOUNDS.set(None);
+    assert!(
+        !matches!(outcome, Err(Error::Stopped { .. } | Error::Rejected { .. })),
+        "a stop or a rejection: {outcome:?}\n{text}"
+    );
     let outcome = outcome.ok()?;
     let report = outcome.report.unwrap();
     let deferred = lines(&report)
@@ -229,7 +235,7 @@ fn call(
         .filter(|l| l.kind == "round")
         .filter_map(|l| l.get("deferred").map(|v| v.parse().unwrap()))
         .collect();
-    Some((outcome.basis.unwrap(), deferred))
+    Some((outcome.basis, deferred))
 }
 
 /// Test 4: redundant-round-pairs.1, .4, and .6 with the split lowered:
@@ -261,8 +267,8 @@ fn lowered_splits_leave_every_basis() {
     assert!(deferred > 0, "no round of a lowered split left pairs");
     for (i, text) in systems(65521, 12, 4).iter().enumerate() {
         let mut params = reported(MonomialOrder::Grevlex, 0x5e1d ^ i as u64, false);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         let Some((want, _)) = call(text, &params, OFF) else {
             continue;
         };

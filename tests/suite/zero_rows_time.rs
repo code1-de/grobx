@@ -6,12 +6,10 @@
 
 use grobx::trace::{NoTrace, Record};
 use grobx::{Outcome, Params};
-use grobx_checker::Mode;
 
 use crate::common::{
-    EDGE_GENERATORS, Listening, P, P31, assert_accepted, params, run,
+    EDGE_GENERATORS, Listening, P, P31, checked, params, run, run_certified,
     systems::{random_binomials, random_sparse},
-    with_cofactors,
 };
 use crate::report::{of, report as lines_of};
 
@@ -21,18 +19,13 @@ const P61: u64 = (1 << 61) - 1;
 /// `params` with signatures on or off.
 fn with(seed: u64, signatures: bool) -> Params {
     let mut p = params(seed);
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
 /// `text`'s learn with the trace `T`: its outcome and record.
 fn learn<T: grobx::trace::Trace>(text: &str, params: &Params, trace: &mut T) -> (Outcome, Record) {
-    let (outcome, record) =
-        grobx::learn(text, params, trace).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
-    (
-        outcome,
-        record.expect("a learn that returns a basis has a record"),
-    )
+    grobx::learn(text, params, trace).unwrap_or_else(|e| panic!("{e:?}\n{text}"))
 }
 
 /// Test 8: learn-zero-time.1, .4, .5. `grobx::learn` with `NoTrace`, whose
@@ -90,8 +83,8 @@ fn a_record_learned_with_tests_replays() {
 /// systems over ℚ and a random sparse one on five variables, signatures
 /// off and on, under three seeds: the call returns the basis of the call
 /// whose trace listens, whose pair learn reduces each row on its own, and
-/// of the call with cofactors, which the checker accepts in the exact
-/// mode. With signatures off the pair learn's first run is its plain run,
+/// of the call with the exact checker, which certifies it. With
+/// signatures off the pair learn's first run is its plain run,
 /// which the report names `reduce=tests`. Over the cases the calls whose
 /// trace listens reduce more rows.
 #[test]
@@ -106,17 +99,16 @@ fn calls_over_q_whose_learn_takes_tests() {
             for seed in 0..3u64 {
                 let name = format!("{system} over ℚ, signatures {signatures}, seed {seed}");
                 let mut plain = with(0x7ea ^ seed, signatures);
-                plain.report = true;
+                plain.options.report = true;
                 let outcome = run(text, &plain);
                 let listened = grobx::groebner_with(text, &plain, &mut Listening)
                     .unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 assert_eq!(outcome.basis, listened.basis, "{name}");
                 tested += outcome.stats.reduced;
                 alone += listened.stats.reduced;
-                let mut tracked = with_cofactors(0x7ea ^ seed);
-                tracked.signatures = signatures;
-                let reference = run(text, &tracked);
-                assert_accepted(&name, text, &reference, Mode::Exact);
+                let mut tracked = checked(0x7ea ^ seed);
+                tracked.options.signatures = signatures;
+                let reference = run_certified(text, &tracked);
                 assert_eq!(outcome.basis, reference.basis, "{name}");
                 let lines = lines_of(&outcome);
                 let first = &of(&lines, "run")[0];
@@ -139,8 +131,8 @@ fn calls_over_q_whose_learn_takes_tests() {
 }
 
 /// Test 11: the edge cases of `OBJECTIVES.md`. Over ℚ, signatures off and
-/// on: the call with cofactors that the checker accepts in the exact mode,
-/// and the call without them returns the same basis. Over 65521 through
+/// on: the call with the exact checker that certifies it, and the call
+/// without it returns the same basis. Over 65521 through
 /// `grobx::learn`: with `NoTrace` and with a listening trace, the same
 /// basis and the same record.
 #[test]
@@ -149,10 +141,9 @@ fn the_edge_cases() {
         for signatures in [false, true] {
             let name = format!("{case}, signatures {signatures}");
             let q = format!("x,y,z\n0\n{generators}\n");
-            let mut tracked = with_cofactors(0x7eb);
-            tracked.signatures = signatures;
-            let reference = run(&q, &tracked);
-            assert_accepted(&name, &q, &reference, Mode::Exact);
+            let mut tracked = checked(0x7eb);
+            tracked.options.signatures = signatures;
+            let reference = run_certified(&q, &tracked);
             assert_eq!(
                 run(&q, &with(0x7eb, signatures)).basis,
                 reference.basis,

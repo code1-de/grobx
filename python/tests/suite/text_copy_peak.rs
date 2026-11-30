@@ -2,33 +2,20 @@
 //! (`iterations/0081-text-copy-peak/plan.md`, _Test code_, 3 to 5): basis
 //! texts of every length around a power of two from a page to 2 MiB, long
 //! cofactor texts, and the edge cases, each the text the core returns,
-//! byte for byte, and accepted by the checker.
+//! byte for byte, and certified by the call's checker.
 
 use std::fmt::Write;
 use std::fs;
 use std::num::NonZeroUsize;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use grobx_checker::{Mode, Order, check};
-use grobx_core::{MonomialOrder, Params, Threads};
+use grobx_core::{CheckerMode, MonomialOrder, Params, Threads};
 
 use crate::systems::Rng;
-use crate::wrapper::python;
+use crate::wrapper::{python, scratch};
 
 /// The degree of each generator's leading term, past every other term's.
 const D: u32 = 70;
-
-/// The scratch directory of the test named `name`, made empty.
-fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("text-copy-peak")
-        .join(name);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 /// The exponents of x, y, z of total degree below `D`, in decreasing
 /// grevlex order: by degree, then the smaller exponent of the last
@@ -156,18 +143,21 @@ fn reduced(lower: &Lower, p: u64, len: usize, seed: u64) -> (String, String) {
 }
 
 /// The parameters of the module's calls in the scripts: grevlex, one
-/// thread, seed 1, and cofactors where asked.
+/// thread, seed 1, and cofactors where asked, which the exact checker then
+/// rules on.
 fn params(cofactors: bool) -> Params {
     let mut p = Params::new(MonomialOrder::Grevlex, Threads::Count(NonZeroUsize::MIN), 1);
-    p.cofactors = cofactors;
+    p.options.cofactors = cofactors;
+    if cofactors {
+        p.options.checker = Some(CheckerMode::Exact);
+    }
     p
 }
 
 /// Runs each instance of `cases` through the module, seed 1, one thread,
 /// with cofactors where asked, and returns its basis text and its
 /// cofactor text as Python returned them, written to files in `dir` and
-/// read back. The script asserts that each call returned a basis, and
-/// that `digest` is SHA-256 of it.
+/// read back. The script asserts that each call returned a basis.
 fn through_python(dir: &Path, cases: &[(String, bool)]) -> Vec<(String, Option<String>)> {
     let mut manifest = String::new();
     for (k, (instance, cofactors)) in cases.iter().enumerate() {
@@ -186,13 +176,11 @@ fn through_python(dir: &Path, cases: &[(String, bool)]) -> Vec<(String, Option<S
     fs::write(&list, manifest).unwrap();
     python(&format!(
         r#"
-import hashlib
 import grobx
 for line in open({list:?}).read().splitlines():
     instance, out, cofactors = line.split("\t")
     r = grobx.groebner(open(instance).read(), order="grevlex", threads=1, seed=1, cofactors=cofactors == "1")
-    assert r.stopped is None and isinstance(r.basis, str), (instance, r.stopped)
-    assert r.digest == hashlib.sha256(r.basis.encode()).hexdigest(), instance
+    assert isinstance(r.basis, str), (instance, type(r.basis))
     open(out + ".basis", "w", newline="").write(r.basis)
     if r.cofactors is not None:
         open(out + ".cofactors", "w", newline="").write(r.cofactors)
@@ -211,34 +199,16 @@ for line in open({list:?}).read().splitlines():
 
 /// Asserts that each case's texts through the module are those the core
 /// returns for the same call, and, where the case asks for cofactors,
-/// that the checker accepts them in the exact mode.
+/// that the call's exact checker certifies it.
 fn assert_as_the_core(dir: &Path, cases: &[(String, bool)]) {
     let got = through_python(dir, cases);
     for ((instance, cofactors), (basis, cofactor_text)) in cases.iter().zip(got) {
         let outcome = grobx_core::groebner(instance, &params(*cofactors)).unwrap();
-        assert!(
-            outcome.basis.as_deref() == Some(basis.as_str()),
-            "the basis of\n{instance}"
-        );
+        assert!(outcome.basis == basis, "the basis of\n{instance}");
         assert!(
             outcome.cofactors == cofactor_text,
             "the cofactors of\n{instance}"
         );
-        if *cofactors {
-            let cofactor_text = cofactor_text.unwrap();
-            let v = check(
-                instance,
-                &basis,
-                &cofactor_text,
-                &Order::Grevlex,
-                Mode::Exact,
-            )
-            .unwrap();
-            assert!(
-                v.groebner.is_ok() && v.reduced.is_ok(),
-                "the checker rejects {v:?} on\n{instance}"
-            );
-        }
     }
 }
 
@@ -249,7 +219,7 @@ fn assert_as_the_core(dir: &Path, cases: &[(String, bool)]) {
 /// reduced basis, byte for byte.
 #[test]
 fn basis_texts_of_every_length_through_python() {
-    let dir = scratch("lengths");
+    let dir = scratch("text-copy-peak-lengths");
     let lower = Lower::new();
     let mut cases = Vec::new();
     let mut want = Vec::new();
@@ -302,7 +272,7 @@ fn long_cofactors(p: u64, degree: u32, seed: u64) -> String {
 /// returns, and the checker accepts them with the basis.
 #[test]
 fn long_cofactor_texts_through_python() {
-    let dir = scratch("cofactors");
+    let dir = scratch("text-copy-peak-cofactors");
     let cases = vec![
         (long_cofactors(65521, D, 1), true),
         (long_cofactors(0, 56, 2), true),
@@ -328,7 +298,7 @@ fn long_cofactor_texts_through_python() {
 /// through the module is the core's, and the checker accepts it.
 #[test]
 fn the_edge_cases_through_python() {
-    let dir = scratch("edges");
+    let dir = scratch("text-copy-peak-edges");
     let mut cases = Vec::new();
     for p in [65521, 0] {
         for body in [

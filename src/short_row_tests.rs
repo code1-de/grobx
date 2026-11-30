@@ -15,7 +15,7 @@ use crate::report_tests::Line;
 use crate::shared_tests::plain_rounds;
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_binomials, random_sparse};
-use crate::{MonomialOrder, Params};
+use crate::{Error, MonomialOrder, Params};
 
 /// The stage times of a round line, and the fields the two modes differ
 /// in.
@@ -235,23 +235,19 @@ fn long_rows_keep_the_blocks_mode() {
 fn a_deadline_inside_the_rows_mode() {
     let text = random_binomials(65521, 1);
     let mut params = reported(MonomialOrder::Grevlex);
-    params.signatures = false;
+    params.options.signatures = false;
     MODE_FORCED.set(Some(RoundMode::Rows));
     let unbounded = crate::groebner(&text, &params).unwrap();
-    assert!(unbounded.stopped.is_none());
     for ms in [0, 1, 2, 4, 8, 16, 32] {
         let mut bounded = params.clone();
-        bounded.deadline = Some(Duration::from_millis(ms));
-        let outcome = crate::groebner(&text, &bounded).unwrap();
-        match outcome.stopped {
-            Some(_) => assert!(
-                outcome.basis.is_none(),
-                "{ms} ms: no basis where the deadline stopped the call"
-            ),
-            None => assert_eq!(
+        bounded.options.deadline = Some(Duration::from_millis(ms));
+        match crate::groebner(&text, &bounded) {
+            Err(Error::Stopped { .. }) => {}
+            Ok(outcome) => assert_eq!(
                 outcome.basis, unbounded.basis,
                 "{ms} ms: the unbounded call's basis"
             ),
+            Err(e) => panic!("{ms} ms: {e:?}"),
         }
     }
     MODE_FORCED.set(None);

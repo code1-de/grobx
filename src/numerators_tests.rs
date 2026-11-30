@@ -74,7 +74,7 @@ fn pushed() -> Vec<(BigInt, u32)> {
 fn store(numbers: &[(BigInt, u32)]) -> Numerators {
     let mut s = Numerators::new();
     for (n, den) in numbers {
-        s.push(n, *den);
+        s.push(n, *den).expect("no ceiling refuses a test's room");
     }
     s
 }
@@ -167,7 +167,7 @@ fn clear_and_fill_again() {
     assert!(s.is_empty() && s.last().is_none());
     assert_eq!((s.len(), s.run().len()), (0, 0));
     for (n, den) in &numbers {
-        s.push(n, *den);
+        s.push(n, *den).expect("no ceiling refuses a test's room");
     }
     if let Err(e) = reads_back(&s, &numbers) {
         panic!("after a clear: {e}");

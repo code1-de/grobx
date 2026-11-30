@@ -16,7 +16,8 @@ Basis([x^2 + y, x*y - 1], tdeg(x, y), characteristic = 7);
 
 The package is the one file `Grobx.mpl`, which `read` loads. It runs the
 program `grobx` (`MANUAL.md`, _CLI_), which `cargo build --release -p grobx-cli`
-writes to `target/release/grobx`. The package takes
+writes to `target/release/grobx`, and which a release's zip holds beside `maple/`. The package
+takes
 the program from the first of:
 
 1. the path `Grobx:-SetProgram(path)` names;
@@ -46,18 +47,18 @@ The order's variables are the variables of the call. The coefficients of
 |---|---|---|
 | `characteristic` | 0 for ℚ, or a prime below 2^64 | 0 |
 | `output` | `basis`, or `extended` for the basis and its cofactors | `basis` |
-| `threads` | how many threads the call may use; 0 is all the machine has | grobx's, one |
+| `threads` | how many threads the call may use; 0 is all the machine has | grobx's, all the machine has |
 | `seed` | the seed of every random choice, below 2^64 | drawn at random |
 | `deadline` | a time limit on the whole call, in milliseconds | `infinity` |
-| `memory` | a bound on the resident set of grobx's process, in bytes | `infinity` |
-| `checker` | `exact`, or the number of random points of the cheap mode, below 2^32 | `false` |
+| `memory` | a bound on the memory grobx allocates, in bytes | `infinity` |
+| `checker` | an error bound in [0, 1), 0 for exact | `false` |
 
 `output = extended` returns `G, C`, where `G[i]` is the dot product of
 `C[i]` with `F`, as `Groebner:-Basis` returns them.
 
 `checker` has grobx's checker certify the result: that `G` is a Gröbner
-basis of the ideal of `F`, and reduced. The cheap mode evaluates the
-cofactor identities at random points instead of expanding them.
+basis of the ideal of `F`, and reduced. At an error bound ε > 0 it
+certifies a wrong result with probability at most ε.
 
 With `infolevel[Grobx] >= 1` the call prints what grobx wrote to standard
 error, the seed it drew and the checker's verdict among it, and grobx's
@@ -82,8 +83,8 @@ program through `sh` on Unix and through `cmd.exe` on Windows.
   them, and an ideal from `PolynomialIdeals` in place of `F`;
 - an error of grobx, such as a denominator that is 0 mod p, prefixed
   `grobx:`;
-- a deadline or memory ceiling that stopped the call;
-- a result the checker rejected, with the checker's reason;
+- a deadline or memory ceiling that stopped the call, naming the call's seed;
+- a result the checker rejected, with the checker's reason and the call's seed;
 - a program `grobx` that cannot run, with its exit status.
 
 ## Test

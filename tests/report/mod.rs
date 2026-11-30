@@ -4,7 +4,7 @@
 //! the tests make on every report: the order of its lines and its counts
 //! against the outcome's.
 
-use grobx::{Outcome, Stats};
+use grobx::{Error, Outcome, Stats};
 
 /// One line of a report: its time, its kind, and its fields in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,16 +134,52 @@ pub fn parse(text: &str) -> Vec<Line> {
 }
 
 /// The report of `outcome`, which must hold one, parsed, and its order
-/// checked: `call` first, `read` second, `end` last; times that never
-/// decrease; every `run` closed by its `ran`, of the same number, before the
-/// next `run`; the run numbers 1, 2, …; the kinds of `IN_RUN` inside a run
-/// alone, every other kind outside; and `stop` where the outcome stopped,
-/// right before `end`, whose `result` says the same.
+/// checked as `ordered` checks it; no `stop` line, and an `end` line whose
+/// `result` is the basis, with its length.
 pub fn report(outcome: &Outcome) -> Vec<Line> {
     let text = outcome
         .report
         .as_deref()
         .unwrap_or_else(|| panic!("the call asked for the report and has none: {outcome:?}"));
+    let lines = ordered(text);
+    let end = lines.last().unwrap();
+    assert!(lines.iter().all(|l| l.kind != "stop"), "a stop:\n{text}");
+    assert!(end.is("end", &[("result", "basis")]), "{end:?}\n{text}");
+    assert_eq!(end.num("bytes"), outcome.basis.len() as u64, "{end:?}");
+    end.secs("time");
+    lines
+}
+
+/// The report of a call that `error`, which must be `Error::Stopped` and
+/// hold a report, stopped, parsed, and its order checked as `ordered`
+/// checks it; its `stop` line right before `end`, whose `result` says the
+/// same.
+pub fn stopped_report(error: &Error) -> Vec<Line> {
+    let Error::Stopped { stop, report, .. } = error else {
+        panic!("the call did not stop: {error:?}");
+    };
+    let text = report
+        .as_deref()
+        .unwrap_or_else(|| panic!("the call asked for the report and has none: {error:?}"));
+    let lines = ordered(text);
+    let end = lines.last().unwrap();
+    let bound = format!("{stop:?}").to_lowercase();
+    let stop_line = &lines[lines.len() - 2];
+    assert!(
+        stop_line.is("stop", &[("bound", &bound)]),
+        "{stop_line:?}\n{text}"
+    );
+    assert!(end.is("end", &[("result", "stopped")]), "{end:?}\n{text}");
+    end.secs("time");
+    lines
+}
+
+/// The report `text` parsed, and its order checked: `call` first, `read`
+/// second, `end` last; times that never decrease; every `run` closed by its
+/// `ran`, of the same number, before the next `run`; the run numbers 1, 2,
+/// …; and the kinds of `IN_RUN` inside a run alone, every other kind
+/// outside.
+fn ordered(text: &str) -> Vec<Line> {
     let lines = parse(text);
     assert!(lines.len() >= 3, "too few lines:\n{text}");
     assert_eq!(lines[0].kind, "call", "the first line:\n{text}");
@@ -174,25 +210,6 @@ pub fn report(outcome: &Outcome) -> Vec<Line> {
         }
     }
     assert_eq!(open, None, "a run without its ran:\n{text}");
-    if let Some(stop) = outcome.stopped {
-        let bound = format!("{stop:?}").to_lowercase();
-        let stop_line = &lines[lines.len() - 2];
-        assert!(
-            stop_line.is("stop", &[("bound", &bound)]),
-            "{stop_line:?}\n{text}"
-        );
-        assert!(end.is("end", &[("result", "stopped")]), "{end:?}\n{text}");
-        assert!(outcome.basis.is_none());
-    } else {
-        assert!(lines.iter().all(|l| l.kind != "stop"), "a stop:\n{text}");
-        let basis = outcome
-            .basis
-            .as_deref()
-            .expect("a basis where no bound stopped");
-        assert!(end.is("end", &[("result", "basis")]), "{end:?}\n{text}");
-        assert_eq!(end.num("bytes"), basis.len() as u64, "{end:?}");
-    }
-    end.secs("time");
     lines
 }
 

@@ -7,8 +7,9 @@ use crate::common::{Event, P, Recorder, assert_well_formed, basis, dense, params
 
 fn record(text: &str) -> (String, Vec<Event>) {
     let mut recorder = Recorder::default();
-    let outcome = grobx::groebner_with(text, &params(1), &mut recorder).expect("the call runs");
-    (outcome.basis.expect("a basis"), recorder.0)
+    let outcome =
+        grobx::groebner_with(text, &params(1), &mut recorder).expect("the call returns a basis");
+    (outcome.basis, recorder.0)
 }
 
 #[test]

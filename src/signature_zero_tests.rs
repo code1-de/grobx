@@ -17,8 +17,9 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::budget::Budget;
 use crate::cofactors::NoCofactors;
 use crate::field::{Field, Gf31, Gf64};
-use crate::id::{ElementId, MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, Combine, Matrix, Pivot, Reduction, zero_combinations};
+use crate::halt::Halt;
+use crate::id::{ElementId, MonoId, Pivot, RowId, RowSource};
+use crate::matrix::{self, Buffers, Combine, Matrix, Reduction, zero_combinations};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
@@ -239,6 +240,19 @@ impl<F: Field> Round<F> {
         combine: Option<&mut Combine>,
         bufs: &mut Buffers<F>,
     ) -> Reduction<F> {
+        self.reduce_on(combine, bufs, &mut budget()).unwrap()
+    }
+
+    /// The reduction from `bufs` on `budget`, its halt where the budget
+    /// stops it. `unshared_rounds_eight_threads_sparse_tests.rs` and
+    /// `unshared_rounds_eight_threads_packed_tests.rs` take it on budgets of
+    /// several threads.
+    pub(crate) fn reduce_on(
+        &self,
+        combine: Option<&mut Combine>,
+        bufs: &mut Buffers<F>,
+        budget: &mut Budget,
+    ) -> Result<Reduction<F>, Halt> {
         matrix::reduce_sig::<F, Dense16, Grevlex, Rank1, NoCofactors>(
             &self.field,
             &self.table,
@@ -247,15 +261,15 @@ impl<F: Field> Round<F> {
             &self.matrix,
             &self.sigs,
             &mut NoCofactors,
-            &mut budget(),
+            budget,
             bufs,
             combine,
         )
-        .unwrap()
     }
 
     /// Whether the round's reductants take bands.
-    fn takes_bands(&self) -> bool {
+    /// `unshared_rounds_eight_threads_sparse_tests.rs` takes it too.
+    pub(crate) fn takes_bands(&self) -> bool {
         matrix::takes_bands::<F, Dense16, NoCofactors>(&self.matrix)
     }
 }

@@ -3,41 +3,38 @@
 //! basis over ℚ on both
 //! sides of 64 limbs (plan.md, _Test code_, 4, 5, and 7). The tests check the
 //! texts over 65521 in grevlex, and the zero and the unit ideal over ℚ,
-//! byte for byte, and the other edge cases as the exact checker accepts
+//! byte for byte, and the other edge cases as the exact checker certifies
 //! them.
 
-use grobx_checker::Mode;
 use num_bigint::BigUint;
 
-use crate::common::{EDGE_BASES, P, assert_accepted, params, run, with_cofactors};
+use crate::common::{EDGE_BASES, P, checked, params, run, run_certified};
 use crate::orders::{accepted_in, assert_canonical};
 use crate::q::accepted_q;
 
 /// Test 4: the edge cases over 65521 in grevlex, signatures on and off,
-/// with cofactors, each basis canonical, accepted in the exact mode, and as
-/// written; in lex and `block:1`, accepted; over ℚ in grevlex, accepted,
+/// with the exact checker, each basis canonical, certified, and as
+/// written; in lex and `block:1`, certified; over ℚ in grevlex, certified,
 /// and the zero ideal and the unit ideal as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
         let text = format!("x,y,z\n{P}\n{generators}\n");
         for signatures in [true, false] {
-            let mut params = with_cofactors(0x7e70);
-            params.signatures = signatures;
-            let outcome = run(&text, &params);
-            let basis = outcome.basis.as_deref().unwrap();
+            let mut params = checked(0x7e70);
+            params.options.signatures = signatures;
+            let basis = run_certified(&text, &params).basis;
             let name = format!("{case} over {P}, signatures {signatures}");
-            assert_canonical(&name, &text, basis, "grevlex");
-            assert_accepted(&name, &text, &outcome, Mode::Exact);
+            assert_canonical(&name, &text, &basis, "grevlex");
             assert_eq!(basis, want, "{name}");
         }
         for order in ["lex", "block:1"] {
-            accepted_in(&format!("{case} over {P}"), &text, order, Mode::Exact);
+            accepted_in(&format!("{case} over {P}"), &text, order);
         }
         let text = format!("x,y,z\n0\n{generators}\n");
         let outcome = accepted_q(&format!("{case} over ℚ"), &text, "grevlex");
         if want == "[]:\n" || want == "[1]:\n" {
-            assert_eq!(outcome.basis.as_deref(), Some(want), "{case} over ℚ");
+            assert_eq!(outcome.basis, want, "{case} over ℚ");
         }
     }
 }
@@ -94,8 +91,8 @@ const TAILS: [([u32; 12], usize); 4] = [
 /// leading monomials are coprime and s, of degree at most 5, is divisible
 /// by neither, so the two are the reduced Gröbner basis, L2's element first
 /// in grevlex, and both hold s. Over 65521 with c = 1 and c = p − 1 and over
-/// ℚ with c = 2^70 + 1: each basis as written, and accepted in the exact
-/// mode with cofactors. And one generator alone whose leading monomial's
+/// ℚ with c = 2^70 + 1: each basis as written, and certified by the exact
+/// checker. And one generator alone whose leading monomial's
 /// text passes 255 bytes: its basis as written.
 #[test]
 fn long_names_and_shared_monomials() {
@@ -119,11 +116,10 @@ fn long_names_and_shared_monomials() {
             let case = format!("a tail of {len} bytes, c = {c}, over {characteristic}");
             if characteristic == 0 {
                 let outcome = accepted_q(&case, &text, "grevlex");
-                assert_eq!(outcome.basis.as_deref(), Some(want.as_str()), "{case}");
+                assert_eq!(outcome.basis, want, "{case}");
             } else {
-                let outcome = run(&text, &with_cofactors(0x7e71));
-                assert_accepted(&case, &text, &outcome, Mode::Exact);
-                assert_eq!(outcome.basis.as_deref(), Some(want.as_str()), "{case}");
+                let outcome = run_certified(&text, &checked(0x7e71));
+                assert_eq!(outcome.basis, want, "{case}");
             }
         }
     }
@@ -135,8 +131,8 @@ fn long_names_and_shared_monomials() {
         let text = format!("{header}\n{characteristic}\n{lead}+3*x\n");
         let outcome = run(&text, &params(0x7e72));
         assert_eq!(
-            outcome.basis.as_deref(),
-            Some(format!("[{lead}+3*x]:\n").as_str()),
+            outcome.basis,
+            format!("[{lead}+3*x]:\n"),
             "one generator over {characteristic}"
         );
     }
@@ -156,5 +152,5 @@ fn integers_on_both_sides_of_64_limbs() {
     let text = format!("x,y,z\n0\nx-{a},\ny-{b}*x,\nz-7\n");
     let outcome = run(&text, &params(0x7e74));
     let want = format!("[z-7,\ny-{ab},\nx-{a}]:\n");
-    assert_eq!(outcome.basis.as_deref(), Some(want.as_str()));
+    assert_eq!(outcome.basis, want);
 }

@@ -31,7 +31,8 @@ use crate::systems::{Rng, cubics};
 /// each holding beside its leading column a drawn set of the columns right
 /// of it, each with probability `density` in 8, but none that leads a row
 /// kept before it. Each row's columns, increasing, in the order kept.
-fn echelon(seed: u64, width: usize, n: usize, density: u64) -> Vec<Vec<usize>> {
+/// `gf2_packed_backsub_threads_split_tests.rs` takes it too.
+pub(crate) fn echelon(seed: u64, width: usize, n: usize, density: u64) -> Vec<Vec<usize>> {
     assert!(n <= width, "{n} rows past {width} columns");
     let mut rng = Rng::new(seed ^ 0xbac5);
     let mut leads: Vec<usize> = (0..width).collect();
@@ -123,7 +124,8 @@ const COUNTS: [usize; 9] = [0, 1, 7, 8, 9, 17, 40, 63, 100];
 const WIDTHS: [usize; 4] = [63, 64, 65, 200];
 
 /// Test 1: gf2-packed-backsub-time.1, .3 to .8. `packed::Rows::back_substitute`
-/// on made rows kept as the forward reduction keeps them, over each width
+/// on made rows kept as the forward reduction keeps them
+/// (`packed::Rows::keep_columns`), over each width
 /// of `WIDTHS`, each count of `COUNTS` that fits, sparse and dense, three
 /// seeds each: it hears of exactly the rows whose reduced row echelon form
 /// differs from their row, each with the tail the back-substitution of one
@@ -145,10 +147,11 @@ fn the_back_substitution_by_tables() {
                         n,
                         density,
                     );
-                    let mut packed = Rows::new(std::iter::repeat_n(None, width));
+                    let mut packed = Rows::new(std::iter::repeat_n(None, width))
+                        .expect("no ceiling refuses a test's room");
                     for row in &rows {
                         let cols: Vec<MonoId> = row.iter().map(|&c| MonoId::at(c)).collect();
-                        packed.keep(&cols);
+                        packed.keep_columns(&cols);
                     }
                     let mut by_lead: Vec<usize> = (0..n).collect();
                     by_lead.sort_by_key(|&i| std::cmp::Reverse(rows[i][0]));

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use grobx::{CheckerMode, Stop};
+use grobx::{CheckerMode, Error, Stop};
 
 use crate::common::{FAR_DEADLINE, ORDERS, bounded_in, params_in, run, with_cofactors_in};
 use crate::q::{assert_canonical_q, finished_q, random_q_system};
@@ -48,25 +48,20 @@ fn the_edge_cases_in_pairs() {
     for (case, text, grevlex) in edge_cases() {
         for name in ORDERS {
             let paired = run(text, &bounded_in(name, 1));
-            let basis = paired.basis.as_deref().unwrap();
+            let basis = paired.basis.as_str();
             assert_canonical_q(case, text, basis, name);
             if name == "grevlex" {
                 assert_eq!(basis, grevlex, "{case}");
             }
             let alone = finished_q(case, text, name, FAR_DEADLINE)
                 .unwrap_or_else(|| panic!("{case} in {name}: stopped by the deadline"));
-            assert_eq!(alone.basis.as_deref(), Some(basis), "{case} in {name}");
+            assert_eq!(alone.basis, basis, "{case} in {name}");
             let mut checked = with_cofactors_in(name, 2);
-            checked.checker = Some(CheckerMode::Exact);
-            checked.deadline = Some(FAR_DEADLINE);
+            checked.options.checker = Some(CheckerMode::Exact);
+            checked.options.deadline = Some(FAR_DEADLINE);
+            // Certified inside the call: `run` panics on `Error::Rejected`.
             let outcome = run(text, &checked);
-            assert_eq!(outcome.basis.as_deref(), Some(basis), "{case} in {name}");
-            assert_eq!(
-                outcome.certified,
-                Some(true),
-                "{case} in {name}: {flaw:?}",
-                flaw = outcome.flaw
-            );
+            assert_eq!(outcome.basis, basis, "{case} in {name}");
         }
     }
 }
@@ -87,18 +82,20 @@ fn random_systems_in_lex_and_a_block_order() {
             run += 1;
             let case = format!("q-random-{seed}");
             let mut p = params_in(order, 0x0de7);
-            p.deadline = Some(RANDOM_DEADLINE);
-            let outcome = grobx::groebner(&text, &p)
-                .unwrap_or_else(|e| panic!("{case} in {order}: {e:?}\n{text}"));
-            let Some(basis) = outcome.basis.as_deref() else {
-                assert_eq!(outcome.stopped, Some(Stop::Deadline), "{case} in {order}");
-                continue;
+            p.options.deadline = Some(RANDOM_DEADLINE);
+            let outcome = match grobx::groebner(&text, &p) {
+                Ok(outcome) => outcome,
+                Err(Error::Stopped {
+                    stop: Stop::Deadline,
+                    ..
+                }) => continue,
+                Err(e) => panic!("{case} in {order}: {e:?}\n{text}"),
             };
             let Some(checked) = finished_q(&case, &text, order, RANDOM_DEADLINE) else {
                 continue;
             };
             finished += 1;
-            assert_eq!(checked.basis.as_deref(), Some(basis), "{case} in {order}");
+            assert_eq!(checked.basis, outcome.basis, "{case} in {order}");
         }
     }
     assert!(10 * finished >= 9 * run, "{finished} of {run} finished");

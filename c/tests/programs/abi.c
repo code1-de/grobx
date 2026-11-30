@@ -20,15 +20,15 @@ int main(void) {
     FIELD(grobx_params, cancel);
     FIELD(grobx_params, memory);
     FIELD(grobx_params, checker);
-    FIELD(grobx_params, points);
-    FIELD(grobx_params, cofactors);
+    FIELD(grobx_params, error);
+    FIELD(grobx_params, flags);
     SHOW("sizeof grobx_result", sizeof(grobx_result));
     FIELD(grobx_result, basis);
     FIELD(grobx_result, cofactors);
     FIELD(grobx_result, stopped);
-    FIELD(grobx_result, certified);
     FIELD(grobx_result, flaw);
     FIELD(grobx_result, error);
+    FIELD(grobx_result, flags);
     SHOW("GROBX_OK", GROBX_OK);
     SHOW("GROBX_SYNTAX", GROBX_SYNTAX);
     SHOW("GROBX_UNKNOWN_VARIABLE", GROBX_UNKNOWN_VARIABLE);
@@ -44,6 +44,14 @@ int main(void) {
     SHOW("GROBX_SIZE", GROBX_SIZE);
     SHOW("GROBX_DROPS", GROBX_DROPS);
     SHOW("GROBX_NOT_BUILT", GROBX_NOT_BUILT);
+    SHOW("GROBX_THREADS", GROBX_THREADS);
+    SHOW("GROBX_UNSUPPORTED", GROBX_UNSUPPORTED);
+    SHOW("GROBX_FLAGS", GROBX_FLAGS);
+    SHOW("GROBX_COFACTORS", GROBX_COFACTORS);
+    SHOW("GROBX_REPORT", GROBX_REPORT);
+    SHOW("GROBX_EXACT_REDUCTION", GROBX_EXACT_REDUCTION);
+    SHOW("GROBX_STOPPED", GROBX_STOPPED);
+    SHOW("GROBX_REJECTED", GROBX_REJECTED);
     /* GROBX_NONE is UINT64_MAX, which a long long does not hold. */
     printf("GROBX_NONE %llu\n", (unsigned long long)GROBX_NONE);
     SHOW("GROBX_GREVLEX", GROBX_GREVLEX);
@@ -51,14 +59,10 @@ int main(void) {
     SHOW("GROBX_BLOCK", GROBX_BLOCK);
     SHOW("GROBX_DEGLEX", GROBX_DEGLEX);
     SHOW("GROBX_CHECKER_OFF", GROBX_CHECKER_OFF);
-    SHOW("GROBX_CHECKER_EXACT", GROBX_CHECKER_EXACT);
-    SHOW("GROBX_CHECKER_CHEAP", GROBX_CHECKER_CHEAP);
+    SHOW("GROBX_CHECKER_ON", GROBX_CHECKER_ON);
     SHOW("GROBX_STOP_NONE", GROBX_STOP_NONE);
     SHOW("GROBX_STOP_DEADLINE", GROBX_STOP_DEADLINE);
     SHOW("GROBX_STOP_CANCEL", GROBX_STOP_CANCEL);
     SHOW("GROBX_STOP_MEMORY", GROBX_STOP_MEMORY);
-    SHOW("GROBX_UNCHECKED", GROBX_UNCHECKED);
-    SHOW("GROBX_REJECTED", GROBX_REJECTED);
-    SHOW("GROBX_CERTIFIED", GROBX_CERTIFIED);
     return 0;
 }

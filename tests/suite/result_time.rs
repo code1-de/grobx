@@ -3,9 +3,9 @@
 //! crate's public API (result-time.1 to .5 and .7 to .16, .6 withdrawn
 //! by text-time; plan.md, _Test code_, 12 to 14).
 
-use grobx_checker::Mode;
-
-use crate::common::{P, P31, assert_accepted, dense, params, run, with_cofactors};
+use crate::common::{
+    P, P31, checked_with_cofactors, dense, params, run, run_certified, with_cofactors,
+};
 use crate::large::LARGEST;
 
 /// The edge cases of `OBJECTIVES.md` on x, y, z: name and generators.
@@ -87,7 +87,7 @@ fn want(k: usize, m: &str, m2: &str) -> (String, String) {
 
 /// The edge cases over 65521, 2^31 − 1, and the largest prime below 2^64,
 /// and over ℚ, with cofactors: the basis text and the cofactor text as
-/// written here, and accepted by the checker in the exact mode.
+/// written here, and certified by the call's exact checker.
 #[test]
 fn the_edge_cases_as_written() {
     for p in [P, P31, LARGEST, 0] {
@@ -98,16 +98,15 @@ fn the_edge_cases_as_written() {
         };
         for (k, (case, generators)) in CASES.iter().enumerate() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
-            let outcome = run(&text, &with_cofactors(0x0071));
+            let outcome = run_certified(&text, &checked_with_cofactors(0x0071));
             let (basis, cofactors) = want(k, &m, &m2);
             let name = format!("{case} over {p}");
-            assert_eq!(outcome.basis.as_deref(), Some(basis.as_str()), "{name}");
+            assert_eq!(outcome.basis, basis, "{name}");
             assert_eq!(
                 outcome.cofactors.as_deref(),
                 Some(cofactors.as_str()),
                 "{name}"
             );
-            assert_accepted(&name, &text, &outcome, Mode::Exact);
         }
     }
 }
@@ -120,26 +119,17 @@ fn numbers_at_two_to_the_64() {
     for c in [u128::from(u64::MAX), 1 << 64, (1 << 64) + 1] {
         let text = format!("x,y\n0\nx-{c}*y\n");
         let outcome = run(&text, &with_cofactors(0x0071));
-        assert_eq!(
-            outcome.basis.as_deref(),
-            Some(format!("[x-{c}*y]:\n").as_str()),
-            "x − {c}·y"
-        );
+        assert_eq!(outcome.basis, format!("[x-{c}*y]:\n"), "x − {c}·y");
         assert_eq!(outcome.cofactors.as_deref(), Some("[[1]]:\n"), "x − {c}·y");
         let three = 3 * c;
         let text = format!("x,y\n0\n{c}*x-{three}*y\n");
-        let outcome = run(&text, &with_cofactors(0x0071));
-        assert_eq!(
-            outcome.basis.as_deref(),
-            Some("[x-3*y]:\n"),
-            "{c}·(x − 3·y)"
-        );
+        let outcome = run_certified(&text, &checked_with_cofactors(0x0071));
+        assert_eq!(outcome.basis, "[x-3*y]:\n", "{c}·(x − 3·y)");
         assert_eq!(
             outcome.cofactors.as_deref(),
             Some(format!("[[1/{c}]]:\n").as_str()),
             "{c}·(x − 3·y)"
         );
-        assert_accepted(&format!("{c}·(x − 3·y)"), &text, &outcome, Mode::Exact);
     }
 }
 
@@ -188,15 +178,15 @@ fn wide_exponents_and_long_names() {
         for (p, want) in [(P, over_p), (0, over_q)] {
             let text = format!("x,y\n{p}\n{generator}\n");
             assert_eq!(
-                run(&text, &params(0x0071)).basis.as_deref(),
-                Some(want),
+                run(&text, &params(0x0071)).basis,
+                want,
                 "{generator} over {p}"
             );
         }
     }
     let stem = "cubic-3-p65521";
     let text = dense(3, 3, P, 1);
-    let original = run(&text, &params(0x0071)).basis.unwrap();
+    let original = run(&text, &params(0x0071)).basis;
     let from: Vec<&str> = text.lines().next().unwrap().split(',').collect();
     let to: Vec<String> = from
         .iter()
@@ -209,6 +199,6 @@ fn wide_exponents_and_long_names() {
         })
         .collect();
     let long = renamed(&text, &from, &to);
-    let basis = run(&long, &params(0x0071)).basis.unwrap();
+    let basis = run(&long, &params(0x0071)).basis;
     assert_eq!(basis, renamed(&original, &from, &to), "{stem}, renamed");
 }

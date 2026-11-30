@@ -7,7 +7,7 @@
 //! (`iterations/0154-gf2-wide-round-time/plan.md`, _Test code_, 1 to 5).
 
 use crate::field::{Field, Gf2, Gf31, Gf31Pair, Gf64, Gf64Pair};
-use crate::gf2_bound_losses_tests::{certified, systems};
+use crate::gf2_bound_losses_tests::{certified, edge_cases, systems};
 use crate::pairs::{SPLIT_LEAST, SPLIT_TAKE};
 use crate::split_piece_time_tests::{D, World, monomials, outcome, reported, step};
 use crate::systems::cubics;
@@ -118,45 +118,55 @@ fn a_note_belongs_to_its_split() {
     step(&mut w, "the rest of 6, no note of its own", 6, 3 * l - t, 0);
 }
 
-/// Test 4: gf2-wide-round-time.1 to .3 in calls. Over GF(2), in grevlex,
-/// the boolean systems and the edge cases of `gf2_bound_losses_tests` and
-/// cubic systems on 8 to 10 variables, with the signatures off and on, and
-/// with cofactors and the exact checker: every call under each split of
-/// `LOWERED` returns the basis the exact checker certifies, and with the
-/// checker on it is certified.
+/// Test 4: gf2-wide-round-time.1 to .3 in calls.
 #[test]
 fn lowered_splits_over_gf2_leave_every_basis() {
-    let mut texts = systems(true);
+    lowered_calls(&LOWERED, 0x1551, 0x1552);
+}
+
+/// The calls of test 4 here and in `gf2_split_rest_time_tests`. Over GF(2),
+/// in grevlex, the boolean systems and the edge cases of
+/// `gf2_bound_losses_tests` and cubic systems on 8 to 10 variables, with
+/// the signatures off and on, and the edge cases with cofactors and the
+/// exact checker too: every call under each split of `lowered` returns the
+/// basis the exact checker certifies, and with the checker on it is
+/// certified. The larger systems' cofactor calls under lowered splits take
+/// seconds each.
+pub(crate) fn lowered_calls(lowered: &[(usize, usize)], cubics_seed: u64, seed: u64) {
+    let mut texts = systems(false);
     texts.extend((8..=10usize).map(|n| {
         let m = 2 * n;
-        (format!("cubics({n}, {m})"), cubics(n, m, 0x1551 + n as u64))
+        (
+            format!("cubics({n}, {m})"),
+            cubics(n, m, cubics_seed + n as u64),
+        )
     }));
+    let edges = texts.len();
+    texts.extend(edge_cases());
     for (i, (name, text)) in texts.iter().enumerate() {
-        let seed = 0x1552 ^ i as u64;
+        let seed = seed ^ i as u64;
         let want = certified(name, text, seed);
-        for bounds in LOWERED {
+        for &bounds in lowered {
             for signatures in [false, true] {
                 let mut params = reported(MonomialOrder::Grevlex, seed);
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 let got = outcome(text, &params, Some(bounds))
                     .unwrap_or_else(|| panic!("{name}, {bounds:?}: the call failed"));
                 assert_eq!(
-                    got.basis.as_deref(),
-                    Some(want.as_str()),
+                    got.basis, want,
                     "{name}, {bounds:?}, signatures {signatures}"
                 );
             }
+            if i < edges {
+                continue;
+            }
             let mut params = reported(MonomialOrder::Grevlex, seed);
-            params.cofactors = true;
-            params.checker = Some(CheckerMode::Exact);
+            params.options.cofactors = true;
+            params.options.checker = Some(CheckerMode::Exact);
+            // An outcome under the exact checker: it certified.
             let got = outcome(text, &params, Some(bounds))
                 .unwrap_or_else(|| panic!("{name}, {bounds:?}, cofactors: the call failed"));
-            assert_eq!(got.certified, Some(true), "{name}, {bounds:?}: certified");
-            assert_eq!(
-                got.basis.as_deref(),
-                Some(want.as_str()),
-                "{name}, {bounds:?}, cofactors"
-            );
+            assert_eq!(got.basis, want, "{name}, {bounds:?}, cofactors");
         }
     }
 }

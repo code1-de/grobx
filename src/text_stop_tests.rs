@@ -31,7 +31,7 @@ use crate::rational::{Rational, write_cofactor_q, write_poly_q};
 use crate::shared_tests::{P, budget, monomials, params, passed, passed_after, rng};
 use crate::sort::RUN;
 use crate::table::Table;
-use crate::text::{CHUNK, decimal_units, term_longest, write_basis, write_poly};
+use crate::text::{CHUNK, decimal_units, term_longest, write_basis, write_basis_line, write_poly};
 
 /// The text of a term with coefficient c on these names and exponents, in
 /// the canonical spelling: the reference the writers are checked against.
@@ -213,7 +213,7 @@ fn the_texts_over_gfp_spend_their_bytes() {
     assert!(b.spent() as usize <= bound && out.len() < texts[0].len());
 
     let mut p = params(1);
-    p.memory = Some(1);
+    p.options.memory = Some(1);
     let mut b = Budget::new(Instant::now(), &p).unwrap();
     b.set_work(4096);
     let mut out = String::new();
@@ -221,6 +221,38 @@ fn the_texts_over_gfp_spend_their_bytes() {
         write_basis(&mut out, &names, &table, &field, polys.iter(), &mut b),
         Err(Stop::Memory)
     );
+}
+
+/// `write_basis_line` writes the line of 0, 1, 2, `CHUNK`, `CHUNK + 1`, and
+/// `2 * CHUNK + 5` steps and spends its bytes; a budget whose deadline
+/// passed stops the longest inside it, at most a chunk past the check.
+#[test]
+fn the_basis_line_spends_its_bytes() {
+    let long = 2 * CHUNK + 5;
+    let line = |n: usize| {
+        let steps: Vec<String> = (1000..1000 + n).map(|k| format!("e[{k}]")).collect();
+        format!("basis: {steps}\n", steps = steps.join(", "))
+    };
+    let mut failures = Vec::new();
+    for n in [0, 1, 2, CHUNK, CHUNK + 1, long] {
+        let mut b = budget();
+        let mut out = String::new();
+        let got = write_basis_line(&mut out, 1000..1000 + n, &mut b);
+        let want = line(n);
+        if got.is_err() || out != want || b.spent() as usize != want.len() {
+            let spent = b.spent();
+            failures.push(format!("{n} steps: {got:?}, {spent} units, {out:?}"));
+        }
+    }
+    let mut b = passed_after(4096);
+    let mut out = String::new();
+    let got = write_basis_line(&mut out, 1000..1000 + long, &mut b);
+    let bound = 4096 + "basis: ".len() + CHUNK * "e[1000], ".len();
+    if got != Err(Stop::Deadline) || b.spent() as usize > bound || out.len() >= line(long).len() {
+        let (spent, bytes) = (b.spent(), out.len());
+        failures.push(format!("stopped: {got:?}, {spent} units, {bytes} bytes"));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// A number of `limbs` limbs, its top limb not 0.
@@ -303,9 +335,9 @@ fn the_texts_over_q_spend_their_terms() {
     let want = terms_q(&names, &exponents, &coefs);
     let ints: Vec<BigInt> = coefs.iter().map(|(n, _)| n.clone()).collect();
     let mut b = budget();
-    let mut out = String::new();
-    write_poly_q(&mut out, &names, &exponents, &ints, &mut b).unwrap();
-    assert_eq!(out, want.concat());
+    let mut out = Vec::new();
+    write_poly_q(&mut out, &names, &exponents, &ints, false, &mut b).unwrap();
+    assert_eq!(out, want.concat().as_bytes());
     let units: usize = want
         .iter()
         .zip(&ints)
@@ -319,12 +351,12 @@ fn the_texts_over_q_spend_their_terms() {
         .sum();
     assert_eq!(b.spent() as usize, units);
     let mut b = passed_after(1);
-    let mut out = String::new();
+    let mut out = Vec::new();
     assert_eq!(
-        write_poly_q(&mut out, &names, &exponents, &ints, &mut b),
+        write_poly_q(&mut out, &names, &exponents, &ints, false, &mut b),
         Err(Stop::Deadline)
     );
-    assert_eq!(out, want[0]);
+    assert_eq!(out, want[0].as_bytes());
 
     let mut q: Vec<(BigInt, Option<BigUint>)> = Vec::new();
     // A denominator of 0 limbs stands for 1, which the text leaves out.
@@ -390,7 +422,9 @@ fn the_texts_over_q_spend_their_terms() {
     ];
     let mut numerators = Numerators::new();
     for (n, k) in &terms {
-        numerators.push(n, *k);
+        numerators
+            .push(n, *k)
+            .expect("no ceiling refuses a test's room");
     }
     let mut b = budget();
     let got = scale_part(&l, numerators.run(), &dens, &mut b).unwrap();

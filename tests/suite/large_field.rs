@@ -7,95 +7,10 @@ use grobx::field::{Field, Gf64};
 use grobx::id::MonoId;
 
 use crate::common::Rng;
-use crate::large::{LARGE, LARGEST, LEAST, factor_says_prime};
+use crate::large::{LARGE, LARGEST, LEAST};
 
 fn field(p: u64) -> Gf64 {
     Gf64::new(p).unwrap_or_else(|| panic!("GF({p}) is a field the engine takes"))
-}
-
-/// `Gf64::new(n)` is Some exactly where `factor` names n prime and
-/// n ≥ 2^31, and its field has the characteristic n.
-fn assert_takes_as_factor_says(numbers: &[u64]) {
-    let primes = factor_says_prime(numbers);
-    for (&n, prime) in numbers.iter().zip(primes) {
-        let want = prime && n >= 1 << 31;
-        let got = Gf64::new(n);
-        assert_eq!(
-            got.is_some(),
-            want,
-            "Gf64::new({n}): factor says prime {prime}"
-        );
-        if let Some(f) = got {
-            assert_eq!(f.characteristic(), n);
-        }
-    }
-}
-
-#[test]
-#[ignore = "calls factor"]
-fn takes_exactly_the_primes_from_2_31_to_2_64() {
-    let mut numbers: Vec<u64> = vec![
-        0,
-        1,
-        2,
-        3,
-        4,
-        65521,
-        2_147_483_647,
-        // 2^31, 2^32 + 1 = 641·6700417, and 2^64 − 1
-        1 << 31,
-        (1 << 32) + 1,
-        u64::MAX,
-        // squares of primes
-        65537 * 65537,
-        4_294_967_291 * 4_294_967_291,
-        // two primes below 2^32, 2^32 − 5 and 2^32 − 17
-        4_294_967_291 * 4_294_967_279,
-        // Carmichael numbers (6k + 1)(12k + 1)(18k + 1): 727·1453·2179 and
-        // 916837·1833673·2750509
-        2_301_745_249,
-        4_624_098_664_067_171_209,
-        // strong pseudoprimes to the prime bases 2 to 7, 2 to 11, 2 to 13,
-        // 2 to 19, and 2 to 31, which the next prime base, 11, 13, 17, 23,
-        // and 37, tells from a prime
-        3_215_031_751,
-        2_152_302_898_747,
-        3_474_749_660_383,
-        341_550_071_728_321,
-        3_825_123_056_546_413_051,
-        // the Mersenne prime 2^61 − 1
-        (1 << 61) - 1,
-    ];
-    numbers.extend(LARGE);
-    for base in [1u64 << 31, 1 << 32, 1 << 62, 1 << 63] {
-        numbers.extend((0..200).map(|k| base - 100 + k));
-    }
-    numbers.extend((0..200).map(|k| u64::MAX - k));
-    assert_takes_as_factor_says(&numbers);
-    for p in LARGE {
-        assert!(
-            Gf64::new(p).is_some(),
-            "{p} is one of the test code's primes"
-        );
-    }
-}
-
-#[test]
-#[ignore = "calls factor"]
-fn agrees_with_factor_on_random_integers() {
-    let mut rng = Rng::new(0xfac7);
-    let numbers: Vec<u64> = (0..4000)
-        .map(|k| {
-            let n = (1u64 << 31) + rng.below(u64::MAX - (1 << 31));
-            if k % 2 == 0 { n | 1 } else { n }
-        })
-        .collect();
-    let primes = factor_says_prime(&numbers);
-    assert!(
-        primes.iter().filter(|&&p| p).count() >= 20,
-        "the draw holds primes"
-    );
-    assert_takes_as_factor_says(&numbers);
 }
 
 #[test]

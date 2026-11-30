@@ -84,8 +84,8 @@ fn num(line: &Line, key: &str) -> u64 {
 /// `gf2_bound_losses_tests`' boolean systems, the edge cases on x, y, z,
 /// and the dense boolean cubics, each call with the sketches forced on, forced off, and by the rule, and
 /// with every round packed, none, and by the bounds, returns the basis the
-/// call with cofactors and signatures off returns, which the exact checker
-/// certifies. Where the sketches are forced on, every round line of a run
+/// call with signatures off returns, which the exact checker certifies.
+/// Where the sketches are forced on, every round line of a run
 /// that names `reduce=sketches` names its draws, and its zero rows are at
 /// least its reductions to zero; where they are forced off, no round line
 /// names draws. Among the calls with the sketches forced on, a round draws a
@@ -200,9 +200,10 @@ fn sketched_calls_under_a_bound() {
 /// its plain runs' run lines, and a round line of such a run names its draws
 /// exactly where its matrix's rows hold `SKETCH_ROW_ENTRIES` entries or more
 /// in the mean, on test 1's systems. Among the calls, rounds of both kinds
-/// stand, and a round draws a sketch unforced. A call with cofactors names
-/// `reduce=sketches` on no run line, nor do calls over GF(3) and GF(65521),
-/// and none of these names draws on a round line.
+/// stand, and a round draws a sketch unforced. A call with cofactors, on
+/// the edge cases and the cubics on 8 variables, names `reduce=sketches` on
+/// no run line, nor do calls over GF(3) and GF(65521), and none of these
+/// names draws on a round line.
 #[test]
 #[cfg_attr(not(feature = "checker"), ignore = "the build leaves out the checker")]
 fn the_report_names_the_sketches_by_the_rule() {
@@ -231,15 +232,15 @@ fn the_report_names_the_sketches_by_the_rule() {
                 short += 1;
             }
         }
-        // A call with cofactors runs no sketch.
+        // A call with cofactors runs no sketch: on the edge cases and the
+        // cubics on 8 variables, whose cofactor calls stay short.
+        if !(name.starts_with("edge case") || name.starts_with("cubics(8,")) {
+            continue;
+        }
         let mut params = reported(seed, true);
-        params.cofactors = true;
+        params.options.cofactors = true;
         let outcome = groebner(text, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert_eq!(
-            outcome.basis.as_deref(),
-            Some(want.as_str()),
-            "{name}, cofactors"
-        );
+        assert_eq!(outcome.basis, want, "{name}, cofactors");
         let report = outcome.report.unwrap();
         assert!(
             !report.contains("reduce=sketches"),

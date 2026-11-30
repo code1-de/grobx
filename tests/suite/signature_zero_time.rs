@@ -6,18 +6,17 @@
 
 use std::time::Duration;
 
-use grobx::{CheckerMode, Outcome, Params, Stop};
+use grobx::{CheckerMode, Error, Outcome, Params, Stop};
 
 use crate::common::{
     EDGE_BASES, Listening, P, dense, params, random_square, random_system, run, with_cofactors,
 };
 
-/// The outcome of `text` under `params` with a trace that listens.
+/// The outcome of `text` under `params` with a trace that listens, which
+/// must not fail, stop, or be rejected.
 fn listened(text: &str, params: &Params) -> Outcome {
-    let outcome = grobx::groebner_with(text, params, &mut Listening)
-        .unwrap_or_else(|e| panic!("groebner_with failed: {e:?}\non\n{text}"));
-    assert!(outcome.basis.is_some(), "the call stopped: {outcome:?}");
-    outcome
+    grobx::groebner_with(text, params, &mut Listening)
+        .unwrap_or_else(|e| panic!("groebner_with failed or stopped: {e:?}\non\n{text}"))
 }
 
 /// The primes of the unit tests, 2, and 3: s from 1 to 16 where a test
@@ -42,12 +41,12 @@ const PRIMES: [u64; 13] = [
 /// call with a trace that listens and that of the plain run.
 fn same_basis(name: &str, text: &str, seed: u64) -> String {
     let p = params(seed);
-    let on = run(text, &p).basis.unwrap();
-    let heard = listened(text, &p).basis.unwrap();
+    let on = run(text, &p).basis;
+    let heard = listened(text, &p).basis;
     assert_eq!(on, heard, "{name}: with a trace that listens");
     let mut plain = params(seed);
-    plain.signatures = false;
-    let off = run(text, &plain).basis.unwrap();
+    plain.options.signatures = false;
+    let off = run(text, &plain).basis;
     assert_eq!(on, off, "{name}: the plain run");
     on
 }
@@ -114,17 +113,11 @@ fn cofactors() {
     let stem = "cubic-3-p65521";
     let text = dense(3, 3, P, 1);
     let mut p = with_cofactors(0x5e74);
-    p.checker = Some(CheckerMode::Exact);
+    p.options.checker = Some(CheckerMode::Exact);
+    // Both certified: `run` and `listened` panic on `Error::Rejected`.
     let outcome = run(&text, &p);
-    assert_eq!(
-        outcome.certified,
-        Some(true),
-        "{stem}: {flaw:?}",
-        flaw = outcome.flaw
-    );
     let heard = listened(&text, &p);
     assert_eq!(outcome.cofactors, heard.cofactors, "{stem}");
-    assert_eq!(heard.certified, Some(true), "{stem}");
 }
 
 /// Test 9: a long dense cubic system over GF(65521) with a deadline of 30 ms
@@ -132,8 +125,16 @@ fn cofactors() {
 #[test]
 fn a_deadline() {
     let mut p = params(0x5e75);
-    p.deadline = Some(Duration::from_millis(30));
-    let outcome = grobx::groebner(&dense(8, 3, P, 1), &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline));
-    assert!(outcome.basis.is_none());
+    p.options.deadline = Some(Duration::from_millis(30));
+    let got = grobx::groebner(&dense(8, 3, P, 1), &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }

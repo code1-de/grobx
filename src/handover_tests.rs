@@ -18,7 +18,7 @@ use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
 use crate::poly::{Elements, Poly};
-use crate::shared_tests::budget;
+use crate::shared_tests::{budget, verdict_of};
 #[cfg(feature = "cofactors")]
 use crate::sig::Pairs;
 #[cfg(feature = "cofactors")]
@@ -90,7 +90,7 @@ impl Call {
             &mut NoLearner,
             None,
             &mut Pairs::new(true),
-            1,
+            Some(1),
         )
         .map(sig_basis)
     }
@@ -108,7 +108,7 @@ impl Call {
             &mut budget(),
             &mut Stats::default(),
             &mut NoLearner,
-            1,
+            Some(1),
         )
         .unwrap();
         self.text_of(&elements)
@@ -162,24 +162,16 @@ fn reducer_rows_reduce_to_elements_and_syzygies() {
             Call::new(text).plain(),
             "{name}: the plain run's basis"
         );
-        let rows: Vec<_> = elements.into_iter().map(|(_, row)| row).collect();
-        let mut cofactors = String::new();
-        cof.write(
-            &mut cofactors,
-            &names,
-            &Grevlex,
-            &rows,
-            &mut Budget::unbounded(),
-        )
-        .expect("a budget without bounds never stops");
-        let verdict = grobx_checker::check(
+        let (polys, rows): (Vec<_>, Vec<_>) = elements.into_iter().unzip();
+        let verdict = verdict_of(
             text,
-            &basis,
-            &cofactors,
-            &grobx_checker::Order::Grevlex,
-            grobx_checker::Mode::Exact,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            &crate::checker::Order::Grevlex,
+            &call.table,
+            &call.field,
+            &polys,
+            &rows,
+            &cof,
+        );
         assert_eq!(verdict.groebner, Ok(()), "{name}\n{text}\n{basis}");
         assert_eq!(verdict.reduced, Ok(()), "{name}\n{text}\n{basis}");
     }

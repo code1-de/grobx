@@ -11,6 +11,8 @@
 use rand_core::Rng;
 
 use crate::Stop;
+#[cfg(feature = "cofactors")]
+use crate::blocks;
 use crate::budget::Budget;
 #[cfg(feature = "cofactors")]
 use crate::budget::Site;
@@ -31,8 +33,9 @@ use crate::sort::{KEY, RUN, payload, same_key, sort_runs};
 use crate::table::Table;
 #[cfg(feature = "cofactors")]
 use crate::table::monomial_units;
+use crate::terms;
 #[cfg(feature = "cofactors")]
-use crate::text::write_poly;
+use crate::text::{write_basis_line, write_poly};
 
 // text-stop-latency.5 design-checked -- each entry of a cofactor text, over GF(p) and over Q, spends ENTRY, 16, units beside its terms, not a tick per entry nor nothing (not measured)
 /// Units an entry spends beside its terms: an entry of a cofactor text or
@@ -68,8 +71,9 @@ pub(crate) trait Cofactors<F: Field, M: Format> {
 
     /// The element made from generator j, made monic by the factor s. Its
     /// entries spend a unit of `budget` a generator. A stop where the
-    /// budget's check stops the call.
-    fn input(&mut self, j: usize, s: F::Coef, budget: &mut Budget) -> Result<Self::Element, Stop>;
+    /// budget's check stops the call, and `Halt::Size` where the steps
+    /// pass what a `u32` numbers.
+    fn input(&mut self, j: usize, s: F::Coef, budget: &mut Budget) -> Result<Self::Element, Halt>;
     /// What makes the cofactors of an element whose cofactors are not
     /// tracked: Some for `NoCofactors`, None for a tracking that keeps
     /// them, which has no such element. A carry to the plain run takes one
@@ -143,6 +147,42 @@ pub(crate) trait Cofactors<F: Field, M: Format> {
         elements: &[Self::Element],
         budget: &mut Budget,
     ) -> Result<(), Stop>;
+    /// The cofactors of these elements, in this order, as terms, each entry
+    /// in the order its text writes it; None for `NoCofactors`. Each entry
+    /// spends as `write` says but for its text, and then what
+    /// `terms::Residues::push` spends. A stop where the budget's check stops
+    /// the call.
+    fn terms<O: Order<M>>(
+        &self,
+        order: &O,
+        elements: &[Self::Element],
+        budget: &mut Budget,
+    ) -> Result<Option<terms::Cofactors>, Stop>;
+    /// Writes the derivation text of these elements, in this order, with the
+    /// instance's variable names (`OBJECTIVES.md`, _Derivation_): the steps
+    /// they need, in the order made and numbered from 0, each summand of a
+    /// step grouped with those of its source, and the `basis:` line. A
+    /// step whose summands all name such steps, or that has none, is left
+    /// out with them, save an element's own, written as `(0)*f[0]`. Each
+    /// group spends `ENTRY` units of `budget`, and its
+    /// multiplier what `write_poly` spends. A stop where the budget's check
+    /// stops the call, the text then cut short.
+    fn derivation(
+        &self,
+        out: &mut String,
+        names: &[&str],
+        elements: &[Self::Element],
+        budget: &mut Budget,
+    ) -> Result<(), Stop>;
+    /// The derivation of these elements, in this order, as the lift reads
+    /// it: the steps `derivation` writes, each coefficient a residue; None
+    /// for `NoCofactors`. A unit of `budget` a summand walked and one an
+    /// exponent copied; a stop where the budget's check stops the call.
+    fn derivation_image(
+        &self,
+        elements: &[Self::Element],
+        budget: &mut Budget,
+    ) -> Result<Option<DerivationImage>, Stop>;
     /// Per element, per generator, its cofactor as the lift reads it, the
     /// terms in decreasing order of `order`; empty for `NoCofactors`. Each
     /// entry spends `ENTRY` units of `budget`, its sort what `sort_ids`
@@ -156,7 +196,7 @@ pub(crate) trait Cofactors<F: Field, M: Format> {
     ) -> Result<Vec<Vec<Sparse>>, Stop>;
 }
 
-// f4-gfp.25 practice-checked:monomorphization -- the cofactor tracking is a type parameter of run, and its empty implementation a zero-sized type with empty methods, not a runtime flag tested at each hook
+// f4-gfp.25 practice-checked: monomorphization -- the cofactor tracking is a type parameter of run, and its empty implementation a zero-sized type with empty methods, not a runtime flag tested at each hook
 /// No cofactors: every hook is empty.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoCofactors;
@@ -167,7 +207,7 @@ impl<F: Field, M: Format> Cofactors<F, M> for NoCofactors {
     const TRACKS: bool = false;
 
     #[inline(always)]
-    fn input(&mut self, _: usize, _: F::Coef, _: &mut Budget) -> Result<(), Stop> {
+    fn input(&mut self, _: usize, _: F::Coef, _: &mut Budget) -> Result<(), Halt> {
         Ok(())
     }
 
@@ -239,6 +279,26 @@ impl<F: Field, M: Format> Cofactors<F, M> for NoCofactors {
         Ok(())
     }
 
+    #[inline(always)]
+    fn terms<O: Order<M>>(
+        &self,
+        _: &O,
+        _: &[()],
+        _: &mut Budget,
+    ) -> Result<Option<terms::Cofactors>, Stop> {
+        Ok(None)
+    }
+
+    #[inline(always)]
+    fn derivation(&self, _: &mut String, _: &[&str], _: &[()], _: &mut Budget) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn derivation_image(&self, _: &[()], _: &mut Budget) -> Result<Option<DerivationImage>, Stop> {
+        Ok(None)
+    }
+
     fn image<O: Order<M>>(
         &self,
         _: &O,
@@ -249,13 +309,112 @@ impl<F: Field, M: Format> Cofactors<F, M> for NoCofactors {
     }
 }
 
+/// What a summand of a derivation's step multiplies: generator j of the
+/// instance, zero ones counted, or an earlier step.
+#[cfg(feature = "cofactors")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    Generator(u32),
+    Step(u32),
+}
+
+/// One summand c·t·r of a step: its source r, its multiplier t, a monomial
+/// of the cofactor table, and its coefficient c.
+#[cfg(feature = "cofactors")]
+type Summand<F> = (Source, MonoId, <F as Field>::Coef);
+
+// derivation.1 design-checked -- every element made, an input, a composition, or a lift, is a step of the derivation, recorded as it is made, not the elements of the reduced basis alone traced back once the run ends (not measured)
+/// The derivation of every element made so far (`OBJECTIVES.md`,
+/// _Derivation_): step k is the sum of its summands c·t·r, its summands
+/// back to back.
+#[cfg(feature = "cofactors")]
+struct Derivation<F: Field> {
+    /// Step k's summands end at `ends[k]`.
+    ends: Vec<u32>,
+    summands: Vec<Summand<F>>,
+}
+
+#[cfg(feature = "cofactors")]
+impl<F: Field> Derivation<F> {
+    fn new() -> Derivation<F> {
+        Derivation {
+            ends: Vec::new(),
+            summands: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn step(&self, k: usize) -> &[Summand<F>] {
+        let start = if k == 0 { 0 } else { self.ends[k - 1] };
+        &self.summands[start as usize..self.ends[k] as usize]
+    }
+
+    /// Records the next step, its summands those pushed since the last:
+    /// its number.
+    fn close(&mut self) -> Result<u32, Halt> {
+        blocks::reserve(&mut self.ends, 1)?;
+        self.ends.push(narrow::id(self.summands.len())?);
+        Ok(narrow::id(self.ends.len() - 1)?)
+    }
+}
+
+/// The steps a derivation text holds (`Cofactors::derivation`), numbered as
+/// written: each step's summands back to back, sorted by source, a source
+/// a generator or a written step; and the written step of each element.
+#[cfg(feature = "cofactors")]
+struct Written<F: Field> {
+    ends: Vec<u32>,
+    summands: Vec<Summand<F>>,
+    basis: Vec<u32>,
+}
+
+#[cfg(feature = "cofactors")]
+impl<F: Field> Written<F> {
+    fn step(&self, k: usize) -> &[Summand<F>] {
+        let start = if k == 0 { 0 } else { self.ends[k - 1] };
+        &self.summands[start as usize..self.ends[k] as usize]
+    }
+}
+
+/// A run's derivation of its basis as the lift reads it: the steps its
+/// text holds, numbered as written, each step's summands back to back.
+/// A summand's source is generator j, 2j, or written step i, 2i + 1; its
+/// multiplier n exponents; its coefficient a residue per lane of the run's
+/// field, every summand's at the first lane's prime, then at the next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DerivationImage {
+    pub(crate) ends: Vec<u32>,
+    pub(crate) sources: Vec<u64>,
+    pub(crate) exponents: Vec<u32>,
+    pub(crate) coefs: Vec<u64>,
+    /// The written step of each element of the basis, in the image's order.
+    pub(crate) basis: Vec<u32>,
+}
+
+impl DerivationImage {
+    /// Whether `other` has the same steps, sources, and multipliers, and
+    /// the same written step for each element of the basis.
+    pub(crate) fn fits(&self, other: &DerivationImage) -> bool {
+        self.ends == other.ends
+            && self.sources == other.sources
+            && self.exponents == other.exponents
+            && self.basis == other.basis
+    }
+}
+
 /// The cofactors of one element: per generator j its cofactor, as terms
-/// (monomial of the cofactor table, nonzero coefficient) in no order.
+/// (monomial of the cofactor table, nonzero coefficient) in no order, and
+/// the step of the derivation that made it. The cofactors are empty where
+/// the tracking composes none (`Tracked::composing`).
 #[cfg(feature = "cofactors")]
 pub(crate) struct CofactorRow<F: Field> {
     terms: Vec<(MonoId, F::Coef)>,
     /// Generator j's terms end at `ends[j]`.
     ends: Vec<u32>,
+    step: u32,
 }
 
 #[cfg(feature = "cofactors")]
@@ -283,7 +442,7 @@ pub struct Tracked<F: Field, M: Format> {
     generators: usize,
     /// The cofactors of every element of the basis, in the order made.
     elements: Vec<CofactorRow<F>>,
-    // f4-gfp.46 cited-checked:gilbert-1988 §2 -- u_j is computed as a dense n-vector, so that a multiple of a column is subtracted from it in constant time per nonzero in that column
+    // f4-gfp.46 cited-checked: gilbert-1988 §2 -- u_j is computed as a dense n-vector, so that a multiple of a column is subtracted from it in constant time per nonzero in that column
     /// The combination of the row being reduced, dense over the matrix's
     /// rows. `touched` holds every row where it may be nonzero, some twice.
     comb: Vec<F::Coef>,
@@ -296,6 +455,11 @@ pub struct Tracked<F: Field, M: Format> {
     /// The multipliers of a combination's rows, or a quotient's monomials,
     /// in the cofactor table.
     multipliers: Vec<MonoId>,
+    /// Every step made, in the order made.
+    derivation: Derivation<F>,
+    /// Whether a composition and a lift compose the element's cofactors
+    /// beside its step.
+    composes: bool,
 }
 
 /// The cofactor table, and the cofactor of one generator while `compose`
@@ -305,7 +469,7 @@ struct Sums<F: Field, M: Format> {
     // f4-gfp.24 design-checked -- cofactor monomials have a table of their own, of the same format, not the engine's (not measured)
     /// The cofactors' monomials.
     table: Table<M>,
-    // f4-gfp.47 practice-checked:sparse accumulator -- a cofactor is summed into an array over the cofactor table's monomial ids with a list of the ids touched, not into a map keyed by monomial
+    // f4-gfp.47 practice-checked: sparse accumulator -- a cofactor is summed into an array over the cofactor table's monomial ids with a list of the ids touched, not into a map keyed by monomial
     /// One generator's cofactor while it is summed, dense over `table`,
     /// and every monomial where it may be nonzero, some twice.
     sum: Vec<F::Coef>,
@@ -349,10 +513,13 @@ impl<F: Field, M: Format> Sums<F, M> {
                 // The product's degree is checked against the format.
                 let st = self.table.mul(s, t, budget)?;
                 if st.index() >= self.sum.len() {
+                    let more = self.table.len() - self.sum.len();
+                    blocks::reserve(&mut self.sum, more)?;
                     self.sum.resize(self.table.len(), zero);
                 }
                 let x = &mut self.sum[st.index()];
                 if *x == zero {
+                    blocks::reserve(&mut self.summed, 1)?;
                     self.summed.push(st);
                 }
                 *x = field.add(*x, field.mul(c, a));
@@ -373,10 +540,12 @@ impl<F: Field, M: Format> Sums<F, M> {
             // it.
             let x = std::mem::take(&mut self.sum[u.index()]);
             if x != zero {
+                blocks::reserve(&mut out.terms, 1)?;
                 out.terms.push((u, x));
             }
         }
         self.summed.clear();
+        blocks::reserve(&mut out.ends, 1)?;
         out.ends.push(narrow::id(out.terms.len())?);
         Ok(())
     }
@@ -408,7 +577,46 @@ impl<F: Field, M: Format> Tracked<F, M> {
             factor: field.coef(1),
             kept: Vec::new(),
             multipliers: Vec::new(),
+            derivation: Derivation::new(),
+            composes: true,
         }
+    }
+
+    // derivation.3 design-checked -- the tracking records the derivation always and composes the cofactors only where the call asks for them, a choice made when the tracking is made, not the cofactors composed later from the derivation, where a cofactor table past its format could no longer start the call over (monomial-formats.9) (not measured)
+    /// The tracking, composing each element's cofactors beside its step
+    /// where `composes`, and its step alone where not.
+    pub(crate) fn composing(mut self, composes: bool) -> Tracked<F, M> {
+        self.composes = composes;
+        self
+    }
+
+    /// Entry j of `element` into `entry`, its terms in decreasing order of
+    /// `order`, gathered through `terms`. Spends `ENTRY` units of `budget`,
+    /// and what `sort_terms` spends; a stop where the budget's check stops
+    /// the call.
+    fn sorted_entry<O: Order<M>>(
+        &self,
+        element: &CofactorRow<F>,
+        j: usize,
+        order: &O,
+        terms: &mut Vec<(MonoId, F::Coef)>,
+        entry: &mut Poly<F, Rank1>,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        debug_assert!(j < self.generators, "generator {j} past the instance's");
+        // text-stop-latency.5 design-checked -- each entry of a cofactor text, over GF(p) and over Q, spends ENTRY, 16, units beside its terms, not a tick per entry nor nothing (not measured)
+        budget.spend(ENTRY, Site::Cofactors)?;
+        terms.clear();
+        terms.extend_from_slice(element.entry(j));
+        // f4-gfp.48 design-checked -- an element's cofactors stay in the order summed and are sorted when the cofactor text is written, not after each composition (not measured)
+        sort_terms(&self.sums.table, order, terms, budget)?;
+        entry.monomials.clear();
+        entry.coefs.clear();
+        for &(u, c) in terms.iter() {
+            entry.monomials.push(u);
+            entry.coefs.push(c);
+        }
+        Ok(())
     }
 
     /// Adds c to the combination at row q.
@@ -429,6 +637,119 @@ impl<F: Field, M: Format> Tracked<F, M> {
         }
         self.touched.clear();
     }
+
+    // derivation.2 transferred-checked: compilers, dead-code elimination -- carried into the derivation text, which holds the steps the elements written need, numbered again from 0, not every step the run made (not measured)
+    /// The steps the derivation of `elements` needs, as written: a step
+    /// whose summands all name void steps, or that has none, is void and
+    /// left out with the summands that name it, save a step an element is,
+    /// written with no summand; a step that is 1·e[i] alone
+    /// is written as e[i]; the steps left, in the order made, numbered from
+    /// 0. A unit of `budget` a summand walked.
+    fn written(
+        &self,
+        elements: &[CofactorRow<F>],
+        budget: &mut Budget,
+    ) -> Result<Written<F>, Stop> {
+        let made = &self.derivation;
+        let n = made.len();
+        // `void` and `needed`, then `same`, `number`, and `stack`.
+        blocks::room_of::<bool>(n)?;
+        blocks::room_of::<bool>(n)?;
+        blocks::room_of::<u32>(n)?;
+        blocks::room_of::<u32>(n)?;
+        blocks::room_of::<u32>(elements.len())?;
+        // A placeholder of a replay (q-replay-reduction-time.4) has no
+        // summand, and adds nothing to the steps that name it.
+        let mut void = vec![false; n];
+        for k in 0..n {
+            void[k] = made.step(k).iter().all(|&(r, _, _)| match r {
+                Source::Generator(_) => false,
+                Source::Step(i) => void[i as usize],
+            });
+        }
+        // derivation.8 design-checked -- a step that is 1·e[i] alone, as the inter-reduction makes of an element it leaves as it is, is written as e[i], not as a step of its own (not measured)
+        let one = self.field.coef(1);
+        let mut same: Vec<u32> = Vec::with_capacity(n);
+        for k in 0..n {
+            let stands = match made.step(k) {
+                &[(Source::Step(i), t, c)] if t == self.one && c == one && !void[i as usize] => {
+                    same[i as usize]
+                }
+                _ => Narrow::<u32>::narrow(k),
+            };
+            same.push(stands);
+        }
+        let alias = |r: Source| match r {
+            Source::Step(i) => Source::Step(same[i as usize]),
+            Source::Generator(j) => Source::Generator(j),
+        };
+        let mut needed = vec![false; n];
+        let mut stack: Vec<u32> = elements.iter().map(|e| same[e.step as usize]).collect();
+        while let Some(k) = stack.pop() {
+            let k = k as usize;
+            if needed[k] {
+                continue;
+            }
+            needed[k] = true;
+            budget.spend(1 + made.step(k).len(), Site::Cofactors)?;
+            for &(r, _, _) in made.step(k) {
+                match alias(r) {
+                    Source::Step(i) if !void[i as usize] && !needed[i as usize] => {
+                        blocks::reserve(&mut stack, 1)?;
+                        stack.push(i);
+                    }
+                    Source::Step(_) | Source::Generator(_) => {}
+                }
+            }
+        }
+        let mut number = vec![u32::MAX; n];
+        for (next, k) in (0..n).filter(|&k| needed[k]).enumerate() {
+            // A step's number is below the steps made, which `close` keeps
+            // below u32::MAX.
+            number[k] = Narrow::<u32>::narrow(next);
+        }
+        blocks::room_of::<u32>(elements.len())?;
+        let mut written = Written {
+            ends: Vec::new(),
+            summands: Vec::new(),
+            basis: elements
+                .iter()
+                .map(|e| number[same[e.step as usize] as usize])
+                .collect(),
+        };
+        for k in (0..n).filter(|&k| needed[k]) {
+            let start = written.summands.len();
+            blocks::reserve(&mut written.summands, made.step(k).len())?;
+            written.summands.extend(
+                made.step(k)
+                    .iter()
+                    .filter(|(r, _, _)| match r {
+                        Source::Step(i) => !void[*i as usize],
+                        Source::Generator(_) => true,
+                    })
+                    .map(|&(r, t, c)| match alias(r) {
+                        Source::Step(i) => (Source::Step(number[i as usize]), t, c),
+                        generator @ Source::Generator(_) => (generator, t, c),
+                    }),
+            );
+            written.summands[start..].sort_by_key(|&(r, _, _)| r);
+            blocks::reserve(&mut written.ends, 1)?;
+            written
+                .ends
+                .push(Narrow::<u32>::narrow(written.summands.len()));
+        }
+        Ok(written)
+    }
+
+    /// Cofactors with no terms, one empty entry per generator, of the step
+    /// `step`.
+    fn empty(&self, step: u32) -> CofactorRow<F> {
+        CofactorRow {
+            terms: Vec::new(),
+            ends: vec![0; self.generators],
+            step,
+        }
+    }
 }
 
 #[cfg(feature = "cofactors")]
@@ -437,13 +758,19 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
 
     const TRACKS: bool = true;
 
-    fn input(&mut self, j: usize, s: F::Coef, budget: &mut Budget) -> Result<CofactorRow<F>, Stop> {
+    fn input(&mut self, j: usize, s: F::Coef, budget: &mut Budget) -> Result<CofactorRow<F>, Halt> {
         let ends = (0..self.generators).map(|i| u32::from(i >= j)).collect();
         // call-stop-latency.33 design-checked -- the cofactor tracking spends the combinations its kept rows' walks pass, a unit a row, a unit a generator of an input's entries, and a term an image gathers its variables beside KEY, not the reducer's spends of the row's entries alone (log 0138-7)
         budget.spend(self.generators, Site::Cofactors)?;
+        blocks::reserve(&mut self.derivation.summands, 1)?;
+        self.derivation
+            .summands
+            .push((Source::Generator(narrow::id(j)?), self.one, s));
+        let step = self.derivation.close()?;
         Ok(CofactorRow {
             terms: vec![(self.one, s)],
             ends,
+            step,
         })
     }
 
@@ -511,11 +838,13 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
             // A row touched twice is read once: the first read clears it.
             let x = std::mem::take(&mut self.comb[q.index()]);
             if x != zero {
+                blocks::reserve(&mut combination, 1)?;
                 combination.push((q, f.mul(x, self.factor)));
             }
         }
         let walked = self.touched.len();
         self.touched.clear();
+        blocks::reserve(&mut self.kept, 1)?;
         self.kept.push(combination);
         // call-stop-latency.33 design-checked -- the cofactor tracking spends the combinations its kept rows' walks pass, a unit a row, a unit a generator of an input's entries, and a term an image gathers its variables beside KEY, not the reducer's spends of the row's entries alone (log 0138-7)
         budget.spend(walked, Site::Cofactors)
@@ -532,13 +861,25 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
         // Each row's multiplier, a monomial of the run's table, in the
         // cofactor table.
         self.multipliers.clear();
+        blocks::reserve(&mut self.multipliers, combination.len())?;
         for &(q, _) in combination {
             let t = rows[q.index()].multiplier;
             self.multipliers.push(self.sums.intern(table, t, budget)?);
         }
+        blocks::reserve(&mut self.derivation.summands, combination.len())?;
+        for (&(q, c), &t) in combination.iter().zip(&self.multipliers) {
+            let source = self.elements[rows[q.index()].element.index()].step;
+            self.derivation.summands.push((Source::Step(source), t, c));
+        }
+        let step = self.derivation.close()?;
+        if !self.composes {
+            return Ok(self.empty(step));
+        }
+        blocks::room_of::<u32>(self.generators)?;
         let mut out = CofactorRow {
             terms: Vec::new(),
             ends: Vec::with_capacity(self.generators),
+            step,
         };
         for j in 0..self.generators {
             for (&(q, c), &t) in combination.iter().zip(&self.multipliers) {
@@ -560,14 +901,30 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
         // Each quotient's monomials, of the run's table, in the cofactor
         // table, one after the other.
         self.multipliers.clear();
+        let terms = quotients.iter().map(|(_, q)| q.len()).sum();
+        blocks::reserve(&mut self.multipliers, terms)?;
         for (_, q) in quotients {
             for &(s, _) in q {
                 self.multipliers.push(self.sums.intern(table, s, budget)?);
             }
         }
+        blocks::reserve(&mut self.derivation.summands, terms)?;
+        let mut multipliers = self.multipliers.iter();
+        for (u, q) in quotients {
+            let source = Source::Step(elements[*u as usize].step);
+            for (&(_, c), &s) in q.iter().zip(&mut multipliers) {
+                self.derivation.summands.push((source, s, c));
+            }
+        }
+        let step = self.derivation.close()?;
+        if !self.composes {
+            return Ok(self.empty(step));
+        }
+        blocks::room_of::<u32>(self.generators)?;
         let mut out = CofactorRow {
             terms: Vec::new(),
             ends: Vec::with_capacity(self.generators),
+            step,
         };
         for j in 0..self.generators {
             let mut multipliers = self.multipliers.iter();
@@ -606,18 +963,7 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
                 if j > 0 {
                     out.push(',');
                 }
-                // text-stop-latency.5 design-checked -- each entry of a cofactor text, over GF(p) and over Q, spends ENTRY, 16, units beside its terms, not a tick per entry nor nothing (not measured)
-                budget.spend(ENTRY, Site::Cofactors)?;
-                terms.clear();
-                terms.extend_from_slice(element.entry(j));
-                // f4-gfp.48 design-checked -- an element's cofactors stay in the order summed and are sorted when the cofactor text is written, not after each composition (not measured)
-                sort_terms(&self.sums.table, order, &mut terms, budget)?;
-                entry.monomials.clear();
-                entry.coefs.clear();
-                for &(u, c) in &terms {
-                    entry.monomials.push(u);
-                    entry.coefs.push(c);
-                }
+                self.sorted_entry(element, j, order, &mut terms, &mut entry, budget)?;
                 // text-stop-latency.1 design-checked -- every text spends a unit of work a byte on the call's budget as it is written, and a writer stops where the budget's check stops the call, not a tick per polynomial or entry nor one full check after each text (log 0057-1)
                 write_poly(out, names, &self.sums.table, &self.field, &entry, budget)?;
             }
@@ -625,6 +971,136 @@ impl<F: Field, M: Format> Cofactors<F, M> for Tracked<F, M> {
         }
         out.push_str("]:\n");
         Ok(())
+    }
+
+    fn terms<O: Order<M>>(
+        &self,
+        order: &O,
+        elements: &[CofactorRow<F>],
+        budget: &mut Budget,
+    ) -> Result<Option<terms::Cofactors>, Stop> {
+        let count = elements
+            .iter()
+            .map(|e| {
+                (0..self.generators)
+                    .map(|j| e.entry(j).len())
+                    .sum::<usize>()
+            })
+            .sum();
+        let n = self.sums.table.format().variables();
+        let mut entries = terms::Residues::new(n, count)?;
+        let mut entry: Poly<F, Rank1> = Poly {
+            monomials: Vec::new(),
+            coefs: Vec::new(),
+            position: (),
+        };
+        let mut terms: Vec<(MonoId, F::Coef)> = Vec::new();
+        for element in elements {
+            for j in 0..self.generators {
+                self.sorted_entry(element, j, order, &mut terms, &mut entry, budget)?;
+                entries.push(&self.sums.table, &self.field, &entry, budget)?;
+            }
+        }
+        Ok(Some(terms::Cofactors::new(
+            elements.len(),
+            self.generators,
+            entries.finish(),
+        )))
+    }
+
+    fn derivation(
+        &self,
+        out: &mut String,
+        names: &[&str],
+        elements: &[CofactorRow<F>],
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        let written = self.written(elements, budget)?;
+        let mut entry: Poly<F, Rank1> = Poly {
+            monomials: Vec::new(),
+            coefs: Vec::new(),
+            position: (),
+        };
+        for k in 0..written.ends.len() {
+            out.push_str("e[");
+            out.push_str(&k.to_string());
+            out.push_str("] = ");
+            let step = written.step(k);
+            // Only an element that is a void step comes here empty, and the
+            // checker rules on it.
+            if step.is_empty() {
+                out.push_str("(0)*f[0]\n");
+                continue;
+            }
+            for (g, run) in step.chunk_by(|a, b| a.0 == b.0).enumerate() {
+                budget.spend(ENTRY, Site::Cofactors)?;
+                if g > 0 {
+                    out.push_str(" + ");
+                }
+                entry.monomials.clear();
+                entry.coefs.clear();
+                for &(_, t, c) in run {
+                    entry.monomials.push(t);
+                    entry.coefs.push(c);
+                }
+                out.push('(');
+                write_poly(out, names, &self.sums.table, &self.field, &entry, budget)?;
+                out.push_str(")*");
+                let (letter, index) = match run[0].0 {
+                    Source::Generator(j) => ('f', j),
+                    Source::Step(i) => ('e', i),
+                };
+                out.push(letter);
+                out.push('[');
+                out.push_str(&index.to_string());
+                out.push(']');
+            }
+            out.push('\n');
+        }
+        write_basis_line(out, written.basis.iter().map(|&k| k as usize), budget)
+    }
+
+    fn derivation_image(
+        &self,
+        elements: &[CofactorRow<F>],
+        budget: &mut Budget,
+    ) -> Result<Option<DerivationImage>, Stop> {
+        let written = self.written(elements, budget)?;
+        let n = self.sums.table.format().variables();
+        let summands = written.summands.len();
+        blocks::room_of::<u32>(written.ends.len())?;
+        blocks::room_of::<u32>(written.basis.len())?;
+        blocks::room_of::<u64>(summands)?;
+        blocks::room_of::<u32>(summands.saturating_mul(n))?;
+        blocks::room_of::<u64>(summands.saturating_mul(F::LANES))?;
+        let mut image = DerivationImage {
+            ends: written.ends.clone(),
+            sources: Vec::with_capacity(written.summands.len()),
+            exponents: Vec::with_capacity(written.summands.len() * n),
+            coefs: Vec::with_capacity(written.summands.len() * F::LANES),
+            basis: written.basis.clone(),
+        };
+        let mut term = vec![0; n];
+        for chunk in written.summands.chunks(RUN) {
+            budget.spend(chunk.len() * (1 + n), Site::Cofactors)?;
+            for &(r, t, _) in chunk {
+                image.sources.push(match r {
+                    Source::Generator(j) => u64::from(j) << 1,
+                    Source::Step(i) => u64::from(i) << 1 | 1,
+                });
+                self.sums.table.unpack(t, &mut term);
+                image.exponents.extend_from_slice(&term);
+            }
+        }
+        for k in 0..F::LANES {
+            for chunk in written.summands.chunks(RUN) {
+                budget.spend(chunk.len(), Site::Cofactors)?;
+                image
+                    .coefs
+                    .extend(chunk.iter().map(|&(_, _, c)| self.field.lane(c, k)));
+            }
+        }
+        Ok(Some(image))
     }
 
     fn image<O: Order<M>>(
@@ -685,7 +1161,7 @@ fn sort_terms<M: Format, O: Order<M>, C: Copy>(
     let ids: Vec<MonoId> = terms.iter().map(|t| t.0).collect();
     let at = sort_ids(table, order, &ids, budget)?;
     let mut sorted: Vec<(MonoId, C)> = Vec::with_capacity(terms.len());
-    // text-stop-latency.8 design-checked -- the runs of equal keys are sorted through sort_runs, and the keys built and the terms gathered RUN at a time, each spent, not the ties sorted as matrix::ties sorts them nor the keys and the gather in one pass each, unspent (log 0057-1)
+    // text-stop-latency.8 design-checked -- the runs of equal keys are sorted through sort_runs, and the keys built and the terms gathered RUN at a time, each spent, not the ties sorted as sort::ties sorts them nor the keys and the gather in one pass each, unspent (log 0057-1)
     for chunk in at.chunks(RUN) {
         sorted.extend(chunk.iter().map(|&i| terms[i as usize]));
         budget.spend(chunk.len() * KEY, Site::Cofactors)?;
@@ -714,11 +1190,11 @@ pub(crate) fn sort_ids<M: Format, O: Order<M>>(
         sort_runs(&mut at, cmp, budget, Site::Cofactors)?;
         return Ok(at);
     }
-    // text-stop-latency.7 cited-checked:bachmann-1998 §4, attributes it to Macaulay [4] -- a monomial is compared by its rank, one integer whose order is the monomial order
+    // text-stop-latency.7 cited-checked: bachmann-1998 §4, attributes it to Macaulay [4] -- a monomial is compared by its rank, one integer whose order is the monomial order
     // matrix-sort-time.5 design-checked -- an element of a keyed sort is one u128, the key's first 96 bits above a 32-bit payload, the id or the row, not the key's first 128 bits beside the payload in 24 bytes (log 0032-1)
     // Here the payload is the term's index in `ids`.
     let mut keyed: Vec<u128> = Vec::with_capacity(ids.len());
-    // text-stop-latency.8 design-checked -- the runs of equal keys are sorted through sort_runs, and the keys built and the terms gathered RUN at a time, each spent, not the ties sorted as matrix::ties sorts them nor the keys and the gather in one pass each, unspent (log 0057-1)
+    // text-stop-latency.8 design-checked -- the runs of equal keys are sorted through sort_runs, and the keys built and the terms gathered RUN at a time, each spent, not the ties sorted as sort::ties sorts them nor the keys and the gather in one pass each, unspent (log 0057-1)
     for (k, chunk) in ids.chunks(RUN).enumerate() {
         let start = k * RUN;
         let keys = chunk.iter().enumerate();

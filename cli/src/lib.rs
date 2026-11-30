@@ -1,17 +1,18 @@
-//! The reading of the CLI's arguments and of an outcome. `parse` reads the
-//! switches into a `grobx::Params` and the paths, `header` writes the
-//! report file's first lines, and `status` and `diagnostic` read an
-//! outcome into an exit status and a line for standard error. The binary `grobx` reads the files, calls the crate,
-//! writes, and takes SIGINT (`MANUAL.md`, _CLI_).
+//! The reading of the CLI's arguments and of a call's result. `parse` reads
+//! the switches into a `grobx::Params` and the paths, `header` writes the
+//! report file's first lines, and `ending` reads a call's result into what
+//! is written, an exit status, and a line for standard error. The binary
+//! `grobx` reads the files, calls the crate, writes, and takes SIGINT
+//! (`MANUAL.md`, _CLI_).
 
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Duration;
 
-use grobx::{CheckerMode, MonomialOrder, Outcome, Params, Threads, random_seed};
+use grobx::{CheckerMode, Error, ErrorBound, MonomialOrder, Outcome, Params, Threads, random_seed};
 
 /// The basis was written, and the checker accepted it or was not asked; or
 /// the help or the version was printed.
@@ -21,8 +22,8 @@ pub const STOPPED: u8 = 1;
 /// An error: the watch on SIGINT, the arguments, the instance, an
 /// output file or standard output, or a call the crate refuses.
 pub const ERROR: u8 = 2;
-// cli.14 design-checked -- a result the checker rejects exits 3, with its basis and cofactors written, not 0 with the verdict on standard error alone (not measured)
-/// The checker rejected the result, which was written all the same.
+// cli.14 design-checked -- a result the checker rejects exits 3 with no basis, cofactors, or derivation written, as every interface hands out a basis only where the call succeeds, not exit 3 with them written (not measured)
+/// The checker rejected the result, of which nothing is written.
 pub const REJECTED: u8 = 3;
 
 /// What `--help` prints below its first line and the empty line after it.
@@ -46,22 +47,29 @@ separated by commas:
 
 Switches:
   --order NAME      grevlex, deglex, lex, or block:k1,...,km; default grevlex
-  --threads N      how many threads the call may use, 0 for all; default 1
+  --threads N       how many threads the call may use, 0 for all; default 0
   --seed N          the seed of every random choice, 0 to 2^64-1; drawn at
                     random and written to standard error where absent
   --deadline TIME   a time limit on the call: milliseconds, or a number with
                     s, m, or h for seconds, minutes, or hours
-  --memory BYTES    a ceiling on the process's resident set: bytes, or a number
+  --memory BYTES    a ceiling on the memory grobx allocates: bytes, or a number
                     with k, m, g, or t (either case) for KiB, MiB, GiB, or TiB
-  --checker MODE    the checker rules on the result: exact, or a number of
-                    random points for its cheap mode
+  --checker BOUND   the checker rules on the result: an error bound in
+                    [0, 1) such as 1e-20, the largest chance that a wrong
+                    result is certified, 0 for exact; below 2^-256 the
+                    checker rules exactly and a warning says so
+  --exact-reduction reduces every row on its own at every prime, ruling no
+                    row zero by random draws; slower on some instances
   --cofactors FILE  writes the cofactor text to FILE; cofactors will make
                     the call considerably slower
+  --derivation FILE writes the derivation text to FILE: how each element of
+                    the basis is made from the generators, the certificate
+                    the checker rules on
   --report FILE     writes the call report to FILE: a log of every step of
                     the computation, with its sizes and times, which shows
                     where the call spends its time; a stopped or failed
                     call writes one too
-  --output FILE     writes the basis text to FILE, not to standard output
+  -O, --output FILE writes the basis text to FILE, not to standard output
   -h, --help        prints this help and exits
   -V, --version     prints the version and exits
 
@@ -72,6 +80,7 @@ process.
 
 Exit status: 0 the basis, the help, or the version was written, 1 a bound
 or Ctrl-C stopped the call, 2 an error, 3 the checker rejected the result.
+A basis, cofactors, and a derivation are written at status 0 alone.
 ";
 
 /// `grobx` and the crate version, which `--version` and `--help` start
@@ -108,8 +117,11 @@ pub enum Input {
 #[derive(Debug)]
 pub struct Run {
     pub params: Params,
-    /// Whether `params.seed` was drawn at random, `--seed` being absent.
+    /// Whether `params.options.seed` was drawn at random, `--seed` being absent.
     pub drawn: bool,
+    /// Whether `--checker` named a bound above 0 and below
+    /// `ErrorBound::FLOOR`, at which the checker rules exactly.
+    pub floored: bool,
     /// The arguments after the program's name, as given.
     pub args: Vec<OsString>,
     pub input: Input,
@@ -117,6 +129,8 @@ pub struct Run {
     pub output: Option<PathBuf>,
     /// The file the cofactor text goes to.
     pub cofactors: Option<PathBuf>,
+    /// The file the derivation text goes to.
+    pub derivation: Option<PathBuf>,
     /// The file the call report goes to.
     pub report: Option<PathBuf>,
 }
@@ -146,23 +160,48 @@ enum Switch {
     Deadline,
     Memory,
     Checker,
+    ExactReduction,
     Cofactors,
+    Derivation,
     Report,
     Output,
 }
 
-// cli.4 design-checked -- every switch is long and -h is the one short switch, not short switches as msolve's -f, -o, and -t (not measured)
-const SWITCHES: [(&str, Switch); 9] = [
+impl Switch {
+    /// Whether the switch reads a value after it; `--exact-reduction` alone
+    /// stands by itself.
+    fn takes_value(self) -> bool {
+        match self {
+            Switch::ExactReduction => false,
+            Switch::Order
+            | Switch::Threads
+            | Switch::Seed
+            | Switch::Deadline
+            | Switch::Memory
+            | Switch::Checker
+            | Switch::Cofactors
+            | Switch::Derivation
+            | Switch::Report
+            | Switch::Output => true,
+        }
+    }
+}
+
+// cli.4 design-checked -- every switch is long, and -h, -V, and -O are the short ones, not short switches as msolve's -f, -o, and -t (not measured)
+const SWITCHES: [(&str, Switch); 12] = [
     ("--order", Switch::Order),
     ("--threads", Switch::Threads),
     ("--seed", Switch::Seed),
     ("--deadline", Switch::Deadline),
     ("--memory", Switch::Memory),
     ("--checker", Switch::Checker),
+    ("--exact-reduction", Switch::ExactReduction),
     ("--cofactors", Switch::Cofactors),
+    ("--derivation", Switch::Derivation),
     // call-report.18 design-checked -- the CLI's --report FILE writes the report text to FILE, a stopped call's too, not the report on standard error, which carries the checker's verdict, nor on standard output, which carries the basis (not measured)
     ("--report", Switch::Report),
     ("--output", Switch::Output),
+    ("-O", Switch::Output),
 ];
 
 /// The values the switches read so far.
@@ -174,7 +213,10 @@ struct Values {
     deadline: Option<Duration>,
     memory: Option<u64>,
     checker: Option<CheckerMode>,
+    floored: bool,
+    exact_reduction: bool,
     cofactors: Option<PathBuf>,
+    derivation: Option<PathBuf>,
     report: Option<PathBuf>,
     output: Option<PathBuf>,
 }
@@ -189,7 +231,9 @@ impl Values {
             Switch::Deadline => self.deadline.is_some(),
             Switch::Memory => self.memory.is_some(),
             Switch::Checker => self.checker.is_some(),
+            Switch::ExactReduction => self.exact_reduction,
             Switch::Cofactors => self.cofactors.is_some(),
+            Switch::Derivation => self.derivation.is_some(),
             Switch::Report => self.report.is_some(),
             Switch::Output => self.output.is_some(),
         }
@@ -207,8 +251,14 @@ impl Values {
             Switch::Seed => self.seed = Some(number(name, &text(name, value)?, u64::MAX)?),
             Switch::Deadline => self.deadline = Some(deadline(name, &text(name, value)?)?),
             Switch::Memory => self.memory = Some(memory(name, &text(name, value)?)?),
-            Switch::Checker => self.checker = Some(checker(name, &text(name, value)?)?),
+            Switch::Checker => {
+                let value = text(name, value)?;
+                self.checker = Some(checker(name, &value)?);
+                self.floored = value.parse().is_ok_and(ErrorBound::below_floor);
+            }
+            Switch::ExactReduction => self.exact_reduction = true,
             Switch::Cofactors => self.cofactors = Some(value.into()),
+            Switch::Derivation => self.derivation = Some(value.into()),
             Switch::Report => self.report = Some(value.into()),
             Switch::Output => self.output = Some(value.into()),
         }
@@ -296,19 +346,14 @@ fn deadline(name: &str, value: &str) -> Result<Duration, Usage> {
         })
 }
 
-/// The value of `--checker`: `exact`, or a number of points from 1 to
-/// 2^32 − 1.
+// derivation.10 design-checked -- `--checker` takes the error bound as a number in any spelling, 0 for exact, read by `CheckerMode::from_value`, not a word for the exact checker beside 0 nor a spelling that tells the bound from another mode's count (not measured)
+/// The value of `--checker`: an error bound in [0, 1), 0 for exact.
 fn checker(name: &str, value: &str) -> Result<CheckerMode, Usage> {
-    if value == "exact" {
-        return Ok(CheckerMode::Exact);
-    }
-    match digits(value).and_then(NonZeroU32::new) {
-        Some(points) => Ok(CheckerMode::Cheap { points }),
-        None => Err(Usage(format!(
-            "{name} {value:?}: exact, or a decimal number of points from 1 to {max}",
-            max = u32::MAX
-        ))),
-    }
+    CheckerMode::from_value(value).ok_or_else(|| {
+        Usage(format!(
+            "{name} {value:?}: an error bound in [0, 1) such as 1e-20, 0 for exact"
+        ))
+    })
 }
 
 /// The value of `--order`: `grevlex`, `deglex`, `lex`, or `block:k1,…,km`.
@@ -389,7 +434,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             return Err(Usage(format!("{name} given twice")));
         }
         let value = match inline {
+            Some(_) if !switch.takes_value() => {
+                return Err(Usage(format!("{name} takes no value")));
+            }
             Some(value) => value,
+            None if !switch.takes_value() => OsString::new(),
             None => args
                 .next()
                 .ok_or_else(|| Usage(format!("{name} takes a value")))?,
@@ -402,14 +451,16 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
     };
     // cli.9 design-checked -- --order defaults to grevlex, as grobx.groebner's keyword does, not a required switch (not measured)
     let order = values.order.unwrap_or(MonomialOrder::Grevlex);
-    // cli.10 design-checked -- --threads defaults to 1, not 0, all the machine has (not measured)
-    let threads = values.threads.unwrap_or(Threads::Count(NonZeroUsize::MIN));
+    // cli.10 design-checked -- --threads defaults to 0, all the machine has, as grobx.groebner's keyword does, not 1 (not measured)
+    let threads = values.threads.unwrap_or(Threads::All);
     let mut params = Params::new(order, threads, seed);
-    params.deadline = values.deadline;
-    params.memory = values.memory;
-    params.checker = values.checker;
-    params.cofactors = values.cofactors.is_some();
-    params.report = values.report.is_some();
+    params.options.deadline = values.deadline;
+    params.options.memory = values.memory;
+    params.options.checker = values.checker;
+    params.options.exact_reduction = values.exact_reduction;
+    params.options.cofactors = values.cofactors.is_some();
+    params.options.derivation = values.derivation.is_some();
+    params.options.report = values.report.is_some();
     let input = match operand {
         None => Input::Stdin,
         Some(operand) if operand == "-" => Input::Stdin,
@@ -418,10 +469,12 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
     Ok(Command::Run(Box::new(Run {
         params,
         drawn,
+        floored: values.floored,
         args: given,
         input,
         output: values.output,
         cofactors: values.cofactors,
+        derivation: values.derivation,
         report: values.report,
     })))
 }
@@ -451,33 +504,73 @@ fn quote(arg: &str) -> String {
     format!("'{escaped}'", escaped = arg.replace('\'', "'\\''"))
 }
 
-/// The exit status of a call that returned `outcome`.
-#[must_use]
-pub fn status(outcome: &Outcome) -> u8 {
-    if outcome.stopped.is_some() {
-        return STOPPED;
-    }
-    match outcome.certified {
-        Some(false) => REJECTED,
-        Some(true) | None => DONE,
-    }
+/// What a call ends with, as the binary writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ending {
+    /// The basis, cofactor, and derivation texts, where the call returned
+    /// them: none where a bound stopped it or the checker rejected its
+    /// result.
+    pub basis: Option<String>,
+    pub cofactors: Option<String>,
+    pub derivation: Option<String>,
+    /// The call report and the sink's first write error, as the call
+    /// returned them.
+    pub report: Option<String>,
+    pub sink_error: Option<String>,
+    pub status: u8,
+    /// The line standard error gets, without the program's name and
+    /// without a line feed; None where it gets none. The names of the
+    /// bounds are those of Python's `grobx.Stopped.stopped`.
+    pub diagnostic: Option<String>,
 }
 
-/// The line standard error gets for `outcome`, without the program's name
-/// and without a line feed; None where it gets none. The names of the
-/// bounds are the Python result's `stopped`.
-#[must_use]
-pub fn diagnostic(outcome: &Outcome) -> Option<String> {
-    if let Some(stop) = outcome.stopped {
-        let bound = stop.name();
-        return Some(format!("stopped: {bound}"));
-    }
-    match outcome.certified {
-        None => None,
-        Some(true) => Some("checker: certified".to_string()),
-        Some(false) => Some(match &outcome.flaw {
-            Some(flaw) => format!("checker: rejected: {flaw}"),
-            None => "checker: rejected".to_string(),
+/// The ending of a call under `params` that returned `called`.
+///
+/// # Errors
+///
+/// The call's error, but `Error::Stopped` and `Error::Rejected`.
+pub fn ending(called: Result<Outcome, Error>, params: &Params) -> Result<Ending, Error> {
+    match called {
+        Ok(outcome) => Ok(Ending {
+            basis: Some(outcome.basis),
+            cofactors: outcome.cofactors,
+            derivation: outcome.derivation,
+            report: outcome.report,
+            sink_error: outcome.sink_error,
+            status: DONE,
+            diagnostic: params
+                .options
+                .checker
+                .map(|_| "checker: certified".to_string()),
         }),
+        Err(Error::Stopped {
+            stop,
+            report,
+            sink_error,
+            ..
+        }) => Ok(Ending {
+            basis: None,
+            cofactors: None,
+            derivation: None,
+            report,
+            sink_error,
+            status: STOPPED,
+            diagnostic: Some(format!("stopped: {bound}", bound = stop.name())),
+        }),
+        Err(Error::Rejected {
+            flaw,
+            report,
+            sink_error,
+            ..
+        }) => Ok(Ending {
+            basis: None,
+            cofactors: None,
+            derivation: None,
+            report,
+            sink_error,
+            status: REJECTED,
+            diagnostic: Some(format!("checker: rejected: {flaw}")),
+        }),
+        Err(e) => Err(e),
     }
 }

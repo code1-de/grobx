@@ -38,8 +38,7 @@ fn the_probe_decides_on_short_rows() {
     let mut decided_rows = 0;
     for s in 1..=4 {
         MODE_FORCED.set(None);
-        let (basis, lines) = call(&random_binomials(65521, s), &params);
-        assert!(basis.is_some());
+        let (_, lines) = call(&random_binomials(65521, s), &params);
         let mut probed = false;
         for l in plain_rounds(&lines) {
             let given = usize::try_from(count(l, "given")).unwrap();

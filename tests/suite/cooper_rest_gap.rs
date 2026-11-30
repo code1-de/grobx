@@ -1,12 +1,9 @@
 //! cooper-rest-gap, the item's integration tests: in grevlex a call whose
 //! plain run counts a fallen element's pairs one degree past their lcms'
 //! while the pair set is small returns the basis of the call with the
-//! signatures on, canonical, and the basis the exact checker accepts with
-//! cofactors; in lex, in `block:1`, and over ℚ the exact checker accepts
-//! the call's basis (`iterations/0110-cooper-rest-gap/plan.md`, _Test
-//! code_, 1 to 3).
-
-use grobx_checker::Mode;
+//! signatures on, canonical, and the basis the exact checker certifies; in
+//! lex, in `block:1`, and over ℚ the exact checker certifies the call's
+//! basis (`iterations/0110-cooper-rest-gap/plan.md`, _Test code_, 1 to 3).
 
 use crate::common::systems::{bound, term};
 use crate::common::{EDGE_GENERATORS, FALLING_SEEDS, P, P31, Rng, random_square, random_system};
@@ -85,7 +82,7 @@ fn the_edge_cases() {
             let name = format!("{case} over {p}");
             same(&name, &instance);
             for order in ["lex", "block:1"] {
-                accepted_in(&name, &instance, order, Mode::Exact);
+                accepted_in(&name, &instance, order);
             }
         }
         accepted_q(

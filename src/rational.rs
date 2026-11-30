@@ -12,7 +12,8 @@ use num_integer::Integer;
 use num_traits::{One, Zero};
 
 use crate::Stop;
-use crate::budget::{Budget, Site};
+use crate::blocks;
+use crate::budget::{Budget, Site, Spend};
 use crate::field::{inverse_mod, mul_mod, shoup_factor, shoup_mul};
 use crate::narrow::Narrow;
 use crate::text::{TERM_MARKS, decimal_units, digits_bound, push_big, push_monomial};
@@ -88,13 +89,17 @@ impl Crt {
 
     /// M becomes M·p, `step`'s prime: the images of every open element at
     /// p have been appended. The step's row and constants join the
-    /// conversion's.
+    /// conversion's. A stop where `blocks::room` refuses their growth,
+    /// nothing then changed.
     #[allow(
         clippy::needless_pass_by_value,
         reason = "the step is spent: taken by value, it cannot be pushed twice"
     )]
-    pub(crate) fn push(&mut self, step: CrtStep) {
+    pub(crate) fn push(&mut self, step: CrtStep) -> Result<(), Stop> {
         debug_assert_eq!(step.row.len(), self.primes.len(), "the step is from M");
+        blocks::room_for(&self.primes, 1)?;
+        blocks::room_for(&self.rows, step.row.len())?;
+        blocks::room_for(&self.digits, 1)?;
         self.modulus *= step.prime;
         self.primes.push(step.prime);
         self.rows.extend_from_slice(&step.row);
@@ -103,6 +108,7 @@ impl Crt {
             factor: step.factor,
             top: step.radix.top,
         });
+        Ok(())
     }
 
     // q-lift-growth-time.2 practice-checked: Garner's algorithm -- an attempt converts a coefficient's scaled images to v by the mixed-radix conversion, digits d_i = (v_i − Σ_{j<i} d_j·(p_0⋯p_{j−1}) mod p_i)·(p_0⋯p_{i−1})⁻¹ mod p_i and then v by Horner's rule over the digits, not v = Σ v_i·e_i mod M over the CRT basis, nor a product tree rebuilt as primes join, nor the binary residue of the attempted coefficient alone kept by a step at each prime
@@ -639,6 +645,7 @@ pub(crate) fn cofactor_term_bound_q(longest: usize, num_bits: u64, den_bits: u64
     term_bound_q(longest, num_bits) + 1 + digits_bound(den_bits)
 }
 
+// q-text-threads.15 design-checked -- the basis text's writer, the integers' spends, and the exponents' copy take a spend, the call's budget or a helper's counting spend, not a writer of the helpers' own beside the call's thread's (not measured)
 /// Writes a polynomial over Q with integer coefficients in the canonical
 /// spelling: terms joined by `+`, or by `-` before a negative coefficient;
 /// the coefficient's absolute value, then `*` and the monomial, where an
@@ -646,19 +653,24 @@ pub(crate) fn cofactor_term_bound_q(longest: usize, num_bits: u64, den_bits: u64
 /// constant term is its coefficient's absolute value alone; the
 /// monomial's variables joined by `*`, each `^e` where e > 1. A term whose
 /// coefficient is 0 is left out, and a polynomial with no other term is
-/// `0`. `exponents` holds `names.len()` exponents per term. Each term
-/// spends what `write_terms` says; a stop where the budget's check stops
-/// the call, the text then cut short.
+/// `0`. Where `inside`, the terms continue a polynomial whose earlier terms
+/// stand before them: the first written takes its sign or `+`, and where
+/// every coefficient is 0 nothing is written. `exponents` holds
+/// `names.len()` exponents per term. The bytes
+/// written are ASCII and whole names. Each term spends on `spend` what
+/// `write_terms` says; a stop where the spend stops the text, the text
+/// then cut short after a term.
 pub(crate) fn write_poly_q(
-    out: &mut String,
+    out: &mut Vec<u8>,
     names: &[&str],
     exponents: &[u32],
     coefs: &[BigInt],
-    budget: &mut Budget,
+    inside: bool,
+    spend: &mut impl Spend,
 ) -> Result<(), Stop> {
     debug_assert_eq!(exponents.len(), names.len() * coefs.len());
     let terms = coefs.iter().map(|c| (c.sign(), c.magnitude(), None));
-    write_terms(out, names, exponents, terms, budget)
+    write_terms(out, names, exponents, terms, inside, spend)
 }
 
 /// Writes a polynomial over Q with rational coefficients as
@@ -682,31 +694,33 @@ pub(crate) fn write_cofactor_q(
             (!c.den.is_one()).then_some(&c.den),
         )
     });
-    write_terms(out, names, exponents, terms, budget)
+    // result-time.3 design-checked -- the text is written as bytes into the vector under the String, ASCII and each name whole, not characters pushed into the String or a vector checked by `String::from_utf8` at the end (log 0042-1)
+    // SAFETY: every byte `write_terms` writes is ASCII or a byte of a name,
+    // and each name is a `&str` written whole, so the String stays UTF-8.
+    let out = unsafe { out.as_mut_vec() };
+    write_terms(out, names, exponents, terms, false, budget)
 }
 
 // text-stop-latency.1 design-checked -- every text spends a unit of work a byte on the call's budget as it is written, and a writer stops where the budget's check stops the call, not a tick per polynomial or entry nor one full check after each text (log 0057-1)
 /// Writes the terms, each its sign, the absolute value of its numerator,
 /// and its denominator where it has one, as `write_poly_q` and
-/// `write_cofactor_q` say. Right after each term it writes it spends its
+/// `write_cofactor_q` say, `inside` as `write_poly_q` says. Right after
+/// each term it writes it spends on `spend` its
 /// bytes, its sign or `+` among them, `decimal_units` of its numerator
 /// and of its denominator where it has one, and two units a variable of its
 /// monomial; a term of coefficient 0 and
-/// the `0` of no term spend nothing. A stop where the budget's check stops
-/// the call, the text then cut short.
+/// the `0` of no term spend nothing. A stop where the spend stops the
+/// text, the text then cut short.
 fn write_terms<'c>(
-    out: &mut String,
+    out: &mut Vec<u8>,
     names: &[&str],
     exponents: &[u32],
     terms: impl Iterator<Item = (Sign, &'c BigUint, Option<&'c BigUint>)>,
-    budget: &mut Budget,
+    inside: bool,
+    spend: &mut impl Spend,
 ) -> Result<(), Stop> {
     let n = names.len();
-    // result-time.3 design-checked -- the text is written as bytes into the vector under the String, ASCII and each name whole, not characters pushed into the String or a vector checked by `String::from_utf8` at the end (log 0042-1)
-    // SAFETY: every byte written is ASCII or a byte of a name, and each name
-    // is a `&str` written whole, so the String stays UTF-8.
-    let out = unsafe { out.as_mut_vec() };
-    let mut written = false;
+    let mut written = inside;
     for (k, (sign, abs, den)) in terms.enumerate() {
         let mark = out.len();
         match sign {
@@ -736,7 +750,7 @@ fn write_terms<'c>(
         let digits = decimal_units(abs) + den.map_or(0, decimal_units);
         // call-stop-latency.29 design-checked -- a text spends the variables of each monomial it writes from its exponents, a basis text's first writing of each and each term of a cofactor text or a text over Q, beside its bytes, not its bytes alone (text-stop-latency.1, .2), as a monomial's writing scans every variable and writes the few it holds (log 0138-6)
         // The monomial's test for 1 and its writing read each variable.
-        budget.spend(out.len() - mark + digits + 2 * n, Site::Text)?;
+        spend.spend(out.len() - mark + digits + 2 * n, Site::Text)?;
     }
     if !written {
         out.push(b'0');

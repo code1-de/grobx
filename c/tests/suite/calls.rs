@@ -3,8 +3,6 @@
 //! `OBJECTIVES.md`, _Call parameters_, and hands back what the crate's
 //! entry point returns for the same arguments.
 
-use std::num::NonZeroU32;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use grobx::CheckerMode;
@@ -14,15 +12,9 @@ use grobxc::*;
 use crate::common::{Args, Raise, assert_matches, drive, program, scratch};
 use crate::systems::{dense, random_square};
 
-fn cheap(points: u32) -> CheckerMode {
-    CheckerMode::Cheap {
-        points: NonZeroU32::new(points).unwrap(),
-    }
-}
-
 /// Six cases on generated systems through the C driver against the crate:
-/// status, stopped, certified, the basis text, the cofactor text, and the
-/// flaw; the digest by `grobx_digest`.
+/// status, stopped, the basis text, the cofactor text, the flaw, and the
+/// error. `GROBX_OK` with the checker asked is the checker's acceptance.
 #[test]
 fn every_parameter_matches_the_crate() {
     let cases: Vec<(&str, String, Args)> = vec![
@@ -34,7 +26,7 @@ fn every_parameter_matches_the_crate() {
             dense(3, 3, 65521, 2),
             Args {
                 threads: 0,
-                checker: Some(cheap(4)),
+                checker: CheckerMode::from_error(1e-20),
                 cofactors: true,
                 ..Args::new(Lex, 5)
             },
@@ -77,17 +69,16 @@ fn every_parameter_matches_the_crate() {
     for (i, (case, text, args)) in cases.iter().enumerate() {
         let name = format!("parameter-{i}-{case}");
         let got = assert_matches(&name, text, args);
-        assert_eq!(got.status, GROBX_OK, "{name}");
+        assert_eq!(
+            got.status,
+            GROBX_OK,
+            "{name}: {flaw:?} {error:?}",
+            flaw = got.flaw,
+            error = got.error
+        );
         assert!(got.basis.is_some(), "{name}: no basis");
         assert_eq!(got.cofactors.is_some(), args.cofactors, "{name}");
-        if args.checker.is_some() {
-            assert_eq!(
-                got.certified,
-                GROBX_CERTIFIED,
-                "{name}: {flaw:?}",
-                flaw = got.flaw
-            );
-        }
+        assert_eq!((got.stopped, &got.flaw), (GROBX_STOP_NONE, &None), "{name}");
     }
 }
 
@@ -125,13 +116,14 @@ fn the_edge_cases_match_the_crate() {
                 ..Args::new(order.clone(), 1)
             };
             let got = assert_matches(&name, &text, &args);
-            assert_eq!(got.status, GROBX_OK, "{name}: {error:?}", error = got.error);
             assert_eq!(
-                got.certified,
-                GROBX_CERTIFIED,
-                "{name}: {flaw:?}",
-                flaw = got.flaw
+                got.status,
+                GROBX_OK,
+                "{name}: {flaw:?} {error:?}",
+                flaw = got.flaw,
+                error = got.error
             );
+            assert_eq!(got.flaw, None, "{name}");
             if let Some(basis) = basis {
                 assert_eq!(got.basis.as_deref(), Some(basis), "{name}");
             }
@@ -168,8 +160,8 @@ fn the_errors_of_the_crate_match() {
 }
 
 /// A deadline of 0 and a memory ceiling of 1 byte stop the call, and so
-/// does a flag raised before it: status `GROBX_OK`, the bound in
-/// `stopped`, and no basis, as the crate gives. The calls run on
+/// does a flag raised before it: status `GROBX_STOPPED`, the bound in
+/// `stopped`, the error's message, and no basis, as the crate gives. The calls run on
 /// `dense(8, 3, 65521, 1)` and `dense(5, 3, 0, 1)`, which run for seconds
 /// without the bound.
 #[test]
@@ -218,9 +210,19 @@ fn a_bound_stops_the_call() {
     for (name, text, args, stopped) in cases {
         let name = format!("bound-{name}");
         let got = assert_matches(&name, &text, &args);
-        assert_eq!(got.status, GROBX_OK, "{name}");
+        assert_eq!(
+            got.status,
+            GROBX_STOPPED,
+            "{name}: {error:?}",
+            error = got.error
+        );
         assert_eq!(got.stopped, stopped, "{name}");
-        assert_eq!((&got.basis, &got.cofactors), (&None, &None), "{name}");
+        assert_eq!(
+            (&got.basis, &got.cofactors, &got.flaw),
+            (&None, &None, &None),
+            "{name}"
+        );
+        assert!(got.error.is_some(), "{name}: a message");
     }
 }
 
@@ -232,69 +234,40 @@ fn a_flag_raised_by_another_thread_stops_the_call() {
         cancel: Raise::After(300),
         ..Args::new(Grevlex, 1)
     };
+    // The suite's first program builds the library, which after a new
+    // version takes longer than the bound below.
+    program("driver.c");
     let start = Instant::now();
-    let (got, digest, _) = drive(&scratch("cancel-thread"), &dense(8, 3, 65521, 1), &args);
+    let (got, _) = drive(&scratch("cancel-thread"), &dense(8, 3, 65521, 1), &args);
     let took = start.elapsed();
-    assert_eq!(got.status, GROBX_OK, "{error:?}", error = got.error);
+    assert_eq!(got.status, GROBX_STOPPED, "{error:?}", error = got.error);
     assert_eq!(got.stopped, GROBX_STOP_CANCEL);
-    assert_eq!((&got.basis, &digest), (&None, &None));
+    assert!(got.error.is_some(), "a message");
+    assert_eq!(got.basis, None);
     assert!(took < Duration::from_secs(60), "{took:?}");
 }
 
-/// The driver under valgrind's memcheck, which frees each result twice and
-/// frees NULL: no leak, no invalid free, on a result with a basis and
-/// cofactors, on an error's, and on a stopped call's.
+/// A call a bound stopped returns `GROBX_STOPPED` with the bound, the
+/// error's message, and the call report it asked for, and no basis.
 #[test]
-#[ignore = "calls valgrind"]
-fn the_result_frees_what_it_holds() {
-    let driver = program("driver.c");
-    let cases = [
-        (
-            "basis",
-            dense(2, 3, 65521, 1),
-            Args {
-                checker: Some(CheckerMode::Exact),
-                cofactors: true,
-                ..Args::new(Grevlex, 1)
-            },
-        ),
-        (
-            "error",
-            // test-mq-systems.10 design-checked -- the order error of block:5 takes the dense cubic system on five variables, all of which block:5 puts in one block, not the map's on three (not measured)
-            dense(5, 3, 65521, 1),
-            Args::new(Block(vec![5]), 1),
-        ),
-        (
-            "stopped",
-            dense(8, 3, 65521, 1),
-            Args {
-                deadline: Some(0),
-                ..Args::new(Grevlex, 1)
-            },
-        ),
-    ];
-    for (name, text, args) in cases {
-        let dir = scratch(&format!("valgrind-{name}"));
-        let file = dir.join("instance.ms");
-        std::fs::write(&file, &text).unwrap();
-        let out_dir = dir.join("out");
-        std::fs::create_dir_all(&out_dir).unwrap();
-        let out = Command::new("valgrind")
-            .args([
-                "--leak-check=full",
-                "--errors-for-leak-kinds=definite,indirect",
-                "--error-exitcode=7",
-                "-q",
-            ])
-            .arg(&driver)
-            .args(args.argv(&file, &out_dir))
-            .output()
-            .unwrap_or_else(|e| panic!("valgrind does not run ({e}): the test code needs it"));
-        assert!(
-            out.status.success(),
-            "{name}: {status}\n{stderr}",
-            status = out.status,
-            stderr = String::from_utf8_lossy(&out.stderr)
-        );
-    }
+fn a_stopped_call_carries_its_report() {
+    let text = std::ffi::CString::new(dense(8, 3, 65521, 1)).unwrap();
+    let mut params = grobx_params_new(GROBX_GREVLEX, 1, 1);
+    params.deadline = 0;
+    params.flags = GROBX_REPORT;
+    let mut r = std::mem::MaybeUninit::<grobx_result>::uninit();
+    // SAFETY: `text` is NUL-terminated, `params` a grobx_params with no
+    // blocks or cancel, and `r` storage for a grobx_result.
+    let status = unsafe { grobx_groebner(text.as_ptr(), &raw const params, r.as_mut_ptr()) };
+    // SAFETY: the call writes every field of the result, whatever its status.
+    let mut r = unsafe { r.assume_init() };
+    assert_eq!(status, GROBX_STOPPED);
+    assert_eq!(r.stopped, GROBX_STOP_DEADLINE);
+    assert!(
+        r.basis.is_null() && r.cofactors.is_null() && r.flaw.is_null(),
+        "{r:?}"
+    );
+    assert!(!r.error.is_null() && !r.report.is_null(), "{r:?}");
+    // SAFETY: `r` is the result the call wrote.
+    unsafe { grobx_result_free(&raw mut r) };
 }

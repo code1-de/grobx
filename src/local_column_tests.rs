@@ -22,7 +22,7 @@ use crate::budget::Budget;
 use crate::cyclic_gap_tests::{Random, long, short};
 use crate::field::Gf31;
 use crate::id::{MonoId, RowId};
-use crate::matrix::{self, Buffers, Matrix};
+use crate::matrix::{Buffers, Matrix};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::{Grevlex, Lex, Order};
@@ -31,10 +31,11 @@ use crate::rebuilt_reducer_tests::same;
 use crate::shared_tests::budget;
 use crate::systems::Rng;
 use crate::table::Table;
+use crate::waves;
 
 /// The primes of the tests: one past the combinations' bound and one
-/// below it.
-const PRIMES: [u64; 2] = [65521, 7];
+/// below it. `symbolic_threads_batch_tests.rs` and `symbolic_threads_crew_tests.rs` take them too.
+pub(crate) const PRIMES: [u64; 2] = [65521, 7];
 
 /// Asserts that the monomials of `m`'s columns decrease in `order`, and
 /// that the monomials at each row's columns are its multiplier's products
@@ -108,7 +109,7 @@ fn kept_rows_and_the_merge_in<O: Order<Dense16> + Copy>(order: O, order_name: &s
             let given: Vec<_> = m.matrix.rows[..m.matrix.given].to_vec();
             let name = format!("{order_name}, p {p}, seed {seed}");
             let mut bufs: Buffers<Gf31> = Buffers::new();
-            let first = matrix::build(
+            let first = waves::build(
                 &mut m.table,
                 &m.basis,
                 &order,
@@ -118,7 +119,7 @@ fn kept_rows_and_the_merge_in<O: Order<Dense16> + Copy>(order: O, order_name: &s
             )
             .unwrap();
             bufs.keep(first);
-            let second = matrix::build(
+            let second = waves::build(
                 &mut m.table,
                 &m.basis,
                 &order,
@@ -127,7 +128,7 @@ fn kept_rows_and_the_merge_in<O: Order<Dense16> + Copy>(order: O, order_name: &s
                 &mut budget(),
             )
             .unwrap();
-            let fresh = matrix::build(
+            let fresh = waves::build(
                 &mut m.table,
                 &m.basis,
                 &order,

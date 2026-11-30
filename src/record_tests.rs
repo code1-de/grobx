@@ -65,7 +65,7 @@ fn params(signatures: bool) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         1,
     );
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
@@ -73,14 +73,8 @@ fn params(signatures: bool) -> Params {
 fn learned(name: &str, text: &str, signatures: bool) -> (Outcome, Record) {
     // The generators as parsed: the echelon off (input-redundancy-time.8).
     let mut p = params(signatures);
-    p.echelon = false;
-    let (outcome, record) =
-        crate::learn(text, &p, &mut NoTrace).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    assert!(outcome.basis.is_some(), "{name}: no basis");
-    (
-        outcome,
-        record.unwrap_or_else(|| panic!("{name}: no record")),
-    )
+    p.options.echelon = false;
+    crate::learn(text, &p, &mut NoTrace).unwrap_or_else(|e| panic!("{name}: {e:?}"))
 }
 
 /// Per generator as parsed, the exponents of its leading monomial, None
@@ -320,7 +314,7 @@ fn the_record_names_the_basis() {
                 min.push(lead);
             }
             min.sort_by(|a, b| grevlex(a, b));
-            let basis = outcome.basis.as_deref().unwrap();
+            let basis = outcome.basis.as_str();
             assert_eq!(
                 min,
                 basis_leads(&text, basis),

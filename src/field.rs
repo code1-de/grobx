@@ -1,14 +1,15 @@
 //! The field contract: coefficients, their arithmetic, and the row format of
-//! the reduction matrix with its row operations. GF(p) has three
-//! implementations here: `Gf2` for GF(2), `Gf31` for the primes below
-//! 2^31, and `Gf64` for those from 2^31 to 2^64. `Gf31Pair` and `Gf64Pair`
+//! the reduction matrix with its row operations. GF(p) has four
+//! implementations here: `Gf2` for GF(2), `Gf8` for the primes below 2^8,
+//! `Gf31` for those below 2^31, and `Gf64` for those from 2^31 to 2^64. `Gf31Pair` and `Gf64Pair`
 //! compute over two primes at once, one lane each.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{
-    __m128i, _mm_add_epi64, _mm_and_si128, _mm_cvtsi32_si128, _mm_loadu_si128, _mm_mul_epu32,
-    _mm_set_epi64x, _mm_set1_epi64x, _mm_shuffle_epi32, _mm_srai_epi32, _mm_storeu_si128,
-    _mm_sub_epi64,
+    __m128i, _MM_HINT_T0, _mm_add_epi32, _mm_add_epi64, _mm_and_si128, _mm_cmpgt_epi32,
+    _mm_cvtsi32_si128, _mm_loadu_si128, _mm_mul_epu32, _mm_mullo_epi16, _mm_prefetch,
+    _mm_set_epi32, _mm_set_epi64x, _mm_set1_epi32, _mm_set1_epi64x, _mm_shuffle_epi32,
+    _mm_srai_epi32, _mm_storeu_si128, _mm_sub_epi32, _mm_sub_epi64,
 };
 use std::fmt::Debug;
 
@@ -20,7 +21,7 @@ use crate::narrow::Narrow;
 /// entry per column, zero where nothing is loaded.
 pub trait Field: Copy + Debug + Send + Sync + 'static {
     type Coef: Copy + Eq + Ord + Default + Debug + Send + Sync + 'static;
-    type Acc: Copy + Default + Debug + Send + Sync + 'static;
+    type Acc: Copy + Default + PartialEq + Debug + Send + Sync + 'static;
 
     fn characteristic(&self) -> u64;
     /// v mod p.
@@ -44,20 +45,52 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
     /// Every column of `cols` lies below `dense.len()`, and `cols` and
     /// `coefs` have one length.
     unsafe fn load<I: Column>(&self, dense: &mut [Self::Acc], cols: &[I], coefs: &[Self::Coef]);
+    // reduce-threads.10 design-checked -- the row operations take the first column of their dense slice, `at`, and index it by column less `at`, the operations of one thread passing `at` 0, not the threads writing one dense row through a shared raw pointer, nor a dense row of the whole width on each thread (not measured)
+    // reduce-threads.31 design-checked -- `at` is the row operations' last parameter, so that the slices and the multiplier they read stand where the operations without it had them, not `at` after the dense slice, which put the coefficients past the registers that carry arguments, and `Gf64Pair`'s loop loaded their pointer again at each entry (log 0185-4)
+    /// `dense[col − at] −= c · v` for every entry (col, v) of the sparse row
+    /// `cols`, `coefs`: `dense` holds the columns from `at` on, a thread's
+    /// range of a dense row shared over threads.
+    ///
+    /// # Safety
+    ///
+    /// Every column of `cols` lies in `[at, at + dense.len())`, and `cols` and
+    /// `coefs` have one length.
+    unsafe fn sub_mul_at<I: Column>(
+        &self,
+        dense: &mut [Self::Acc],
+        cols: &[I],
+        coefs: &[Self::Coef],
+        c: Self::Coef,
+        at: usize,
+    );
     /// dense −= c · row, for the sparse row `cols`, `coefs`.
     ///
     /// # Safety
     ///
     /// As `load`.
+    #[inline(always)]
     unsafe fn sub_mul<I: Column>(
         &self,
         dense: &mut [Self::Acc],
         cols: &[I],
         coefs: &[Self::Coef],
         c: Self::Coef,
-    );
+    ) {
+        // SAFETY: `sub_mul`'s condition is `sub_mul_at`'s at column 0.
+        unsafe { self.sub_mul_at(dense, cols, coefs, c, 0) }
+    }
     /// The entry's value in [0, p), and the entry set to zero.
     fn take(&self, entry: &mut Self::Acc) -> Self::Coef;
+
+    // sig-batched-rounds-threads.10 design-checked -- the requests run in the reductions of a run that may use more than one thread, which take the field asking (`matrix::streamed`), not on every thread count, as on one thread the thread's own hardware prefetcher asks for the same lines and the requests are instructions beside it (log 0246-1, 0246-2)
+    /// The field's value whose row operations ask for the lines of the rows
+    /// they subtract ahead of their loads where `on` holds, and leave them to
+    /// the hardware where it does not: `Gf31`'s. Every other field's row
+    /// operations ask for nothing, and its value comes back as it is.
+    #[must_use]
+    fn asking(self, _on: bool) -> Self {
+        self
+    }
 
     // q-later-runs-time.1 cited-checked: graebe-1993 §4, via demin-2026 §4.2 -- a multimodular coefficient arithmetic over the base ring of the product of Z/p_i Z, the computations at the primes carried out in common; dekleine-2001 §1 and §3, via demin-2026 §4.2 -- Buchberger's algorithm over Z_p1 × … × Z_pb, the polynomial operations done simultaneously on b primes to amortize the monomial cost; demin-2024 §4.4, independently -- the apply stage glues the polynomial coefficients together and computes over N-tuples of primes
     /// How many primes the field computes over at once: a coefficient
@@ -80,12 +113,18 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
         self.coef(decimal_residue(digits, self.characteristic()))
     }
 
+    /// The integer whose little-endian 64-bit limbs are `limbs`, at every
+    /// lane.
+    fn limbs(&self, limbs: &[u64]) -> Self::Coef {
+        self.coef(limbs_residue(limbs, self.characteristic()))
+    }
+
     // row-traffic-time.8 design-checked -- `Gf31` reduces bands, not `Gf64` and `Gf64Pair` too, whose row operation multiplies 64-bit residues by Shoup's product and which run the replays over ℚ (log 0044-1)
     // row-traffic-time.13 design-checked -- `Gf31Pair`, the field of a pair learn over ℚ, takes no band, not bands of two `i64` lanes an entry, 64 bytes a column (log 0046-2)
     /// Whether the field reduces bands, and has `load_band`,
-    /// `sub_mul_band`, and `sub_mul_band_row`: `Gf31` and `Gf2`, fields of
-    /// one lane. A field without bands keeps the three methods' default
-    /// bodies, which are never called.
+    /// `sub_mul_band_at`, and `sub_mul_band_row_at`: `Gf31`, `Gf8`, and
+    /// `Gf2`, fields of one lane. A field without bands keeps the three
+    /// methods' default bodies, which are never called.
     const BANDS: bool = false;
 
     /// Whether a round over the field may reduce in packed rows, a bit per
@@ -122,7 +161,7 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
     /// have one length, and k < BAND.
     #[allow(
         clippy::unreachable,
-        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every method of `Reducer` that calls a band operation debug-asserts it"
+        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every caller of a band operation debug-asserts it"
     )]
     unsafe fn load_band<I: Column>(
         &self,
@@ -137,6 +176,32 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
         )
     }
 
+    /// `band[col − at][k] −= c[k] · v` for every entry (col, v) of the sparse
+    /// row `cols`, `coefs` and every band row k: `band` holds the columns
+    /// from `at` on (`sub_mul_at`).
+    ///
+    /// # Safety
+    ///
+    /// Every column of `cols` lies in `[at, at + band.len())`, and `cols` and
+    /// `coefs` have one length.
+    #[allow(
+        clippy::unreachable,
+        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every caller of a band operation debug-asserts it"
+    )]
+    unsafe fn sub_mul_band_at<I: Column>(
+        &self,
+        _: &mut [[Self::Acc; BAND]],
+        _: &[I],
+        _: &[Self::Coef],
+        _: &[Self::Coef; BAND],
+        _: usize,
+    ) {
+        unreachable!(
+            "{field} reduces no band",
+            field = std::any::type_name::<Self>()
+        )
+    }
+
     /// `band[col][k] −= c[k] · v` for every entry (col, v) of the sparse row
     /// `cols`, `coefs` and every band row k.
     ///
@@ -144,16 +209,39 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
     ///
     /// Every column of `cols` lies below `band.len()`, and `cols` and
     /// `coefs` have one length.
-    #[allow(
-        clippy::unreachable,
-        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every method of `Reducer` that calls a band operation debug-asserts it"
-    )]
+    #[inline(always)]
     unsafe fn sub_mul_band<I: Column>(
         &self,
+        band: &mut [[Self::Acc; BAND]],
+        cols: &[I],
+        coefs: &[Self::Coef],
+        c: &[Self::Coef; BAND],
+    ) {
+        // SAFETY: `sub_mul_band`'s condition is `sub_mul_band_at`'s at
+        // column 0.
+        unsafe { self.sub_mul_band_at(band, cols, coefs, c, 0) }
+    }
+
+    /// `band[col − at][k] −= c · v` for every entry (col, v) of the sparse
+    /// row, band row k alone: `band` holds the columns from `at` on
+    /// (`sub_mul_at`).
+    ///
+    /// # Safety
+    ///
+    /// Every column of `cols` lies in `[at, at + band.len())`, `cols` and
+    /// `coefs` have one length, and k < BAND.
+    #[allow(
+        clippy::unreachable,
+        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every caller of a band operation debug-asserts it"
+    )]
+    unsafe fn sub_mul_band_row_at<I: Column>(
+        &self,
         _: &mut [[Self::Acc; BAND]],
+        _: usize,
         _: &[I],
         _: &[Self::Coef],
-        _: &[Self::Coef; BAND],
+        _: Self::Coef,
+        _: usize,
     ) {
         unreachable!(
             "{field} reduces no band",
@@ -167,22 +255,18 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
     /// # Safety
     ///
     /// As `load_band`.
-    #[allow(
-        clippy::unreachable,
-        reason = "a band is reduced only where `matrix::takes_bands` holds, which needs `BANDS`, and every method of `Reducer` that calls a band operation debug-asserts it"
-    )]
+    #[inline(always)]
     unsafe fn sub_mul_band_row<I: Column>(
         &self,
-        _: &mut [[Self::Acc; BAND]],
-        _: usize,
-        _: &[I],
-        _: &[Self::Coef],
-        _: Self::Coef,
+        band: &mut [[Self::Acc; BAND]],
+        k: usize,
+        cols: &[I],
+        coefs: &[Self::Coef],
+        c: Self::Coef,
     ) {
-        unreachable!(
-            "{field} reduces no band",
-            field = std::any::type_name::<Self>()
-        )
+        // SAFETY: `sub_mul_band_row`'s condition is `sub_mul_band_row_at`'s
+        // at column 0.
+        unsafe { self.sub_mul_band_row_at(band, k, cols, coefs, c, 0) }
     }
 }
 
@@ -190,6 +274,20 @@ pub trait Field: Copy + Debug + Send + Sync + 'static {
 /// The rows of a band, reduced in one sweep over a matrix's columns
 /// (`matrix::Reducer::reduce_band`).
 pub const BAND: usize = 4;
+
+/// Scales the coefficients `coefs` of a nonzero row or polynomial, its
+/// leading one first, to a leading 1: the factor, or None, the coefficients
+/// left as they are, where the leading one has no inverse: over several
+/// lanes, 0 at one lane.
+#[inline]
+pub(crate) fn monic<F: Field>(field: &F, coefs: &mut [F::Coef]) -> Option<F::Coef> {
+    debug_assert!(!coefs.is_empty(), "a nonzero row");
+    let s = field.inv(coefs[0])?;
+    for c in coefs {
+        *c = field.mul(*c, s);
+    }
+    Some(s)
+}
 
 /// The most decimal digits a u64 holds whatever they are: 10^19 − 1 lies
 /// below 2^64.
@@ -220,6 +318,15 @@ pub(crate) fn decimal_residue(digits: &str, p: u64) -> u64 {
         })
 }
 
+/// The integer whose little-endian 64-bit limbs are `limbs`, mod p, the
+/// top limb first.
+pub(crate) fn limbs_residue(limbs: &[u64], p: u64) -> u64 {
+    debug_assert!(p > 0, "a residue mod 0");
+    limbs.iter().rev().fold(0u64, |acc, &limb| {
+        (((u128::from(acc) << u64::BITS) | u128::from(limb)) % u128::from(p)).narrow()
+    })
+}
+
 // reduction-time.1 practice-checked: bounds-check elimination -- `load` and `sub_mul` write the dense row with no bounds check per entry, the callers' guarantee in its place, not a check per entry (log 0030-1)
 // reduction-time.2 design-checked -- the write goes through `get_unchecked_mut`, not the dense row padded to a power of two and indexed by the column masked with its length less one (log 0030-1)
 /// The dense row's entry at column `col`, with no bounds check outside the
@@ -230,14 +337,30 @@ pub(crate) fn decimal_residue(digits: &str, p: u64) -> u64 {
 /// `col` lies below `dense.len()`.
 #[inline(always)]
 unsafe fn entry<A>(dense: &mut [A], col: impl Column) -> &mut A {
+    // SAFETY: the caller's guarantee is `entry_at`'s at column 0.
+    unsafe { entry_at(dense, col, 0) }
+}
+
+/// The entry at column `col` of a dense slice that holds the columns from
+/// `at` on, with no bounds check outside the test profile, whose debug
+/// assertions check it.
+///
+/// # Safety
+///
+/// `col` lies in `[at, at + dense.len())`.
+#[inline(always)]
+unsafe fn entry_at<A>(dense: &mut [A], col: impl Column, at: usize) -> &mut A {
     let col = col.column();
     debug_assert!(
-        col < dense.len(),
-        "column {col} past the dense row's {len} entries",
+        col >= at && col - at < dense.len(),
+        "column {col} outside the dense slice's {len} entries from {at}",
         len = dense.len()
     );
-    // SAFETY: the caller's guarantee.
-    unsafe { dense.get_unchecked_mut(col) }
+    // reduce-threads.21 design-checked -- the slice's start moved back by `at` once and indexed at the column, not the slice indexed at col − at, which the release build subtracted at every entry of a row operation it kept out of line (log 0185-2)
+    // SAFETY: the caller's guarantee puts col − at in the slice, so the
+    // pointer, derived from the slice's own by wrapping offsets, lands on one
+    // of its entries.
+    unsafe { &mut *dense.as_mut_ptr().wrapping_sub(at).wrapping_add(col) }
 }
 
 /// Shoup's factor ψ = ⌊c·2^64/p⌋ of a fixed multiplicand c < p, below
@@ -267,6 +390,116 @@ pub(crate) fn shoup_mul(v: u64, c: u64, psi: u64, p: u64) -> u64 {
     d.min(d.wrapping_sub(p))
 }
 
+// sig-batched-rounds-threads.3 design-checked -- one request a stream at every chunk of 16 entries, a line of columns of 4 bytes or of coefficients, not a request at every entry nor at every turn of four entries, which ask again for a line asked for already (log 0246-1)
+/// The entries a row operation of `Gf31` that asks (`Field::asking`) takes
+/// between two requests: sixteen columns of 4 bytes, or sixteen coefficients,
+/// are one cache line.
+pub(crate) const STREAM_CHUNK: usize = 16;
+
+// sig-batched-rounds-threads.2 tuned-checked -- the request names the line 512 bytes ahead, not 256 or 1,024 bytes (log 0246-1)
+/// The bytes past a chunk's first column and first coefficient whose line the
+/// chunk asks for.
+#[cfg(target_arch = "x86_64")]
+const STREAM_AHEAD: usize = 512;
+
+// sig-batched-rounds-threads.4 cited-checked: drepper-2007 §6.3.2 -- unnecessary prefetches should definitely be avoided, since they might reduce the effectiveness of the caches and consume memory bandwidth
+/// Asks the processor, by `prefetcht0`, for the cache line `STREAM_AHEAD`
+/// bytes past `from`, where that address lies below `end`, the end of the
+/// array `from` points into: no line past the array is asked for, and an
+/// array's last `STREAM_AHEAD` bytes ask for nothing.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn ask<T>(from: *const T, end: *const T) {
+    let line = from.cast::<i8>().wrapping_add(STREAM_AHEAD);
+    if line < end.cast::<i8>() {
+        // SAFETY: SSE is part of baseline x86-64, which every x86-64 target
+        // enables, and a prefetch reads nothing and faults at no address, so
+        // it takes any address.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(line) };
+    }
+}
+
+/// Elsewhere than x86-64 a row operation asks for nothing.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+fn ask<T>(_: *const T, _: *const T) {}
+
+// sig-batched-rounds-threads.13 practice-checked: static dispatch by monomorphization -- a row operation names how it takes a stretch as a type, whose loop is compiled into the operation at each stretch, not as a function passed to `streams` as a value, which the release build kept out of line on the path from 2^16, nor by its asking loops written out beside the loops of the whole row (log 0246-2)
+/// How a row operation of `Gf31` takes a stretch of the sparse row it
+/// subtracts: `ByFours` or `ByOnes`.
+trait Turns {
+    /// `step` at each entry of the sparse row `cols`, `coefs`, front to back.
+    fn take<I: Column>(cols: &[I], coefs: &[u32], step: &mut impl FnMut(I, u32));
+}
+
+// reduction-time.5 tuned-checked -- the row operation takes four entries per turn and the rest one by one, not two entries per turn as the compiler unrolls the loop (log 0030-1)
+/// Whole turns of four entries, then a rest of up to three one by one.
+struct ByFours;
+
+impl Turns for ByFours {
+    #[inline(always)]
+    fn take<I: Column>(cols: &[I], coefs: &[u32], step: &mut impl FnMut(I, u32)) {
+        // `cols` and `coefs` split alike, as they have one length.
+        let (cc, ct) = cols.as_chunks::<4>();
+        let (vc, vt) = coefs.as_chunks::<4>();
+        for (k, w) in cc.iter().zip(vc) {
+            step(k[0], w[0]);
+            step(k[1], w[1]);
+            step(k[2], w[2]);
+            step(k[3], w[3]);
+        }
+        ByOnes::take(ct, vt, step);
+    }
+}
+
+/// An entry per turn.
+struct ByOnes;
+
+impl Turns for ByOnes {
+    #[inline(always)]
+    fn take<I: Column>(cols: &[I], coefs: &[u32], step: &mut impl FnMut(I, u32)) {
+        for (&col, &v) in cols.iter().zip(coefs) {
+            step(col, v);
+        }
+    }
+}
+
+// sig-batched-rounds-threads.1 cited-checked: drepper-2007 §6.3.2 -- hardware prefetching needs trivial access patterns, and where a large source of cache misses is located one should try to add a prefetch instruction for the problematic memory accesses
+// sig-batched-rounds-threads.5 design-checked -- a row operation asks for no entry of the dense row or the band it writes, not the entries at the columns of the chunk 1, 2, or 4 chunks ahead, which cost more instructions than the row's own lines and gained nothing (log 0246-1)
+// sig-batched-rounds-threads.6 design-checked -- a row operation asks for nothing at its entry, not the lines of the row's first 256 bytes, whose loads follow the request at once (log 0246-1)
+// sig-batched-rounds-threads.7 design-checked -- the sweeps ask for no line of the pivot row they take next, not its first 128, 256, or 512 bytes before a column's subtraction, which added nothing to the requests of the row operation itself (log 0246-1)
+// sig-batched-rounds-threads.8 design-checked -- the dense scans ask for no line ahead of them, not the line 256 bytes past a scan's start at each call of `sweep::next_entry`, which added nothing to the requests of the row operation itself (log 0246-1)
+/// A row operation of `Gf31` over the sparse row `cols`, `coefs` it
+/// subtracts: `T` takes the row's entries to `step`, front to back. Where
+/// `asks` is false it takes the whole row, and the row's lines are the
+/// hardware's to fetch. Where `asks` holds it takes the row in chunks of
+/// `STREAM_CHUNK` entries, each after a request (`ask`) for the line
+/// `STREAM_AHEAD` bytes past the chunk's first column and past its first
+/// coefficient, and then the rest of fewer than `STREAM_CHUNK` entries with
+/// no request.
+#[inline(always)]
+fn streams<T: Turns, I: Column>(
+    asks: bool,
+    cols: &[I],
+    coefs: &[u32],
+    mut step: impl FnMut(I, u32),
+) {
+    debug_assert_eq!(cols.len(), coefs.len());
+    if !asks {
+        T::take(cols, coefs, &mut step);
+        return;
+    }
+    let (cols_end, coefs_end) = (cols.as_ptr_range().end, coefs.as_ptr_range().end);
+    let (cols_chunks, cols_rest) = cols.as_chunks::<STREAM_CHUNK>();
+    let (coefs_chunks, coefs_rest) = coefs.as_chunks::<STREAM_CHUNK>();
+    for (k, w) in cols_chunks.iter().zip(coefs_chunks) {
+        ask(k.as_ptr(), cols_end);
+        ask(w.as_ptr(), coefs_end);
+        T::take(k, w, &mut step);
+    }
+    T::take(cols_rest, coefs_rest, &mut step);
+}
+
 /// The primes below which `Gf31`'s row operations take every product
 /// unreduced and reduce an entry once, by `take` (gfp-unsolved.10): c·v <
 /// 2^32 for c, v < p, and fewer than 2^31 subtractions keep an entry above
@@ -286,6 +519,11 @@ pub struct Gf31 {
     p: u32,
     /// p² as the dense row's bound.
     p2: i64,
+    // sig-batched-rounds-threads.12 design-checked -- the flag is a field of `Gf31`'s value, set by `Field::asking`, which reaches every row operation of a reduction through the reducer's field, not a second set of row operations in the `Field` trait that the callers on a crew name, nor a const parameter through the sweeps and the lanes (not measured)
+    // sig-batched-rounds-threads.9 design-checked -- the requests stand in `Gf31`'s row operations alone, on both sides of 2^16, not in those of `Gf64`, `Gf64Pair`, `Gf31Pair`, `Gf8`, and `Gf2` as well, which no run measured (not measured)
+    /// Whether the row operations ask for the lines of the row they subtract
+    /// (`Field::asking`): false from `new` and `prime`.
+    asks: bool,
 }
 
 impl Gf31 {
@@ -298,6 +536,7 @@ impl Gf31 {
         Some(Gf31 {
             p: p.narrow(),
             p2: (p * p).narrow(),
+            asks: false,
         })
     }
 
@@ -309,6 +548,7 @@ impl Gf31 {
         Gf31 {
             p: p.narrow(),
             p2: (p * p).narrow(),
+            asks: false,
         }
     }
 }
@@ -388,55 +628,41 @@ impl Field for Gf31 {
         }
     }
 
-    unsafe fn sub_mul<I: Column>(&self, dense: &mut [i64], cols: &[I], coefs: &[u32], c: u32) {
+    unsafe fn sub_mul_at<I: Column>(
+        &self,
+        dense: &mut [i64],
+        cols: &[I],
+        coefs: &[u32],
+        c: u32,
+        at: usize,
+    ) {
         debug_assert_eq!(cols.len(), coefs.len());
         let c = i64::from(c);
-        // reduction-time.5 tuned-checked -- the row operation takes four entries per turn and the rest one by one, not two entries per turn as the compiler unrolls the loop (log 0030-1)
-        // Whole chunks of four entries, then a tail of up to three; `cols`
-        // and `coefs` split alike, as they have one length.
-        let (cc, ct) = cols.as_chunks::<4>();
-        let (vc, vt) = coefs.as_chunks::<4>();
         // gfp-unsolved.10 cited-checked: martani-2012 §1.2 -- over a field of 16-bit elements a dense array of 64-bit elements accumulates the products, up to 2^31 additions, and delays the modulo operation until the array is copied back to the row, so each row is reduced once; dumas-2008 §2.1.2, independently -- λ accumulations need no division where λ(p−1)² < 2^γ
         if delays(self.p) {
             // c·v < 2^32, and an entry takes fewer than 2^31 subtractions
             // between two `take`s, so it stays above −2^63.
-            // SAFETY: `sub_mul`'s condition, every column below
-            // dense.len().
-            unsafe {
-                for (k, w) in cc.iter().zip(vc) {
-                    *entry(dense, k[0]) -= c * i64::from(w[0]);
-                    *entry(dense, k[1]) -= c * i64::from(w[1]);
-                    *entry(dense, k[2]) -= c * i64::from(w[2]);
-                    *entry(dense, k[3]) -= c * i64::from(w[3]);
-                }
-                for (&col, &v) in ct.iter().zip(vt) {
-                    *entry(dense, col) -= c * i64::from(v);
-                }
-            }
+            let step = |col: I, v: u32| {
+                // SAFETY: `sub_mul_at`'s condition, every column in [at, at +
+                // dense.len()).
+                unsafe { *entry_at(dense, col, at) -= c * i64::from(v) };
+            };
+            streams::<ByFours, I>(self.asks, cols, coefs, step);
             return;
         }
         // f4-gfp.8 practice-checked: lazy modular reduction -- the dense row holds `i64` entries in [0, p²), p² added where subtracting c·a took an entry below 0, each entry reduced mod p once, when the loop reaches its column, not a reduction mod p after every product
         // The entry is in [0, p²) and c·v ≤ (p − 1)², so the difference is
         // above −p², and one addition of p² brings it back.
         let p2 = self.p2;
-        let step = |e: &mut i64, v: u32| {
+        let step = |col: I, v: u32| {
+            // SAFETY: as above.
+            let e = unsafe { entry_at(dense, col, at) };
             *e -= c * i64::from(v);
             if *e < 0 {
                 *e += p2;
             }
         };
-        // SAFETY: as above.
-        unsafe {
-            for (k, w) in cc.iter().zip(vc) {
-                step(entry(dense, k[0]), w[0]);
-                step(entry(dense, k[1]), w[1]);
-                step(entry(dense, k[2]), w[2]);
-                step(entry(dense, k[3]), w[3]);
-            }
-            for (&col, &v) in ct.iter().zip(vt) {
-                step(entry(dense, col), v);
-            }
-        }
+        streams::<ByFours, I>(self.asks, cols, coefs, step);
     }
 
     fn take(&self, entry: &mut i64) -> u32 {
@@ -448,6 +674,10 @@ impl Field for Gf31 {
         let v = entry.rem_euclid(i64::from(self.p)).narrow();
         *entry = 0;
         v
+    }
+
+    fn asking(self, on: bool) -> Gf31 {
+        Gf31 { asks: on, ..self }
     }
 
     const BANDS: bool = true;
@@ -468,68 +698,72 @@ impl Field for Gf31 {
     }
 
     // row-traffic-time.6 cited-checked: berthomieu-2021 §4.1 (5) -- CPU intrinsics make the basic operations on 32-bit coefficients more efficient: four multiplications and subtractions at a time into 64-bit integers, and p² added where a value is negative
-    unsafe fn sub_mul_band<I: Column>(
+    unsafe fn sub_mul_band_at<I: Column>(
         &self,
         band: &mut [[i64; BAND]],
         cols: &[I],
         coefs: &[u32],
         c: &[u32; BAND],
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
-        // SAFETY: `sub_mul_band`'s condition.
+        // SAFETY: `sub_mul_band_at`'s condition.
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            sub_mul_band_sse2(band, cols, coefs, c, self.p, self.p2);
+            sub_mul_band_sse2(band, cols, coefs, c, self, at);
         }
         // SAFETY: as above.
         #[cfg(not(target_arch = "x86_64"))]
         unsafe {
-            sub_mul_band_scalar(band, cols, coefs, c, self.p, self.p2);
+            sub_mul_band_scalar(band, cols, coefs, c, self.p, self.p2, at);
         }
     }
 
     // row-traffic-time.5 cited-checked: boyer-2016 §4.2 -- where only one of a multiline's rows has an entry, a specialized AXPY reduces one row, and lightweight tests before the loop run it only on nonzero multipliers
-    unsafe fn sub_mul_band_row<I: Column>(
+    unsafe fn sub_mul_band_row_at<I: Column>(
         &self,
         band: &mut [[i64; BAND]],
         k: usize,
         cols: &[I],
         coefs: &[u32],
         c: u32,
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
         debug_assert!(k < BAND, "band row {k} of {BAND}");
         let c = i64::from(c);
-        // As `sub_mul` steps an entry, one entry per turn.
+        // As `sub_mul_at` steps an entry, one entry per turn.
         if delays(self.p) {
-            for (&col, &v) in cols.iter().zip(coefs) {
-                // SAFETY: `sub_mul_band_row`'s condition, col < band.len()
-                // and k < BAND.
-                unsafe { *entry(band, col).get_unchecked_mut(k) -= c * i64::from(v) };
-            }
+            let step = |col: I, v: u32| {
+                // SAFETY: `sub_mul_band_row_at`'s condition, col − at <
+                // band.len() and k < BAND.
+                unsafe { *entry_at(band, col, at).get_unchecked_mut(k) -= c * i64::from(v) };
+            };
+            streams::<ByOnes, I>(self.asks, cols, coefs, step);
             return;
         }
         let p2 = self.p2;
-        for (&col, &v) in cols.iter().zip(coefs) {
+        let step = |col: I, v: u32| {
             // SAFETY: as above.
-            let e = unsafe { entry(band, col).get_unchecked_mut(k) };
+            let e = unsafe { entry_at(band, col, at).get_unchecked_mut(k) };
             *e -= c * i64::from(v);
             if *e < 0 {
                 *e += p2;
             }
-        }
+        };
+        streams::<ByOnes, I>(self.asks, cols, coefs, step);
     }
 }
 
-/// `Gf31::sub_mul_band` over GF(p), p² = `p2`, by SSE2: band rows 0 and 1
+/// `Gf31::sub_mul_band_at` over `field` by SSE2: band rows 0 and 1
 /// in one 128-bit register, 2 and 3 in another, each register's two
 /// products by one `pmuludq`. Below 2^16 an entry takes the products
-/// unreduced, as `Gf31::sub_mul` takes them; from 2^16 it gains p² where
+/// unreduced, as `Gf31::sub_mul_at` takes them; from 2^16 it gains p² where
 /// the subtraction leaves it negative.
 ///
 /// # Safety
 ///
-/// As `Field::sub_mul_band`.
+/// As `Field::sub_mul_band_at`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 #[allow(
@@ -541,12 +775,12 @@ unsafe fn sub_mul_band_sse2<I: Column>(
     cols: &[I],
     coefs: &[u32],
     c: &[u32; BAND],
-    p: u32,
-    p2: i64,
+    field: &Gf31,
+    at: usize,
 ) {
     // SAFETY: SSE2 is part of baseline x86-64, which every x86-64 target
-    // enables. Every column of `cols` lies below band.len(), the caller's
-    // guarantee, and an entry of the band is 32 bytes, two unaligned
+    // enables. Every column of `cols` lies in [at, at + band.len()), the
+    // caller's guarantee, and an entry of the band is 32 bytes, two unaligned
     // 128-bit halves.
     unsafe {
         // The multipliers in the low 32 bits of each 64-bit lane: c[0] and
@@ -556,12 +790,12 @@ unsafe fn sub_mul_band_sse2<I: Column>(
         // v in the low 32 bits of both 64-bit lanes.
         let spread =
             |v: u32| _mm_shuffle_epi32::<0b01_00_01_00>(_mm_cvtsi32_si128(v.cast_signed()));
-        if delays(p) {
+        if delays(field.p) {
             // c·v < 2^32, and an entry takes fewer than 2^31 subtractions
             // between two `take`s, so it stays above −2^63.
-            for (&col, &v) in cols.iter().zip(coefs) {
+            let step = |col: I, v: u32| {
                 let v_lanes = spread(v);
-                let entry_ptr = entry(band, col).as_mut_ptr().cast::<__m128i>();
+                let entry_ptr = entry_at(band, col, at).as_mut_ptr().cast::<__m128i>();
                 let rows01 = _mm_sub_epi64(_mm_loadu_si128(entry_ptr), _mm_mul_epu32(m01, v_lanes));
                 let rows23 = _mm_sub_epi64(
                     _mm_loadu_si128(entry_ptr.add(1)),
@@ -569,19 +803,20 @@ unsafe fn sub_mul_band_sse2<I: Column>(
                 );
                 _mm_storeu_si128(entry_ptr, rows01);
                 _mm_storeu_si128(entry_ptr.add(1), rows23);
-            }
+            };
+            streams::<ByOnes, I>(field.asks, cols, coefs, step);
             return;
         }
         // An entry is in [0, p²) and c·v ≤ (p − 1)², so the difference is
         // above −p², and p² masked in by the lane's sign brings it back.
-        let p2 = _mm_set1_epi64x(p2);
+        let p2 = _mm_set1_epi64x(field.p2);
         // Each 64-bit lane all ones where it is negative: the sign of its
         // high 32 bits, spread over both halves.
         let negative =
             |lanes: __m128i| _mm_shuffle_epi32::<0b11_11_01_01>(_mm_srai_epi32::<31>(lanes));
-        for (&col, &v) in cols.iter().zip(coefs) {
+        let step = |col: I, v: u32| {
             let v_lanes = spread(v);
-            let entry_ptr = entry(band, col).as_mut_ptr().cast::<__m128i>();
+            let entry_ptr = entry_at(band, col, at).as_mut_ptr().cast::<__m128i>();
             let rows01 = _mm_sub_epi64(_mm_loadu_si128(entry_ptr), _mm_mul_epu32(m01, v_lanes));
             let rows23 = _mm_sub_epi64(
                 _mm_loadu_si128(entry_ptr.add(1)),
@@ -591,16 +826,17 @@ unsafe fn sub_mul_band_sse2<I: Column>(
             let rows23 = _mm_add_epi64(rows23, _mm_and_si128(negative(rows23), p2));
             _mm_storeu_si128(entry_ptr, rows01);
             _mm_storeu_si128(entry_ptr.add(1), rows23);
-        }
+        };
+        streams::<ByOnes, I>(field.asks, cols, coefs, step);
     }
 }
 
-/// `Gf31::sub_mul_band` elsewhere than x86-64: the same arithmetic, one
+/// `Gf31::sub_mul_band_at` elsewhere than x86-64: the same arithmetic, one
 /// band row at a time.
 ///
 /// # Safety
 ///
-/// As `Field::sub_mul_band`.
+/// As `Field::sub_mul_band_at`.
 #[cfg(not(target_arch = "x86_64"))]
 #[inline(always)]
 unsafe fn sub_mul_band_scalar<I: Column>(
@@ -610,15 +846,295 @@ unsafe fn sub_mul_band_scalar<I: Column>(
     c: &[u32; BAND],
     p: u32,
     p2: i64,
+    at: usize,
 ) {
     for (&col, &v) in cols.iter().zip(coefs) {
-        // SAFETY: the caller's guarantee, col < band.len().
-        let e = unsafe { entry(band, col) };
+        // SAFETY: the caller's guarantee, col − at < band.len().
+        let e = unsafe { entry_at(band, col, at) };
         for (e, &c) in e.iter_mut().zip(c) {
             *e -= i64::from(c) * i64::from(v);
             if !delays(p) && *e < 0 {
                 *e += p2;
             }
+        }
+    }
+}
+
+/// The bound below which a prime takes `Gf8`.
+pub(crate) const GF8_BOUND: u64 = 1 << 8;
+
+/// The fold point of `Gf8`'s dense entries: the products a row operation adds
+/// stay below 2^16, so an entry below 2^30 + 2^16 takes one more and stays
+/// below 2^31, where SSE2's signed 32-bit comparison reads it
+/// (`sub_mul_band_gf8_sse2`), as SSE2 has no unsigned one.
+const GF8_FOLD_BELOW: u32 = 1 << 30;
+
+/// GF(p) for a prime p < 2^8, coefficients in [0, p) as `u8`. A dense entry
+/// is a `u32` that a row operation reduces only where it could overflow.
+#[derive(Clone, Copy, Debug)]
+pub struct Gf8 {
+    p: u32,
+    /// F, the largest multiple of p not above `GF8_FOLD_BELOW`: an entry at F
+    /// or past it loses F.
+    fold: u32,
+}
+
+impl Gf8 {
+    /// GF(p), or None unless p is a prime below 2^8.
+    #[must_use]
+    pub fn new(p: u64) -> Option<Gf8> {
+        if p >= GF8_BOUND || !is_prime(p) {
+            return None;
+        }
+        let p: u32 = p.narrow();
+        Some(Gf8 {
+            p,
+            fold: GF8_FOLD_BELOW - GF8_FOLD_BELOW % p,
+        })
+    }
+
+    /// e + m·v, F subtracted where the sum reaches F. An entry below F + 2^16
+    /// stays below it: m·v ≤ (p − 1)² < 2^16 keeps the sum below F + 2^17 <
+    /// 2^31, and less F it lies below 2^17 < F.
+    #[inline(always)]
+    fn step(self, e: u32, m: u32, v: u8) -> u32 {
+        debug_assert!(e < self.fold + (1 << 16), "an entry {e} past its bound");
+        let s = e + m * u32::from(v);
+        // s − F wraps past s unless s ≥ F.
+        s.min(s.wrapping_sub(self.fold))
+    }
+}
+
+impl Field for Gf8 {
+    type Coef = u8;
+    /// A dense entry below F + 2^16 (`Gf8::step`). A row operation adds
+    /// (p − c)·v for c·v, so an entry never falls below 0.
+    type Acc = u32;
+
+    fn characteristic(&self) -> u64 {
+        u64::from(self.p)
+    }
+
+    fn coef(&self, v: u64) -> u8 {
+        (v % u64::from(self.p)).narrow()
+    }
+
+    fn value(&self, c: u8) -> u64 {
+        u64::from(c)
+    }
+
+    fn add(&self, a: u8, b: u8) -> u8 {
+        let s = u32::from(a) + u32::from(b);
+        (if s >= self.p { s - self.p } else { s }).narrow()
+    }
+
+    fn sub(&self, a: u8, b: u8) -> u8 {
+        if a >= b {
+            a - b
+        } else {
+            (u32::from(a) + self.p - u32::from(b)).narrow()
+        }
+    }
+
+    fn neg(&self, a: u8) -> u8 {
+        if a == 0 {
+            0
+        } else {
+            (self.p - u32::from(a)).narrow()
+        }
+    }
+
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        (u32::from(a) * u32::from(b) % self.p).narrow()
+    }
+
+    fn inv(&self, a: u8) -> Option<u8> {
+        (a != 0).then(|| inverse_mod(u64::from(a), u64::from(self.p)).narrow())
+    }
+
+    unsafe fn load<I: Column>(&self, dense: &mut [u32], cols: &[I], coefs: &[u8]) {
+        debug_assert_eq!(cols.len(), coefs.len());
+        for (&c, &v) in cols.iter().zip(coefs) {
+            // SAFETY: `load`'s condition, c < dense.len().
+            unsafe { *entry(dense, c) = u32::from(v) };
+        }
+    }
+
+    unsafe fn sub_mul_at<I: Column>(
+        &self,
+        dense: &mut [u32],
+        cols: &[I],
+        coefs: &[u8],
+        c: u8,
+        at: usize,
+    ) {
+        debug_assert_eq!(cols.len(), coefs.len());
+        let m = u32::from(self.neg(c));
+        // As `Gf31::sub_mul_at`, four entries per turn and a tail.
+        let (cc, ct) = cols.as_chunks::<4>();
+        let (vc, vt) = coefs.as_chunks::<4>();
+        // SAFETY: `sub_mul_at`'s condition, every column in [at, at +
+        // dense.len()).
+        unsafe {
+            for (k, w) in cc.iter().zip(vc) {
+                for (&col, &v) in k.iter().zip(w) {
+                    let e = entry_at(dense, col, at);
+                    *e = self.step(*e, m, v);
+                }
+            }
+            for (&col, &v) in ct.iter().zip(vt) {
+                let e = entry_at(dense, col, at);
+                *e = self.step(*e, m, v);
+            }
+        }
+    }
+
+    fn take(&self, entry: &mut u32) -> u8 {
+        // Most entries of a dense row are zero, and they cost no division.
+        if *entry == 0 {
+            return 0;
+        }
+        let v = (*entry % self.p).narrow();
+        *entry = 0;
+        v
+    }
+
+    const BANDS: bool = true;
+
+    unsafe fn load_band<I: Column>(
+        &self,
+        band: &mut [[u32; BAND]],
+        k: usize,
+        cols: &[I],
+        coefs: &[u8],
+    ) {
+        debug_assert_eq!(cols.len(), coefs.len());
+        debug_assert!(k < BAND, "band row {k} of {BAND}");
+        for (&c, &v) in cols.iter().zip(coefs) {
+            // SAFETY: `load_band`'s condition, c < band.len() and k < BAND.
+            unsafe { *entry(band, c).get_unchecked_mut(k) = u32::from(v) };
+        }
+    }
+
+    unsafe fn sub_mul_band_at<I: Column>(
+        &self,
+        band: &mut [[u32; BAND]],
+        cols: &[I],
+        coefs: &[u8],
+        c: &[u8; BAND],
+        at: usize,
+    ) {
+        debug_assert_eq!(cols.len(), coefs.len());
+        let m = c.map(|c| u32::from(self.neg(c)));
+        // SAFETY: `sub_mul_band_at`'s condition.
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            sub_mul_band_gf8_sse2(band, cols, coefs, &m, self.fold, at);
+        }
+        // SAFETY: as above.
+        #[cfg(not(target_arch = "x86_64"))]
+        unsafe {
+            sub_mul_band_gf8_scalar(*self, band, cols, coefs, &m, at);
+        }
+    }
+
+    unsafe fn sub_mul_band_row_at<I: Column>(
+        &self,
+        band: &mut [[u32; BAND]],
+        k: usize,
+        cols: &[I],
+        coefs: &[u8],
+        c: u8,
+        at: usize,
+    ) {
+        debug_assert_eq!(cols.len(), coefs.len());
+        debug_assert!(k < BAND, "band row {k} of {BAND}");
+        let m = u32::from(self.neg(c));
+        for (&col, &v) in cols.iter().zip(coefs) {
+            // SAFETY: `sub_mul_band_row_at`'s condition, col − at <
+            // band.len() and k < BAND.
+            let e = unsafe { entry_at(band, col, at).get_unchecked_mut(k) };
+            *e = self.step(*e, m, v);
+        }
+    }
+}
+
+/// `Gf8::sub_mul_band_at` by SSE2, the negated multipliers `m` and the fold
+/// point F = `fold`: a column's four band entries in one 128-bit register.
+/// Each m and v lies below 2^8 and sits in the low 16 bits of a 32-bit lane
+/// whose high 16 bits are 0, so one `pmullw` makes the four products m·v <
+/// 2^16 exactly, the high halves 0·0. An entry below 2^31 compares signed,
+/// and F masked in where the sum reaches F folds it as `Gf8::step` does.
+///
+/// # Safety
+///
+/// As `Field::sub_mul_band_at`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(
+    clippy::cast_ptr_alignment,
+    reason = "the entry pointer is read and written by _mm_loadu_si128 and _mm_storeu_si128 alone, which take any alignment"
+)]
+unsafe fn sub_mul_band_gf8_sse2<I: Column>(
+    band: &mut [[u32; BAND]],
+    cols: &[I],
+    coefs: &[u8],
+    m: &[u32; BAND],
+    fold: u32,
+    at: usize,
+) {
+    debug_assert!(
+        m.iter().all(|&m| m < 1 << 8),
+        "a multiplier of {m:?} past 2^8"
+    );
+    debug_assert!(fold <= GF8_FOLD_BELOW, "a fold point {fold} past 2^30");
+    // SAFETY: SSE2 is part of baseline x86-64, which every x86-64 target
+    // enables. Every column of `cols` lies in [at, at + band.len()), the
+    // caller's guarantee, and an entry of the band is 16 bytes, one unaligned
+    // 128-bit register.
+    unsafe {
+        let m = _mm_set_epi32(
+            m[3].cast_signed(),
+            m[2].cast_signed(),
+            m[1].cast_signed(),
+            m[0].cast_signed(),
+        );
+        let f = _mm_set1_epi32(fold.cast_signed());
+        // A lane is at F or past it where it is greater than F − 1.
+        let below = _mm_set1_epi32((fold - 1).cast_signed());
+        for (&col, &v) in cols.iter().zip(coefs) {
+            let ptr = entry_at(band, col, at).as_mut_ptr().cast::<__m128i>();
+            let s = _mm_add_epi32(
+                _mm_loadu_si128(ptr),
+                _mm_mullo_epi16(m, _mm_set1_epi32(i32::from(v))),
+            );
+            let folded = _mm_sub_epi32(s, _mm_and_si128(_mm_cmpgt_epi32(s, below), f));
+            _mm_storeu_si128(ptr, folded);
+        }
+    }
+}
+
+/// `Gf8::sub_mul_band_at` elsewhere than x86-64, by `Gf8::step`, one band row
+/// at a time.
+///
+/// # Safety
+///
+/// As `Field::sub_mul_band_at`.
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn sub_mul_band_gf8_scalar<I: Column>(
+    field: Gf8,
+    band: &mut [[u32; BAND]],
+    cols: &[I],
+    coefs: &[u8],
+    m: &[u32; BAND],
+    at: usize,
+) {
+    for (&col, &v) in cols.iter().zip(coefs) {
+        // SAFETY: the caller's guarantee, col − at < band.len().
+        let e = unsafe { entry_at(band, col, at) };
+        for (e, &m) in e.iter_mut().zip(m) {
+            *e = field.step(*e, m, v);
         }
     }
 }
@@ -703,22 +1219,30 @@ impl Field for Gf2 {
     }
 
     // gf2-reduction-time.3 design-checked -- the row operation XORs c into each column of the row and reads no coefficient, each a 1, not each coefficient read and ANDed with c (not measured)
-    unsafe fn sub_mul<I: Column>(&self, dense: &mut [u8], cols: &[I], coefs: &[u8], c: u8) {
+    unsafe fn sub_mul_at<I: Column>(
+        &self,
+        dense: &mut [u8],
+        cols: &[I],
+        coefs: &[u8],
+        c: u8,
+        at: usize,
+    ) {
         debug_assert_eq!(cols.len(), coefs.len());
         debug_assert!(c <= 1, "a multiplier {c} past GF(2)");
         debug_assert!(ones(coefs), "a stored row's coefficient other than 1");
         // reduction-time.5 tuned-checked -- the row operation takes four entries per turn and the rest one by one, not two entries per turn as the compiler unrolls the loop (log 0030-1)
         let (cc, ct) = cols.as_chunks::<4>();
-        // SAFETY: `sub_mul`'s condition, every column below dense.len().
+        // SAFETY: `sub_mul_at`'s condition, every column in [at, at +
+        // dense.len()).
         unsafe {
             for k in cc {
-                *entry(dense, k[0]) ^= c;
-                *entry(dense, k[1]) ^= c;
-                *entry(dense, k[2]) ^= c;
-                *entry(dense, k[3]) ^= c;
+                *entry_at(dense, k[0], at) ^= c;
+                *entry_at(dense, k[1], at) ^= c;
+                *entry_at(dense, k[2], at) ^= c;
+                *entry_at(dense, k[3], at) ^= c;
             }
             for &col in ct {
-                *entry(dense, col) ^= c;
+                *entry_at(dense, col, at) ^= c;
             }
         }
     }
@@ -756,12 +1280,13 @@ impl Field for Gf2 {
         }
     }
 
-    unsafe fn sub_mul_band<I: Column>(
+    unsafe fn sub_mul_band_at<I: Column>(
         &self,
         band: &mut [[u8; BAND]],
         cols: &[I],
         coefs: &[u8],
         c: &[u8; BAND],
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
         debug_assert!(
@@ -773,28 +1298,29 @@ impl Field for Gf2 {
         // band row k's entry.
         let c = u32::from_ne_bytes(*c);
         for &col in cols {
-            // SAFETY: `sub_mul_band`'s condition, col < band.len().
-            let e = unsafe { entry(band, col) };
+            // SAFETY: `sub_mul_band_at`'s condition, col − at < band.len().
+            let e = unsafe { entry_at(band, col, at) };
             *e = (u32::from_ne_bytes(*e) ^ c).to_ne_bytes();
         }
     }
 
-    unsafe fn sub_mul_band_row<I: Column>(
+    unsafe fn sub_mul_band_row_at<I: Column>(
         &self,
         band: &mut [[u8; BAND]],
         k: usize,
         cols: &[I],
         coefs: &[u8],
         c: u8,
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
         debug_assert!(k < BAND, "band row {k} of {BAND}");
         debug_assert!(c <= 1, "a multiplier {c} past GF(2)");
         debug_assert!(ones(coefs), "a stored row's coefficient other than 1");
         for &col in cols {
-            // SAFETY: `sub_mul_band_row`'s condition, col < band.len() and
-            // k < BAND.
-            unsafe { *entry(band, col).get_unchecked_mut(k) ^= c };
+            // SAFETY: `sub_mul_band_row_at`'s condition, col − at <
+            // band.len() and k < BAND.
+            unsafe { *entry_at(band, col, at).get_unchecked_mut(k) ^= c };
         }
     }
 }
@@ -895,7 +1421,7 @@ pub(crate) fn is_prime_64(n: u64) -> bool {
 
 impl Field for Gf64 {
     type Coef = u64;
-    // gfp-large-primes.4 design-checked -- a dense entry of `Gf64` is a `u64` in [0, p), each subtraction reduced at once, not the products accumulated in `u128` and reduced before an overflow (not measured)
+    // gfp-large-primes.4 design-checked -- a dense entry of `Gf64` is a `u64`, each subtraction reduced at once, not the products accumulated in `u128` and reduced before an overflow (not measured)
     /// A dense entry lies in [0, 2p) between two operations where p < 2^62,
     /// and in [0, p) otherwise.
     type Acc = u64;
@@ -948,7 +1474,14 @@ impl Field for Gf64 {
         clippy::many_single_char_names,
         reason = "c, d, e, p, q are the notation of vanderhoeven-2016 and harvey-2014 the comments write"
     )]
-    unsafe fn sub_mul<I: Column>(&self, dense: &mut [u64], cols: &[I], coefs: &[u64], c: u64) {
+    unsafe fn sub_mul_at<I: Column>(
+        &self,
+        dense: &mut [u64],
+        cols: &[I],
+        coefs: &[u64],
+        c: u64,
+        at: usize,
+    ) {
         debug_assert_eq!(cols.len(), coefs.len());
         let p = self.p;
         // gfp-large-primes.7 cited-checked: vanderhoeven-2016 §2.2.3 -- in order to remove the branching involved in line 4 of Function 6, we replace it by d = min(d, d − p); harvey-2014 §2 -- the modular subtraction works for any p < β by using the borrow generated by the subtraction T = X − Y, from Niels Möller by personal communication
@@ -966,8 +1499,8 @@ impl Field for Gf64 {
             for (&col, &v) in cols.iter().zip(coefs) {
                 // v·c − q·p lies in [0, 2p), and 2p < 2^63.
                 let d = shoup_redundant(v, c, psi, p);
-                // SAFETY: `sub_mul`'s condition, col < dense.len().
-                let e = unsafe { entry(dense, col) };
+                // SAFETY: `sub_mul_at`'s condition, col − at < dense.len().
+                let e = unsafe { entry_at(dense, col, at) };
                 // e and d lie in [0, 2p), so e − d lies in (−2p, 2p), and
                 // 2p added where it borrowed brings it into [0, 2p).
                 let (difference, borrow) = e.overflowing_sub(d);
@@ -980,8 +1513,8 @@ impl Field for Gf64 {
             let psi = shoup_factor(c, p);
             for (&col, &v) in cols.iter().zip(coefs) {
                 let d = shoup_mul(v, c, psi, p);
-                // SAFETY: `sub_mul`'s condition, col < dense.len().
-                subtract(unsafe { entry(dense, col) }, d);
+                // SAFETY: `sub_mul_at`'s condition, col − at < dense.len().
+                subtract(unsafe { entry_at(dense, col, at) }, d);
             }
             return;
         }
@@ -989,7 +1522,7 @@ impl Field for Gf64 {
         for (&col, &v) in cols.iter().zip(coefs) {
             let d = mul_mod(v, c, p);
             // SAFETY: as above.
-            subtract(unsafe { entry(dense, col) }, d);
+            subtract(unsafe { entry_at(dense, col, at) }, d);
         }
     }
 
@@ -1072,12 +1605,13 @@ impl Field for Gf31Pair {
         }
     }
 
-    unsafe fn sub_mul<I: Column>(
+    unsafe fn sub_mul_at<I: Column>(
         &self,
         dense: &mut [[i64; 2]],
         cols: &[I],
         coefs: &[[u32; 2]],
         c: [u32; 2],
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
         // f4-gfp.8 practice-checked: lazy modular reduction -- the dense row holds `i64` entries in [0, p²), p² added where subtracting c·a took an entry below 0, each entry reduced mod p once, when the loop reaches its column, not a reduction mod p after every product
@@ -1100,16 +1634,17 @@ impl Field for Gf31Pair {
         // and `coefs` split alike, as they have one length.
         let (cc, ct) = cols.as_chunks::<4>();
         let (vc, vt) = coefs.as_chunks::<4>();
-        // SAFETY: `sub_mul`'s condition, every column below dense.len().
+        // SAFETY: `sub_mul_at`'s condition, every column in [at, at +
+        // dense.len()).
         unsafe {
             for (k, w) in cc.iter().zip(vc) {
-                step(entry(dense, k[0]), &w[0]);
-                step(entry(dense, k[1]), &w[1]);
-                step(entry(dense, k[2]), &w[2]);
-                step(entry(dense, k[3]), &w[3]);
+                step(entry_at(dense, k[0], at), &w[0]);
+                step(entry_at(dense, k[1], at), &w[1]);
+                step(entry_at(dense, k[2], at), &w[2]);
+                step(entry_at(dense, k[3], at), &w[3]);
             }
             for (&col, v) in ct.iter().zip(vt) {
-                step(entry(dense, col), v);
+                step(entry_at(dense, col, at), v);
             }
         }
     }
@@ -1138,6 +1673,13 @@ impl Field for Gf31Pair {
         [
             decimal_residue(digits, u64::from(self.lanes[0].p)).narrow(),
             decimal_residue(digits, u64::from(self.lanes[1].p)).narrow(),
+        ]
+    }
+
+    fn limbs(&self, limbs: &[u64]) -> [u32; 2] {
+        [
+            limbs_residue(limbs, u64::from(self.lanes[0].p)).narrow(),
+            limbs_residue(limbs, u64::from(self.lanes[1].p)).narrow(),
         ]
     }
 }
@@ -1226,12 +1768,13 @@ impl Field for Gf64Pair {
         clippy::many_single_char_names,
         reason = "c, d, e, p, q are the notation of harvey-2014 the comments write, k their lane"
     )]
-    unsafe fn sub_mul<I: Column>(
+    unsafe fn sub_mul_at<I: Column>(
         &self,
         dense: &mut [[u64; 2]],
         cols: &[I],
         coefs: &[[u64; 2]],
         c: [u64; 2],
+        at: usize,
     ) {
         debug_assert_eq!(cols.len(), coefs.len());
         let p = [self.lanes[0].p, self.lanes[1].p];
@@ -1239,8 +1782,8 @@ impl Field for Gf64Pair {
         let psi = [shoup_factor(c[0], p[0]), shoup_factor(c[1], p[1])];
         let twice = [2 * p[0], 2 * p[1]];
         for (&col, v) in cols.iter().zip(coefs) {
-            // SAFETY: `sub_mul`'s condition, col < dense.len().
-            let e = unsafe { entry(dense, col) };
+            // SAFETY: `sub_mul_at`'s condition, col − at < dense.len().
+            let e = unsafe { entry_at(dense, col, at) };
             for k in 0..2 {
                 // v·c − q·p lies in [0, 2p), and 2p < 2^63.
                 let d = shoup_redundant(v[k], c[k], psi[k], p[k]);
@@ -1272,6 +1815,13 @@ impl Field for Gf64Pair {
         [
             decimal_residue(digits, self.lanes[0].p),
             decimal_residue(digits, self.lanes[1].p),
+        ]
+    }
+
+    fn limbs(&self, limbs: &[u64]) -> [u64; 2] {
+        [
+            limbs_residue(limbs, self.lanes[0].p),
+            limbs_residue(limbs, self.lanes[1].p),
         ]
     }
 }

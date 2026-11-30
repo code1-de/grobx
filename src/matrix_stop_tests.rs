@@ -12,20 +12,22 @@ use std::time::Instant;
 use rand_core::Rng;
 
 use crate::band_tests::setup_units;
-use crate::budget::{Budget, Site, WORK};
+use crate::budget::{Budget, PROBE, Site, WORK};
 use crate::cofactors::NoCofactors;
 use crate::field::{BAND, Field, Gf31};
 use crate::halt::Halt;
 use crate::id::{MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, Combine, Matrix, Reduced, Reduction};
+use crate::matrix::{self, Buffers, Combine, Matrix, Reduction};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::{Block, Grevlex, Lex, Order};
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::{budget, monomials, params, passed, passed_after, rng};
 use crate::sig::Sig;
-use crate::sort::{RUN, by_signature, sort_decreasing, sort_runs};
+use crate::sort::{KEY, RUN, by_signature, sort_decreasing, sort_runs};
+use crate::sweep::Reduced;
 use crate::table::Table;
+use crate::waves;
 use crate::{Cancel, Stop};
 
 /// Test 1, matrix-stop-latency.1 and .2: a full check comes once the units
@@ -36,7 +38,7 @@ fn the_budget_spends() {
     assert_eq!(WORK, 1 << 23);
     let cancel = Cancel::new();
     let mut p = params(1);
-    p.cancel = Some(cancel.clone());
+    p.options.cancel = Some(cancel.clone());
     let mut b = Budget::new(Instant::now(), &p).unwrap();
     b.set_work(100);
 
@@ -153,7 +155,7 @@ impl Dense {
     }
 
     fn build(&mut self, budget: &mut Budget) -> Result<Matrix, Halt> {
-        matrix::build(
+        waves::build(
             &mut self.table,
             &self.basis,
             &Grevlex,
@@ -199,7 +201,7 @@ impl Dense {
                 multiplier: one,
             })
             .collect();
-        matrix::build(
+        waves::build(
             &mut self.table,
             &self.basis,
             &Grevlex,
@@ -216,7 +218,7 @@ impl Dense {
         m: &Matrix,
         bands: bool,
         budget: &mut Budget,
-    ) -> Result<Vec<Reduced<Gf31>>, Stop> {
+    ) -> Result<Vec<Reduced<Gf31>>, Halt> {
         let mut bufs = Buffers::new();
         bufs.bands = bands;
         matrix::inter_reduce::<Gf31, Dense16, Rank1, NoCofactors>(
@@ -226,7 +228,9 @@ impl Dense {
             &mut NoCofactors,
             budget,
             &mut bufs,
+            false,
         )
+        .map(|inter| inter.made)
     }
 }
 
@@ -346,7 +350,7 @@ fn a_round_matrix_stops_inside_its_work() {
         let mut b = passed_after(T);
         assert_eq!(
             dense.inter_reduce(&inter, bands, &mut b).err(),
-            Some(Stop::Deadline),
+            Some(Halt::Stop(Stop::Deadline)),
             "bands {bands}"
         );
         assert!(
@@ -372,7 +376,7 @@ fn shuffled(n: usize, seed: u64) -> Vec<u32> {
 fn sorts_as_compared<O: Order<Dense16>>(order: &O, t: &Table<Dense16>, ids: &[MonoId]) {
     let mut got = ids.to_vec();
     let mut b = budget();
-    sort_decreasing(t, order, &mut got, &mut b, Site::Columns).unwrap();
+    sort_decreasing(t, order, &mut got, None, &mut b, Site::Columns).unwrap();
     let mut want = ids.to_vec();
     want.sort_by(|&a, &b| t.cmp(order, b, a));
     assert_eq!(got, want, "{order:?}, {len} ids", len = ids.len());
@@ -421,12 +425,19 @@ fn the_sorts_in_runs() {
     }
     let mut got = ids.clone();
     assert_eq!(
-        sort_decreasing(&t, &Lex, &mut got, &mut passed(), Site::Columns),
+        sort_decreasing(&t, &Lex, &mut got, None, &mut passed(), Site::Columns),
         Err(Stop::Deadline)
     );
     let mut got = ids.clone();
     assert_eq!(
-        sort_decreasing(&t, &Grevlex, &mut got, &mut passed_after(1), Site::Columns),
+        sort_decreasing(
+            &t,
+            &Grevlex,
+            &mut got,
+            None,
+            &mut passed_after(1),
+            Site::Columns,
+        ),
         Err(Stop::Deadline)
     );
 
@@ -451,4 +462,66 @@ fn the_sorts_in_runs() {
         by_signature(&t, &Grevlex, &sigs, &mut passed_after(1), Site::SigSort).err(),
         Some(Stop::Deadline)
     );
+}
+
+/// call-stop-latency.15: the merge with the matrix before returns the
+/// round's monomials in decreasing order and each old column's new one, and
+/// spends the old columns it places after every `RUN` of them, where it
+/// stops.
+#[test]
+fn the_merge_with_the_matrix_before() {
+    let (t, mut ids) = monomials(6, 2 * RUN, 0x6d72);
+    ids.sort_by(|&a, &b| t.cmp(&Grevlex, b, a));
+
+    // Every seventh monomial is a column of the matrix before alone, and
+    // every fifth is the round's alone; a new one's slot is empty or stale.
+    let mut before = Vec::new();
+    let mut round = Vec::new();
+    let mut previous = Vec::new();
+    for (i, &u) in ids.iter().enumerate() {
+        let (was, is) = (i % 5 != 0, i % 7 != 0);
+        if is {
+            round.push(u);
+            previous.push(match (was, i % 2) {
+                (true, _) => MonoId::at(before.len()),
+                (false, 0) => MonoId::NONE,
+                (false, _) => MonoId::at(0),
+            });
+        }
+        if was {
+            before.push(u);
+        }
+    }
+    let want = round.clone();
+    // The round meets its monomials in no order.
+    round.reverse();
+    previous.reverse();
+    let mut got = round;
+    let mut b = budget();
+    let old_to_new =
+        matrix::merge_columns(&t, &Grevlex, &mut got, &previous, &before, None, &mut b).unwrap();
+    assert_eq!(got, want);
+    let places: Vec<MonoId> = before
+        .iter()
+        .map(|u| {
+            want.iter()
+                .position(|v| v == u)
+                .map_or(MonoId::NONE, MonoId::at)
+        })
+        .collect();
+    assert_eq!(old_to_new, places);
+
+    // Every column old: the map's fill and the lookups spend, and the check
+    // comes at the first `RUN` old columns placed, not after the last.
+    let before = &ids[..RUN + 7];
+    let previous: Vec<MonoId> = (0..before.len()).map(MonoId::at).collect();
+    let units = (before.len() * (1 + PROBE) + RUN * KEY) as u64;
+    let mut got = before.to_vec();
+    let mut b = passed_after(units);
+    assert_eq!(
+        matrix::merge_columns(&t, &Grevlex, &mut got, &previous, before, None, &mut b),
+        Err(Stop::Deadline)
+    );
+    assert_eq!((b.checks(), b.spent()), (1, units));
+    assert_eq!(got.len(), RUN);
 }

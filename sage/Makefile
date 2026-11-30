@@ -1,6 +1,6 @@
 # make dist -- builds grobx-sage's sdist and wheel into dist/.
 # make test -- installs that wheel and grobx's wheel, built from this tree, under Sage in the image
-# SAGE_IMAGE, and runs test_grobx_sage.py against them.
+# SAGE_IMAGE, and runs test_grobx_sage.py and grobx's ../python/sage/test_sage.py against them.
 
 SAGE_IMAGE ?= sagemath/sagemath:10.10
 TARGET = ../target
@@ -24,7 +24,8 @@ grobx-wheel:
 # wheel's. --no-index and --no-deps keep PyPI's grobx out: the test is of this tree's, whatever version
 # the wheel's name carries.
 test: dist grobx-wheel
-	tar -c dist/*.whl test_grobx_sage.py -C $(TARGET) $(GROBX_WHEEL) | \
+	tar -c dist/*.whl test_grobx_sage.py -C $(TARGET) $(GROBX_WHEEL) -C ../python/sage test_sage.py layout.py \
+	  -C .. grobx_probe.py | \
 	docker run --rm -i --entrypoint bash $(SAGE_IMAGE) -c \
 	  'set -e; cd "$$(mktemp -d)"; tar -x; sage -pip install -q --no-index --no-deps $(GROBX_WHEEL)/*.whl dist/*.whl; \
-	   sage -python -m pytest -q -p no:cacheprovider test_grobx_sage.py'
+	   sage -python -m pytest -q -p no:cacheprovider test_grobx_sage.py test_sage.py'

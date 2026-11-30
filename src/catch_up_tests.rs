@@ -3,19 +3,20 @@
 //! the cases of `kept_unchecked_tests.rs`, which `chain_tests.rs` runs
 //! too, are here, with the helpers of `chain_tests.rs`'s own searches.
 
-use grobx_checker::{Mode, Order, check};
 use num_bigint::{BigInt, BigUint};
 use num_integer::Integer;
 use num_traits::{Pow, ToPrimitive};
 
+use crate::chain_tests::assert_accepted;
+use crate::checker::Order;
 use crate::lift::{Report, lift_text};
 use crate::rational::{Rational, bound, reconstruct};
 use crate::shared_tests::{basis, lift_params, small_primes, with_cofactors};
 use crate::systems::{dense, random_square};
-use crate::{Outcome, Params};
+use crate::{Ended, Params};
 
 /// The outcome of the lift of `text`, which must hold a basis.
-fn lift(text: &str, params: &Params) -> Outcome {
+fn lift(text: &str, params: &Params) -> Ended {
     let mut report = Report::default();
     let outcome = lift_text(text, params, Vec::new(), &mut report)
         .unwrap_or_else(|e| panic!("the lift failed: {e:?}\non\n{text}"));
@@ -133,19 +134,7 @@ fn generated_systems_through_the_lift_with_cofactors() {
     }
     for (name, text) in &cases {
         let outcome = lift(text, &with_cofactors(7));
-        let cofactors = outcome.cofactors.as_deref().expect("cofactors");
-        let v = check(
-            text,
-            basis(&outcome),
-            cofactors,
-            &Order::Grevlex,
-            Mode::Exact,
-        )
-        .unwrap_or_else(|e| panic!("{name}: the checker cannot read the result: {e:?}"));
-        assert!(
-            v.groebner.is_ok() && v.reduced.is_ok(),
-            "{name}: the checker rejects the result: {v:?}"
-        );
+        assert_accepted(name, text, &outcome, &Order::Grevlex);
     }
 }
 
@@ -170,19 +159,6 @@ fn the_edge_cases_through_the_lift() {
         ("an eliminable variable", "x,y\n0\nx-1/3*y^2,\ny^3-2\n"),
     ] {
         let outcome = lift(text, &with_cofactors(3));
-        let cofactors = outcome.cofactors.as_deref().expect("cofactors");
-        let v = check(
-            text,
-            basis(&outcome),
-            cofactors,
-            &Order::Grevlex,
-            Mode::Exact,
-        )
-        .unwrap_or_else(|e| panic!("{case}: the checker cannot read the result: {e:?}"));
-        assert!(
-            v.groebner.is_ok() && v.reduced.is_ok(),
-            "{case}: the checker rejects the result: {v:?}\n{basis}\n{cofactors}",
-            basis = basis(&outcome)
-        );
+        assert_accepted(case, text, &outcome, &Order::Grevlex);
     }
 }

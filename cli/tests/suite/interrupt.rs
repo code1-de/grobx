@@ -133,6 +133,6 @@ fn an_ignored_sigint_stays_ignored() {
     );
     let expected = crate_call(&text, &params);
     assert_eq!(ran.code(), 0, "{ran:?}");
-    assert_eq!(Some(ran.stdout), expected.basis);
+    assert_eq!(ran.stdout, expected.basis);
     assert_eq!(ran.stderr, "");
 }

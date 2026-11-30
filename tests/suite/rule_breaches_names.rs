@@ -9,7 +9,7 @@ use crate::common::sources::{Source, lines_where, literals, rust_sources};
 
 /// Each file of `instrument/inventory-names.md`, _1_, with the literals it
 /// held as its code wrote them, which constants replace (rule-breaches.10).
-const LITERALS: [(&str, &[&str]); 17] = [
+const LITERALS: [(&str, &[&str]); 16] = [
     ("src/field.rs", &["< 1 << 16", ">= 1 << 16"]),
     (
         "src/text.rs",
@@ -40,15 +40,14 @@ const LITERALS: [(&str, &[&str]); 17] = [
     ),
     ("src/cyclic_gap_tests.rs", &["46341"]),
     ("src/zero_rows_tests.rs", &["2 * s"]),
-    ("checker/src/field.rs", &["chunks(19)"]),
-    ("checker/src/rational.rs", &["div_ceil(19)"]),
+    ("src/checker/field.rs", &["chunks(19)"]),
+    ("src/checker/rational.rs", &["div_ceil(19)"]),
     (
-        "checker/src/cheap.rs",
+        "src/checker/cheap.rs",
         &["div_ceil(19)", "(1 << 31) +", "=> 1 << 31", "k / 4"],
     ),
-    ("checker/src/parse.rs", &["min(1 << 33)", "min(1 << 65)"]),
     (
-        "checker/src/divisors.rs",
+        "src/checker/divisors.rs",
         &["vec![0; 1024]", "wrapping_mul(0x9e37"],
     ),
 ];
@@ -90,12 +89,17 @@ fn word_product(line: &str) -> bool {
 /// power (rule-breaches.11).
 #[test]
 fn each_piece_of_logic_stands_once() {
-    let engine = production_files(&["src", "cli/src", "c/src", "python/src"]);
+    // The checker shares no code with the engine, so its own copies of the
+    // engine's logic are no breach.
+    let engine: Vec<Source> = production_files(&["src", "cli/src", "c/src", "python/src"])
+        .into_iter()
+        .filter(|source| !source.path.starts_with("src/checker/"))
+        .collect();
     let found = lines_where(&engine, word_product);
     assert_eq!(found.len(), 1, "the word product: {found:#?}");
     for needle in [
         "(0i128, 1i128)",
-        "bits().div_ceil(64)",
+        "div_ceil(u64::from(u64::BITS))",
         "inputs.swap_remove(k)",
         "m.monomials[r.cols[0].index()]) == 0",
         "summed.push(",
@@ -106,7 +110,7 @@ fn each_piece_of_logic_stands_once() {
         let found = lines_where(&engine, |line| line.contains(needle));
         assert_eq!(found.len(), 1, "{needle}: {found:#?}");
     }
-    let checker = production_files(&["checker/src"]);
+    let checker = production_files(&["src/checker"]);
     let found = lines_where(&checker, |line| line.contains("fn pow("));
     assert_eq!(found.len(), 1, "{found:#?}");
 }

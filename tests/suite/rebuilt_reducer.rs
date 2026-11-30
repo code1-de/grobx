@@ -1,32 +1,33 @@
 //! rebuilt-reducer-time, sub-item 1, the suite's test code: random sparse
-//! systems on four and five variables computed with cofactors and accepted
-//! by the checker in the exact mode over every prime, and over ℚ
+//! systems on four variables computed with the exact checker and certified
+//! by it over every prime, and over ℚ
 //! (`iterations/0102-rebuilt-reducer-time/plan.md`, _Test code_, 8).
 
-use grobx_checker::Mode;
-
-use crate::common::{PRIMES, assert_accepted, run, systems::random_sparse, with_cofactors};
+use crate::common::{PRIMES, checked, run_certified, systems::random_sparse};
 use crate::q::accepted_q;
 
 #[test]
 fn random_sparse_systems_are_accepted() {
+    sparse_systems_accepted(0x0eb1);
+}
+
+/// Random sparse systems on four variables, seeds 1 and 2, computed with
+/// the exact checker under `seed` plus the system's seed and certified by
+/// it over every prime, and over ℚ. The cofactor calls of the systems on
+/// five variables took most of the time of this test and of its copy in
+/// `column_index_peak.rs`, which takes it too.
+pub(crate) fn sparse_systems_accepted(seed: u64) {
     for p in PRIMES {
-        for n in [4, 5] {
-            for seed in 1..=4 {
-                let name = format!("sparse{n}-p{p}-{seed}");
-                let text = random_sparse(n, p, seed);
-                let outcome = run(&text, &with_cofactors(0x0eb1 + seed));
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
-            }
+        for system in 1..=2 {
+            let text = random_sparse(4, p, system);
+            run_certified(&text, &checked(seed + system));
         }
     }
-    for n in [4, 5] {
-        for seed in 1..=4 {
-            accepted_q(
-                &format!("sparse{n}-q-{seed}"),
-                &random_sparse(n, 0, seed),
-                "grevlex",
-            );
-        }
+    for system in 1..=2 {
+        accepted_q(
+            &format!("sparse4-q-{system}"),
+            &random_sparse(4, 0, system),
+            "grevlex",
+        );
     }
 }

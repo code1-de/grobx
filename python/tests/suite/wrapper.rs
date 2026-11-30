@@ -24,11 +24,14 @@ const MODULE: &str = if cfg!(windows) {
     "grobx.so"
 };
 
-/// The profile directory this test was built in, the one above `deps/`,
-/// where the test binary lies.
+// blocks-at-once-row-work.12 design-checked -- the profile directory is the directory under the target directory, CARGO_TARGET_TMPDIR's parent, that holds the test binary at any depth, not the test binary's directory's parent, which cargo 1.100.0's layout of build/<package>/<hash>/out/ makes the package's directory (log 0239-1)
+/// The profile directory this test was built in: the directory under the
+/// target directory that holds the test binary.
 fn profile_dir() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().parent().unwrap().to_path_buf()
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let below = exe.strip_prefix(target).unwrap();
+    target.join(below.components().next().unwrap())
 }
 
 /// The directory `MODULE` is imported from.
@@ -92,14 +95,14 @@ pub(crate) fn python(script: &str) {
 }
 
 const PRELUDE: &str = r#"
-import hashlib, os, threading, time
+import os, threading, time
 import grobx
 TINY = "x,y\n65521\nx^2+y,\nx*y+1\n"
 def raises(kind, f):
     try:
         f()
-    except kind:
-        return
+    except kind as e:
+        return e
     raise AssertionError(f"no {kind.__name__}")
 "#;
 
@@ -120,14 +123,29 @@ pub(crate) fn run_with(texts: &[(&str, &str)], body: &str) {
     python(&format!("{PRELUDE}\n{bound}{body}"));
 }
 
-/// The call `bin/measure.py` makes, its result, and the digest it takes.
+// python-report-temp-dir.2 design-checked -- the suite's scratch stands once, here beside python and run_with, not in text_copy_peak.rs with call_report.rs taking it from there (not measured)
+// python-report-temp-dir.3 design-checked -- each test's directory is python/<test> under cargo's scratch directory, as the CLI's suite keeps cli/ and the C interface's c/, not a directory per test file at its top (not measured)
+/// A directory of this test's own, empty, under cargo's scratch directory.
+pub(crate) fn scratch(test: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("python")
+        .join(test);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// The call `bin/measure.py` makes, and its result.
 #[test]
 fn the_measured_call() {
     run(r#"
 r = grobx.groebner(TINY, order="grevlex", threads=1, seed=0)
 assert r.basis == "[y^2+65520*x,\nx*y+1,\nx^2+y]:\n", repr(r.basis)
-assert r.stopped is None and r.cofactors is None and r.certified is None and r.flaw is None
-assert r.digest == hashlib.sha256(r.basis.encode()).hexdigest()
+assert r.cofactors is None
+fields = {name for name in dir(r) if not name.startswith("_")}
+assert fields == {"basis", "cofactors", "report", "sink_error", "seed"}, fields
 r = grobx.groebner(TINY, order="grevlex", threads=0, seed=2**64 - 1)
 assert r.basis.startswith("[y^2")
 "#);
@@ -150,12 +168,17 @@ raises(Exception, lambda: grobx.groebner(TINY, order="grevlex", threads=1, seed=
 #[test]
 fn errors_are_grobx_error() {
     run(r#"
-assert issubclass(grobx.Error, ValueError)
-raises(grobx.Error, lambda: grobx.groebner("x\n7\nx+y\n", order="grevlex", threads=1, seed=1))
-raises(grobx.Error, lambda: grobx.groebner(TINY, order="degneglex", threads=1, seed=1))
-raises(grobx.Error, lambda: grobx.groebner("x\n4\nx\n", order="grevlex", threads=1, seed=1))
-raises(Exception, lambda: grobx.groebner(TINY, order="grevlex", threads=1, seed=1, checker=0))
-raises(Exception, lambda: grobx.groebner(TINY, order="grevlex", threads=1, seed=1, checker="sometimes"))
+assert issubclass(grobx.Error, Exception) and not issubclass(grobx.Error, ValueError)
+assert issubclass(grobx.Invalid, grobx.Error) and issubclass(grobx.Invalid, ValueError)
+for kind in (grobx.Stopped, grobx.Rejected):
+    assert issubclass(kind, grobx.Error) and not issubclass(kind, ValueError), kind
+raises(grobx.Invalid, lambda: grobx.groebner("x\n7\nx+y\n", order="grevlex", threads=1, seed=1))
+raises(grobx.Invalid, lambda: grobx.groebner(TINY, order="degneglex", threads=1, seed=1))
+raises(grobx.Invalid, lambda: grobx.groebner("x\n4\nx\n", order="grevlex", threads=1, seed=1))
+for checker in [1, 1.0, -0.5, float("nan"), 4294967295]:
+    raises(grobx.Invalid, lambda: grobx.groebner(TINY, order="grevlex", threads=1, seed=1, checker=checker))
+for checker in [True, "exact", "0", "sometimes"]:
+    raises(TypeError, lambda: grobx.groebner(TINY, order="grevlex", threads=1, seed=1, checker=checker))
 "#);
 }
 
@@ -166,18 +189,23 @@ fn cofactors_and_the_checker() {
         r#"
 r = grobx.groebner(TINY, order="grevlex", threads=1, seed=1, cofactors=True)
 assert r.cofactors.startswith("[[") and r.cofactors.endswith("]:\n"), repr(r.cofactors)
-assert r.certified is None
-for checker in ["exact", 1, 6]:
+plain = grobx.groebner(DENSE, order="grevlex", threads=1, seed=1).basis
+for checker in [0, 0.0, 1e-20, 0.5]:
     r = grobx.groebner(DENSE, order="grevlex", threads=1, seed=1, checker=checker)
-    assert r.certified is True and r.flaw is None, (checker, r.certified, r.flaw)
+    assert r.basis == plain, checker
     assert r.cofactors is None
+drawn = grobx.groebner(DENSE, order="grevlex", threads=1, seed=1)
+exact = grobx.groebner(DENSE, order="grevlex", threads=1, seed=1, exact_reduction=True, report=True)
+assert exact.basis == drawn.basis
+assert "reduce-by=exact-reduction" in exact.report, exact.report
 "#,
     );
 }
 
 /// The bounds stop calls on `LONG`, `dense(8, 3, 65521, 1)`, which runs
-/// for seconds without them. Bounds that are not reached leave the basis of
-/// `MID` as the call without them gives it.
+/// for seconds without them, and so does a Ctrl-C, after which the call
+/// raises `KeyboardInterrupt`. Bounds that are not reached leave the basis
+/// of `MID` as the call without them gives it.
 #[test]
 fn every_bound_stops_the_run() {
     run_with(
@@ -186,28 +214,69 @@ fn every_bound_stops_the_run() {
             ("LONG", &dense(8, 3, 65521, 1)),
         ],
         r#"
-r = grobx.groebner(LONG, order="grevlex", threads=1, seed=1, deadline=0)
-assert r.basis is None and r.stopped == "deadline" and r.digest is None, (r.stopped, r.basis)
-r = grobx.groebner(LONG, order="grevlex", threads=1, seed=1, memory=1)
-assert r.basis is None and r.stopped == "memory", r.stopped
+e = raises(grobx.Stopped, lambda: grobx.groebner(LONG, order="grevlex", threads=1, seed=1, deadline=0))
+assert e.stopped == "deadline", e.stopped
+e = raises(grobx.Stopped, lambda: grobx.groebner(LONG, order="grevlex", threads=1, seed=1, memory=1))
+assert e.stopped == "memory", e.stopped
 cancel = grobx.Cancel()
 assert not cancel.is_set()
 cancel.set()
 assert cancel.is_set()
-r = grobx.groebner(LONG, order="grevlex", threads=1, seed=1, cancel=cancel)
-assert r.basis is None and r.stopped == "cancel", r.stopped
+e = raises(grobx.Stopped, lambda: grobx.groebner(LONG, order="grevlex", threads=1, seed=1, cancel=cancel))
+assert e.stopped == "cancel", e.stopped
 cancel = grobx.Cancel()
 timer = threading.Timer(0.1, cancel.set)
 start = time.monotonic()
 timer.start()
-r = grobx.groebner(LONG, order="grevlex", threads=1, seed=1, cancel=cancel)
+e = raises(grobx.Stopped, lambda: grobx.groebner(LONG, order="grevlex", threads=1, seed=1, cancel=cancel))
 timer.join()
-assert r.basis is None and r.stopped == "cancel", r.stopped
+assert e.stopped == "cancel", e.stopped
 assert time.monotonic() - start < 10, time.monotonic() - start
+# Windows's os.kill ends the process at SIGINT, where elsewhere it is a Ctrl-C.
+if os.name != "nt":
+    import signal
+    timer = threading.Timer(0.1, os.kill, (os.getpid(), signal.SIGINT))
+    start = time.monotonic()
+    timer.start()
+    raises(KeyboardInterrupt, lambda: grobx.groebner(LONG, order="grevlex", threads=1, seed=1))
+    timer.join()
+    assert time.monotonic() - start < 10, time.monotonic() - start
 r = grobx.groebner(MID, order="grevlex", threads=1, seed=1, deadline=3_600_000, memory=2**40, cancel=grobx.Cancel())
-assert r.stopped is None and r.basis == grobx.groebner(MID, order="grevlex", threads=1, seed=1).basis
+assert r.basis == grobx.groebner(MID, order="grevlex", threads=1, seed=1).basis
 "#,
     );
+}
+
+/// `groebner` on polynomials where python-flint is not installed: its
+/// refusals before flint is loaded, which leave flint unimported, and a
+/// stand-in flint whose libflint does not open, which every call on its
+/// types raises as `grobx.Error`. `grobx/python/flint/test_flint.py` tests
+/// it on python-flint.
+#[test]
+fn polynomials_without_python_flint() {
+    run(r#"
+import sys, types
+raises(TypeError, lambda: grobx.groebner([]))
+raises(TypeError, lambda: grobx.groebner(iter(())))
+raises(TypeError, lambda: grobx.groebner([1]))
+raises(TypeError, lambda: grobx.groebner(7))
+assert "flint" not in sys.modules
+flint = types.ModuleType("flint")
+flint.__file__ = "/nonexistent/flint/__init__.py"
+flint.__version__ = "0"
+class nmod_mpoly: pass
+class fmpq_mpoly: pass
+flint.nmod_mpoly, flint.fmpq_mpoly = nmod_mpoly, fmpq_mpoly
+flint.types = types.ModuleType("flint.types")
+flint.types.nmod_mpoly = types.ModuleType("flint.types.nmod_mpoly")
+flint.types.nmod_mpoly.__file__ = "/nonexistent/flint/types/nmod_mpoly.so"
+sys.modules.update({"flint": flint, "flint.types": flint.types, "flint.types.nmod_mpoly": flint.types.nmod_mpoly})
+for _ in range(2):
+    for kind in (nmod_mpoly, fmpq_mpoly):
+        e = raises(grobx.Error, lambda: grobx.groebner([kind()]))
+        assert "libflint does not open" in str(e), e
+raises(TypeError, lambda: grobx.groebner([1]))
+"#);
 }
 
 #[test]

@@ -20,14 +20,20 @@ use crate::rebuilt_reducer_tests::reported;
 use crate::shared_tests::FIELDS;
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_sparse};
-use crate::{CheckerMode, MonomialOrder, Outcome, Params, Stop};
+use crate::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop};
 
-/// The call of `text` with the trim before the texts off where `untrimmed`.
-fn call(text: &str, params: &Params, untrimmed: bool) -> Outcome {
+/// What the call of `text` returns with the trim before the texts off where
+/// `untrimmed`.
+fn attempt(text: &str, params: &Params, untrimmed: bool) -> Result<Outcome, Error> {
     TEXTS_UNTRIMMED.set(untrimmed);
     let outcome = crate::groebner(text, params);
     TEXTS_UNTRIMMED.set(false);
-    outcome.unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
+    outcome
+}
+
+/// As `attempt`, where the call returns an outcome.
+fn call(text: &str, params: &Params, untrimmed: bool) -> Outcome {
+    attempt(text, params, untrimmed).unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
 }
 
 /// Asserts that the call of `text` returns with the trim what it returns
@@ -40,9 +46,8 @@ fn pair(name: &str, text: &str, params: &Params) -> Outcome {
         with.cofactors, without.cofactors,
         "{name}: the cofactor texts"
     );
-    assert_eq!(with.stopped, without.stopped, "{name}: the stops");
-    assert_eq!(with.certified, without.certified, "{name}: the verdicts");
-    assert_eq!(with.flaw, without.flaw, "{name}: the flaws");
+    // Both returned an outcome: neither stopped, and the checker, where
+    // asked, accepted both.
     assert_eq!(with.stats, without.stats, "{name}: the stats");
     with
 }
@@ -67,10 +72,10 @@ fn every_result_stays() {
         for (system, text) in &texts {
             for signatures in [false, true] {
                 let mut params = reported(MonomialOrder::Grevlex);
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 let name = format!("{system} over {p}, signatures {signatures}");
                 let outcome = pair(&name, text, &params);
-                assert!(outcome.basis.is_some(), "{name}: a basis");
+                assert!(!outcome.basis.is_empty(), "{name}: a basis");
             }
         }
     }
@@ -86,18 +91,18 @@ fn every_result_stays() {
     }
     for p in [65521, 0] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if built(&params).is_err() {
             continue;
         }
         let name = format!("sparse4-p{p}-1 with cofactors");
         let outcome = pair(&name, &random_sparse(4, p, 1), &params);
+        // `pair` returned an outcome under the exact checker: it certified.
         assert!(outcome.cofactors.is_some(), "{name}: the cofactor text");
-        assert_eq!(outcome.certified, Some(true), "{name}: certified");
     }
     let mut params = reported(MonomialOrder::Grevlex);
-    params.memory = Some(crate::os::resident() + (1 << 30));
+    params.options.memory = Some(crate::blocks::held() + (1 << 30));
     pair(
         "sparse5-p65521-1 under a ceiling",
         &random_sparse(5, 65521, 1),
@@ -174,19 +179,19 @@ fn a_stop_at_the_texts() {
         } else {
             random_sparse(5, p, 1)
         };
-        let full = call(&text, &reported(MonomialOrder::Grevlex), false)
-            .basis
-            .unwrap();
+        let full = call(&text, &reported(MonomialOrder::Grevlex), false).basis;
         for untrimmed in [false, true] {
             for ms in [0, 1, 2, 4, 8, 16, 32] {
                 let mut params = reported(MonomialOrder::Grevlex);
-                params.deadline = Some(Duration::from_millis(ms));
-                let outcome = call(&text, &params, untrimmed);
+                params.options.deadline = Some(Duration::from_millis(ms));
                 let name = format!("{ms} ms over {p}, untrimmed {untrimmed}");
-                match outcome.stopped {
-                    Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{name}: {outcome:?}"),
-                    None => assert_eq!(outcome.basis.unwrap(), full, "{name}"),
-                    Some(Stop::Cancel | Stop::Memory) => panic!("{name}: {outcome:?}"),
+                match attempt(&text, &params, untrimmed) {
+                    Err(Error::Stopped {
+                        stop: Stop::Deadline,
+                        ..
+                    }) => {}
+                    Ok(outcome) => assert_eq!(outcome.basis, full, "{name}"),
+                    Err(e) => panic!("{name}: {e:?}"),
                 }
             }
         }

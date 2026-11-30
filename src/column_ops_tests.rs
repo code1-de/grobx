@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 
 use crate::field::{BAND, Field, Gf31, Gf31Pair, Gf64, Gf64Pair};
 use crate::id::MonoId;
-use crate::matrix;
+use crate::sweep;
 use crate::systems::Rng;
 
 /// The dense rows' width: every column a `u16` holds.
@@ -181,8 +181,8 @@ fn the_marks_read_two_byte_columns() {
         let mut a = vec![0u64; WIDTH / 64];
         let mut b = vec![0u64; WIDTH / 64];
         for k in 0..ROWS {
-            matrix::mark(&mut a, &narrow[k]);
-            matrix::mark(&mut b, &wide[k]);
+            sweep::mark(&mut a, &narrow[k]);
+            sweep::mark(&mut b, &wide[k]);
         }
         assert_eq!(a, b, "case {case}: the marks");
     }

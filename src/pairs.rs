@@ -1,13 +1,18 @@
 //! Critical pairs: the update that prunes them as each element enters the
-//! basis, and the selection of a round's pairs.
+//! basis, on more than one thread the updates of an enter judged at once as
+//! a batch, and the selection of a round's pairs.
 
 #[cfg(test)]
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::sync::Mutex;
+use std::sync::atomic::{self, AtomicBool, AtomicUsize};
 
 use crate::Stop;
 use crate::bitmap::Bitmap;
-use crate::budget::{Budget, PROBE, Site};
+use crate::blocks;
+use crate::budget::{Budget, PROBE, Site, Spend, Spent, Units};
+use crate::crew::{Crew, Finished, Flag, lock};
 use crate::field::Field;
 use crate::halt::Halt;
 use crate::id::{ElementId, MonoId};
@@ -97,6 +102,50 @@ fn entombs() -> bool {
     entombs
 }
 
+/// Whether the update searches for a divided element's divisor before it
+/// forms any pair (gf2-chain-criteria-time.1 to .3): in the test profile
+/// `ONE_PAIR`.
+fn searches() -> bool {
+    #[cfg(not(test))]
+    let searches = true;
+    #[cfg(test)]
+    let searches = ONE_PAIR.get();
+    searches
+}
+
+// gf2-pair-update-threads.13 design-checked -- COLON_MASKS and COLONS_FIRST are read on the call's thread and handed to the parts that form an element's pairs, not the thread-locals read where the pairs are formed, which on a helper hold their defaults, so that a test that forces a choice would batch another update than it compares (log 0194-2)
+/// The test profile's choices that the forming of an element's pairs reads
+/// (`keys`, `finds_first`), read on the call's thread and handed to the
+/// thread that forms the pairs, on which the thread-locals may hold their
+/// defaults.
+#[derive(Clone, Copy, Debug)]
+struct Choices {
+    /// Whether the criteria M and F keep the kept colons in masks:
+    /// `COLON_MASKS`.
+    colons: bool,
+    /// Where Some, whether every update whose keys hold colons finds the
+    /// kept colons of one variable first: `COLONS_FIRST`.
+    first: Option<bool>,
+}
+
+impl Choices {
+    /// The choices on this thread: in the test profile `COLON_MASKS` and
+    /// `COLONS_FIRST`, the defaults elsewhere.
+    fn here() -> Choices {
+        #[cfg(not(test))]
+        let choices = Choices {
+            colons: true,
+            first: None,
+        };
+        #[cfg(test)]
+        let choices = Choices {
+            colons: COLON_MASKS.get(),
+            first: COLONS_FIRST.get(),
+        };
+        choices
+    }
+}
+
 // gf2-update-rest-time.3 tuned-checked -- the indexes run where the format's variables pass the divisor mask's 32 bits, not at every count, where to 32 variables the masks are exact and the index adds its upkeep alone: over ℚ and GF(65521) the index at every count took the calls of 32 variables or fewer longer and those of more variables less long (log 0137-1, 0137-2)
 /// Whether the plain run's update and selection keep their bitmap indexes
 /// on a format of n variables (gf2-update-rest-time.1, .7): past the
@@ -167,6 +216,23 @@ pub(crate) struct PairSet<W> {
     defers: bool,
     /// Whether the set keeps its bitmap index, and the index.
     indexing: Indexing,
+}
+
+/// A pair set as it stands, place for place (`PairSet::state`): its pairs,
+/// their complements and lcms' words, its holes, its live pairs, its latch
+/// `defers`, the live pairs the last selection left of its sugar, and where
+/// it indexes its index's sets and its elements' supports.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct SetState<W> {
+    pub(crate) pairs: Vec<Pair>,
+    pub(crate) excluded: Vec<u32>,
+    pub(crate) words: Vec<W>,
+    pub(crate) holes: Vec<usize>,
+    pub(crate) live: usize,
+    pub(crate) defers: bool,
+    pub(crate) deferred: usize,
+    pub(crate) index: Option<(Vec<Vec<u64>>, Vec<u128>)>,
 }
 
 /// What the plain run noted of a piece of a split (`PairSet::note_piece`).
@@ -272,6 +338,25 @@ impl<W: Copy> PairSet<W> {
         self.pairs.len()
     }
 
+    /// The set as it stands, place for place: the test profile's view, which
+    /// two sets compare by.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> SetState<W> {
+        SetState {
+            pairs: self.pairs.clone(),
+            excluded: self.excluded.clone(),
+            words: self.words.clone(),
+            holes: self.holes.clone(),
+            live: self.live,
+            defers: self.defers,
+            deferred: self.deferred,
+            index: match &self.indexing {
+                Indexing::On { index, supports } => Some((index.sets(), supports.clone())),
+                Indexing::Undecided | Indexing::Off => None,
+            },
+        }
+    }
+
     pub(crate) fn shrink_to_fit(&mut self) {
         self.pairs.shrink_to_fit();
         self.words.shrink_to_fit();
@@ -306,8 +391,16 @@ impl<W: Copy> PairSet<W> {
     /// `mask`, at the last hole, or past the last place where the set holds
     /// none or the test profile's `HOLES` is false; its `lcm` id is
     /// `MonoId::NONE`. Where the set indexes, `support` is the lcm's
-    /// support, which joins the index at the pair's place; None else.
-    pub(crate) fn push(&mut self, pair: Pair, mask: u32, lcm: &[W], support: Option<u128>) {
+    /// support, which joins the index at the pair's place; None else. The
+    /// place the pair took, or a stop where `blocks::room` refuses the
+    /// growth of the arrays or the index, before anything changes.
+    pub(crate) fn push(
+        &mut self,
+        pair: Pair,
+        mask: u32,
+        lcm: &[W],
+        support: Option<u128>,
+    ) -> Result<usize, Stop> {
         debug_assert_ne!(mask, 0, "a pair's lcm is no constant");
         debug_assert_eq!(pair.lcm, MonoId::NONE, "a live pair's lcm is not interned");
         debug_assert_eq!(lcm.len(), self.w, "the format's words");
@@ -317,8 +410,22 @@ impl<W: Copy> PairSet<W> {
             "a support where the set indexes"
         );
         // pair-index-upkeep-time.9 design-checked -- the holes are a stack, a push filling the place vacated last, not the lowest place first by a heap nor the place vacated first: the places vacated last are those the update's B criterion dropped and read last (log 0171-2)
-        let hole = if fills() { self.holes.pop() } else { None };
+        let hole = if fills() {
+            self.holes.last().copied()
+        } else {
+            None
+        };
+        if hole.is_none() {
+            blocks::room_for(&self.pairs, 1)?;
+            blocks::room_for(&self.words, self.w)?;
+            blocks::room_for(&self.excluded, 1)?;
+        }
+        match &self.indexing {
+            Indexing::On { index, .. } => index.room(hole.unwrap_or(self.pairs.len()))?,
+            Indexing::Undecided | Indexing::Off => {}
+        }
         let k = if let Some(k) = hole {
+            self.holes.pop();
             self.pairs[k] = pair;
             self.words[k * self.w..(k + 1) * self.w].copy_from_slice(lcm);
             self.excluded[k] = !mask;
@@ -338,6 +445,7 @@ impl<W: Copy> PairSet<W> {
             }
             Indexing::Undecided | Indexing::Off => {}
         }
+        Ok(k)
     }
 
     // pair-index-upkeep-time.1 practice-checked: free list -- the set's dead places, those the B criterion dropped and those a selection took, go onto a free list that pushes fill before the arrays grow, a dead place's index bits cleared and a filled place's set, and a selection compacts the set no more, not the set compacted and its index rebuilt at every selection (gf2-update-rest-time.4), nor the dead places left until a compaction at a share of them with the index's bits as they stand, whose dead places lengthen the B criterion's intersections and which each selection still passes over (log 0171-1, 0171-2)
@@ -368,13 +476,16 @@ impl<W: Copy> PairSet<W> {
     /// goes, `RUN` places at a time: a unit a place, and where the set
     /// indexes `2 · PROBE` units and a unit per set of the index besides. A
     /// stop where the budget's check stops the call, the set then part
-    /// updated, which the stopped run drops.
+    /// updated, which the stopped run drops; one where `blocks::room`
+    /// refuses the holes' growth, before anything changes.
     fn vacate_all(
         &mut self,
         places: &[usize],
         budget: &mut Budget,
         site: Site,
     ) -> Result<(), Stop> {
+        blocks::room_for(&self.holes, places.len())?;
+        self.holes.reserve(places.len());
         let per = match &self.indexing {
             Indexing::On { index, .. } => 1 + 2 * PROBE + index.bits(),
             Indexing::Undecided | Indexing::Off => 1,
@@ -494,6 +605,17 @@ impl<W: Copy> PairSet<W> {
         }
     }
 
+    // fallen-pair-losses.1 design-checked -- the first update that begins past the bound clears the flag for the rest of the run, not a test of the set's size at each update
+    /// Whether a fallen element's pair counts one degree past its lcm's as
+    /// an update begins: the latch `defers`, closed for good by the first
+    /// update that begins with more than `DEFER_LIVE` live pairs.
+    fn latch(&mut self) -> bool {
+        if self.live > DEFER_LIVE {
+            self.defers = false;
+        }
+        self.defers
+    }
+
     /// Vacates the live pair at place `k`, as the B criterion vacates a
     /// pair it drops.
     #[cfg(test)]
@@ -504,27 +626,22 @@ impl<W: Copy> PairSet<W> {
 }
 
 // divisibility-time.4 design-checked -- the update's buffers for its new pairs stay with the run and are cleared at each element entered, not allocated per element entered (log 0043-1)
-/// The update's buffers, of its new pairs and of the pairs the B criterion
-/// drops, kept by the run from one element entered to the next.
+/// The update's buffers, kept by the run from one element entered to the
+/// next: `G_min`'s arrays, and the buffers of one element's new pairs and of
+/// the pairs its B criterion drops.
 pub(crate) struct NewPairs<W> {
-    /// The lcm of each new pair of P1, by its place among them in `G_min`'s
-    /// order, the format's words each.
-    words: Vec<W>,
-    /// The element of each new pair of P1, by its place.
-    elements: Vec<ElementId>,
-    /// Per new pair of P1: its lcm's degree, its place, and its lcm's
-    /// mask.
-    order: Vec<(u32, u32, u32)>,
-    /// `order` by increasing degree, ties by place.
-    sorted: Vec<(u32, u32, u32)>,
-    /// The counting sort's counts, then the next place of each degree
-    /// (`by_degree`).
-    counts: Vec<u32>,
-    /// The pairs kept so far: place, lcm's mask, and lcm's degree.
-    kept: Vec<(u32, u32, u32)>,
-    /// The places in the pair set of the pairs the B criterion drops at
-    /// this update.
-    dropped: Vec<usize>,
+    /// `G_min`'s members in arrays (pair-update-rest-time.4).
+    min: MinArrays<W>,
+    /// The buffers of one element's pairs.
+    scratch: Scratch<W>,
+}
+
+/// `G_min`'s members in the update's arrays, in its order
+/// (pair-update-rest-time.4), and the members the element entering makes
+/// redundant. Within a batch of updates the members that leave stay in the
+/// arrays unmarked, the elements they are members for recorded in the
+/// batch (`For`), until the batch settles the arrays (`settle_min`).
+struct MinArrays<W> {
     /// `G_min`'s members, in its order: `Basis::min` as it stands, with the
     /// tombstones of `min_dead` among them, or empty after `release`, and
     /// the next update rebuilds the arrays (pair-update-rest-time.4).
@@ -553,6 +670,29 @@ pub(crate) struct NewPairs<W> {
     leaving: Vec<usize>,
     /// Their ids, by place in `leaving`.
     left: Vec<ElementId>,
+}
+
+/// The buffers of one element's new pairs, of the criteria M and F, and of
+/// the pairs its B criterion drops.
+struct Scratch<W> {
+    /// The lcm of each new pair of P1, by its place among them in `G_min`'s
+    /// order, the format's words each.
+    words: Vec<W>,
+    /// The element of each new pair of P1, by its place.
+    elements: Vec<ElementId>,
+    /// Per new pair of P1: its lcm's degree, its place, and its lcm's
+    /// mask.
+    order: Vec<(u32, u32, u32)>,
+    /// `order` by increasing degree, ties by place.
+    sorted: Vec<(u32, u32, u32)>,
+    /// The counting sort's counts, then the next place of each degree
+    /// (`by_degree`).
+    counts: Vec<u32>,
+    /// The pairs kept so far: place, lcm's mask, and lcm's degree.
+    kept: Vec<(u32, u32, u32)>,
+    /// The places in the pair set of the pairs the B criterion drops at
+    /// this update.
+    dropped: Vec<usize>,
     /// Where the pair set indexes: the lcm's support of each new pair of
     /// P1, by its place.
     supports: Vec<u128>,
@@ -580,8 +720,9 @@ pub(crate) struct NewPairs<W> {
     /// The indexes in `kept` of the other kept pairs, which each pair of P1
     /// the masks pass scans.
     listed: Vec<u32>,
-    /// The chunks of the B criterion's intersections (`Bitmap::holding`) and
-    /// of the visits of `G_min`'s index that form the new pairs
+    /// The chunks of the B criterion's intersections (`Bitmap::holding`),
+    /// of the search for the members that leave (`leaving`), and of the
+    /// visits of `G_min`'s index that form the new pairs
     /// (`Bitmap::meeting_less`).
     buffer: Vec<u64>,
     /// Where the pair set does not index: the places in `G_min`'s arrays of
@@ -600,6 +741,44 @@ pub(crate) struct NewPairs<W> {
 impl<W: Copy + Eq> NewPairs<W> {
     pub(crate) fn new() -> NewPairs<W> {
         NewPairs {
+            min: MinArrays::new(),
+            scratch: Scratch::new(),
+        }
+    }
+
+    /// Gives back the buffers' memory. The next update rebuilds `G_min`'s
+    /// arrays, and finds the kept colons first as `visited` rules.
+    pub(crate) fn release(&mut self) {
+        self.min = MinArrays::new();
+        self.scratch = Scratch {
+            visited: self.scratch.visited,
+            ..Scratch::new()
+        };
+    }
+
+    /// `G_min`'s live members' ids and their leading monomials' masks, as
+    /// the arrays hold them.
+    #[cfg(test)]
+    pub(crate) fn min_arrays(&self) -> (Vec<ElementId>, Vec<u32>) {
+        let min = &self.min;
+        (
+            min.live_min().map(|k| min.min_ids[k]).collect(),
+            min.live_min().map(|k| min.min_masks[k]).collect(),
+        )
+    }
+
+    /// The place in `G_min`'s arrays of the live member `id`; None where
+    /// no live member is `id`.
+    #[cfg(test)]
+    pub(crate) fn place_of(&self, id: ElementId) -> Option<usize> {
+        self.min.live_min().find(|&k| self.min.min_ids[k] == id)
+    }
+}
+
+impl<W> Scratch<W> {
+    /// Buffers that hold nothing, no member of P1 visited.
+    fn new() -> Scratch<W> {
+        Scratch {
             words: Vec::new(),
             elements: Vec::new(),
             order: Vec::new(),
@@ -607,15 +786,6 @@ impl<W: Copy + Eq> NewPairs<W> {
             counts: Vec::new(),
             kept: Vec::new(),
             dropped: Vec::new(),
-            min_ids: Vec::new(),
-            min_masks: Vec::new(),
-            min_words: Vec::new(),
-            min_index: None,
-            min_supports: Vec::new(),
-            min_dead: Vec::new(),
-            tombs: 0,
-            leaving: Vec::new(),
-            left: Vec::new(),
             supports: Vec::new(),
             kept_keys: Vec::new(),
             ones: 0,
@@ -630,37 +800,22 @@ impl<W: Copy + Eq> NewPairs<W> {
             visited: 0,
         }
     }
+}
 
-    /// Gives back the buffers' memory. The next update rebuilds `G_min`'s
-    /// arrays, and finds the kept colons first as `visited` rules.
-    pub(crate) fn release(&mut self) {
-        self.words = Vec::new();
-        self.elements = Vec::new();
-        self.order = Vec::new();
-        self.sorted = Vec::new();
-        self.counts = Vec::new();
-        self.kept = Vec::new();
-        self.dropped = Vec::new();
-        self.min_ids = Vec::new();
-        self.min_masks = Vec::new();
-        self.min_words = Vec::new();
-        self.min_index = None;
-        self.min_supports = Vec::new();
-        self.min_dead = Vec::new();
-        self.tombs = 0;
-        self.leaving = Vec::new();
-        self.left = Vec::new();
-        self.supports = Vec::new();
-        self.kept_keys = Vec::new();
-        self.ones = 0;
-        self.one_at = Vec::new();
-        self.twos = Vec::new();
-        self.twos_held = 0;
-        self.two_at = Vec::new();
-        self.listed = Vec::new();
-        self.buffer = Vec::new();
-        self.members = Vec::new();
-        self.singles = Vec::new();
+impl<W: Copy + Eq> MinArrays<W> {
+    /// Arrays that hold no member, which the next update rebuilds.
+    fn new() -> MinArrays<W> {
+        MinArrays {
+            min_ids: Vec::new(),
+            min_masks: Vec::new(),
+            min_words: Vec::new(),
+            min_index: None,
+            min_supports: Vec::new(),
+            min_dead: Vec::new(),
+            tombs: 0,
+            leaving: Vec::new(),
+            left: Vec::new(),
+        }
     }
 
     /// Fills `G_min`'s arrays from the basis, and where the pair set
@@ -733,7 +888,7 @@ impl<W: Copy + Eq> NewPairs<W> {
     /// of the index a member (pair-index-upkeep-time.7); a stop where the
     /// budget's check stops the call.
     fn entomb(&mut self, budget: &mut Budget) -> Result<(), Stop> {
-        let NewPairs {
+        let MinArrays {
             min_dead,
             tombs,
             min_index,
@@ -753,6 +908,30 @@ impl<W: Copy + Eq> NewPairs<W> {
             }
             budget.spend(chunk.len() * per, Site::Update)?;
         }
+        Ok(())
+    }
+
+    /// Rebuilds the arrays where they stand out of step with the basis,
+    /// where `supports`, the elements' supports by id where the pair set
+    /// indexes, are not as their index stands, or after `NewPairs::release`
+    /// (`rebuild_min`), spent as it spends; a stop where the budget's check
+    /// stops the call.
+    fn keep_in_step<F: Field, M: Format<Word = W>, D: Module>(
+        &mut self,
+        table: &Table<M>,
+        basis: &Basis<F, D>,
+        supports: Option<&[u128]>,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        if self.min_ids.len() - self.tombs != basis.min().len()
+            || supports.is_some() != self.min_index.is_some()
+        {
+            self.rebuild_min(table, basis, supports, budget)?;
+        }
+        debug_assert!(
+            self.min_in_step(table, basis, supports),
+            "the arrays hold G_min's members in its order"
+        );
         Ok(())
     }
 
@@ -796,19 +975,29 @@ impl<W: Copy + Eq> NewPairs<W> {
             })
             && indexed
     }
+}
 
-    /// `G_min`'s live members' ids and their leading monomials' masks, as
-    /// the arrays hold them.
-    #[cfg(test)]
-    pub(crate) fn min_arrays(&self) -> (Vec<ElementId>, Vec<u32>) {
-        (
-            self.live_min().map(|k| self.min_ids[k]).collect(),
-            self.live_min().map(|k| self.min_masks[k]).collect(),
-        )
+/// Which of the places of `G_min`'s arrays that their scans and their index
+/// name the divisor's search, the search for the members that leave, and
+/// the forming of an element's pairs read (gf2-pair-update-threads.5).
+pub(crate) trait Live {
+    /// Whether the member at place k of the arrays is read.
+    fn live(&self, k: usize) -> bool;
+}
+
+/// Every place the scans and the index name, which `update` reads: there
+/// the index names no tombstone, and the arrays hold none where the pair
+/// set does not index.
+pub(crate) struct Every;
+
+impl Live for Every {
+    #[inline(always)]
+    fn live(&self, _: usize) -> bool {
+        true
     }
 }
 
-// pair-update-rest-time.3 cited-checked:demin-2024 §4.1 -- the specialized functions that implement monomial arithmetic are compiled and inlined, which relocates the work from running time to compile time; bachmann-1998 §3 -- loop unrolling and pointer arithmetic
+// pair-update-rest-time.3 cited-checked: demin-2024 §4.1 -- the specialized functions that implement monomial arithmetic are compiled and inlined, which relocates the work from running time to compile time
 /// `$op::<N, …>(args)` for a format of `$words` words, N from one to
 /// `UNROLLED`, and `$op::<ANY, …>(args)` for every other count, where `…`
 /// are the type parameters after N, each `_`: the update's loops, and the
@@ -948,37 +1137,13 @@ pub(crate) fn update<F: Field, M: Format, O: Order<M>, D: Module>(
     );
     let t = ElementId::new(basis.len())?;
     let lead = h.lead();
-    // order-family.7 cited-checked: giovini-1991 §1, §4 -- the normal selection strategy works fine for a degree-compatible term-ordering but is quite bad for the lexicographic one; the sugar option is usually the best, especially with Lex, and a selection by the degree of the S-polynomial was sometimes considerably worse; faugere-1999 §2.5, Definition 2.9, after [Gio91] -- the sugar degree of the polynomials of F4
-    // The pair (i, t) with lcm τ has the sugar max(s_i − deg lm(g_i), s_t −
-    // deg lm(h)) + deg τ (giovini-1991, Appendix). An element's sugar is at
-    // least its leading monomial's degree, so no subtraction wraps, and
-    // the larger of the two differences is the pair's fall.
-    // silent-fallbacks.8 design-checked -- a sugar past u32::MAX is Limit::Overflow, which halts the run as an lcm past the format does, not the sugar saturated, a u64 sugar, or a Limit variant of its own
-    // cooper-rest-gap.1 tuned-checked -- in a graded order a pair one of whose elements fell counts at the lcm's degree plus one, not at the lcm's degree (f4-gfp.3), at the sugar, at the lcm's degree plus the fall capped at 2, nor plus one only at a fall of 2 or more, of 3 or more, or of exactly 1, or only where the lcm's degree reaches the fallen element's sugar (log 0110-1, _Step 0_)
-    // fallen-pair-losses.1 design-checked -- the first update that begins past the bound clears the flag for the rest of the run, not a test of the set's size at each update
-    // fallen-pair-losses.2 design-checked -- a pair deferred before the latch closes keeps its sugar, the lcm's degree plus one, not every pending pair sent back to its lcm's degree, which loses the gain of the pairs deferred before the set grew past the bound (log 0111-1, _Step 0_)
-    if pairs.live > DEFER_LIVE {
-        pairs.defers = false;
-    }
-    let defers = pairs.defers;
-    let pair_fall = |table: &Table<M>, i: ElementId| {
-        fall(table, sugar[i.index()], basis.lead(i)).max(fall(table, sugar[t.index()], lead))
-    };
-    let pair_sugar = |fall: u32, degree: u32| {
-        if !O::GRADED {
-            return fall.checked_add(degree).ok_or(Limit::Overflow);
-        }
-        if fall > 0 && defers {
-            return degree.checked_add(1).ok_or(Limit::Overflow);
-        }
-        Ok(degree)
-    };
+    let defers = pairs.latch();
 
     let format = *table.format();
     let w = format.words();
     let lead_words = table.monomial(lead);
     let lead_mask = table.mask(lead);
-    new.dropped.clear();
+    new.scratch.dropped.clear();
     // call-stop-latency.13 design-checked -- the update spends its scans as they go, RUN places or members at a time, and the criteria M and F a unit per kept pair tested, not one spend once the update is done (call-stop-latency.1), whose one update's scan of a set of millions of places is one stretch between two checks (not measured)
     pairs.index_element(table, basis, t, lead_words, budget)?;
     // gf2-update-time.5 design-checked -- an element a member of G_min divides goes through the whole update as any element does, the B criterion over the set, its new pairs with G_min, and M and F, not its B criterion left out, where a pair the criterion drops would stay in the set until its selection (log 0130-1)
@@ -988,8 +1153,16 @@ pub(crate) fn update<F: Field, M: Format, O: Order<M>, D: Module>(
             let support = supports[t.index()];
             per_words!(
                 w,
-                b_criterion_indexed::<_, _, _>(
-                    &format, table, basis, pairs, index, lead_words, support, new, budget
+                b_criterion_indexed::<_, _, _, _>(
+                    &format,
+                    table,
+                    basis,
+                    pairs,
+                    index,
+                    lead_words,
+                    support,
+                    &mut new.scratch,
+                    budget
                 )
             )?;
             Some(support)
@@ -997,93 +1170,74 @@ pub(crate) fn update<F: Field, M: Format, O: Order<M>, D: Module>(
         Indexing::Undecided | Indexing::Off => {
             per_words!(
                 w,
-                b_criterion::<_, _, _>(
-                    &format, table, basis, pairs, lead_words, lead_mask, new, budget
+                b_criterion::<_, _, _, _>(
+                    &format,
+                    table,
+                    basis,
+                    pairs,
+                    lead_words,
+                    lead_mask,
+                    &mut new.scratch,
+                    budget
                 )
             )?;
             None
         }
     };
     // plain-update-time.3 practice-checked: lazy deletion -- a pair the B criterion drops keeps its place, its mask's complement set to all ones, not removed by `Vec::retain` at each update, nor swapped with the last pair, which reorders the set and with it the multipliers' ids and the matrix; amended in session 0171-2 by pair-index-upkeep-time.1: the place is a hole that a later push fills, and the set's order is its pairs' keys
-    pairs.vacate_all(&new.dropped, budget, Site::Update)?;
+    pairs.vacate_all(&new.scratch.dropped, budget, Site::Update)?;
 
     // pair-update-rest-time.4 design-checked -- G_min's leading monomials' ids, masks, and words stand in arrays of the update's buffers in G_min's order, which the new pairs' loop reads in order, not read from the table by each member's id, a gather per member
-    if new.min_ids.len() - new.tombs != basis.min().len()
-        || lead_support.is_some() != new.min_index.is_some()
-    {
-        new.rebuild_min(table, basis, pairs.element_supports(), budget)?;
-    }
-    debug_assert!(
-        new.min_in_step(table, basis, pairs.element_supports()),
-        "the arrays hold G_min's members in its order"
-    );
-    #[cfg(not(test))]
-    let searched = true;
-    #[cfg(test)]
-    let searched = ONE_PAIR.get();
+    new.min
+        .keep_in_step(table, basis, pairs.element_supports(), budget)?;
+    let searched = searches();
     let divisor = if searched {
         per_words!(
             w,
-            last_divisor::<_>(&format, new, lead_words, lead_mask, lead_support, budget)
+            last_divisor::<_, _, _>(
+                &format,
+                &new.min,
+                &Every,
+                lead_words,
+                lead_mask,
+                lead_support,
+                budget
+            )
         )?
     } else {
         None
     };
-    let lead_degree = table.degree(lead);
-    match divisor {
-        // gf2-chain-criteria-time.1 design-checked -- where a member of G_min of nonconstant leading monomial divides lm(h), h's new pairs are the one pair M and F keep, with the last such member in G_min's order, of lcm lm(h), and no pair of P1 is formed, sorted, or tested, not every pair of P1 formed and run through M and F (divisibility-time.2, .3) (log 0170-1, 0170-2)
-        Some(Divisor::Member(k)) => {
-            one_pair(new, k, lead_words, lead_mask, lead_support, lead_degree);
-        }
-        // The constant divides lm(h) and shares no variable with it: its
-        // pair is the product criterion's (.1).
-        Some(Divisor::Unit) => new.kept.clear(),
-        None => {
-            let (keys, lead_key) = keys(&format, lead_mask, lead_support);
-            per_words!(
-                w,
-                new_pairs::<_>(
-                    &format,
-                    new,
-                    lead_words,
-                    lead_mask,
-                    lead_support,
-                    keys,
-                    lead_degree,
-                    budget
-                )
-            )?;
-            by_degree(&new.order, &mut new.counts, &mut new.sorted, budget)?;
-            per_words!(
-                w,
-                criteria::<_>(&format, new, keys, lead_key, lead_degree, budget)
-            )?;
-        }
-    }
-    for chunk in new.kept.chunks(RUN) {
+    form_kept(
+        &format,
+        &new.min,
+        &Every,
+        &mut new.scratch,
+        lead_words,
+        lead_mask,
+        lead_support,
+        table.degree(lead),
+        divisor,
+        Choices::here(),
+        budget,
+    )?;
+    let scratch = &new.scratch;
+    let t_fall = fall(table, sugar[t.index()], lead);
+    for chunk in scratch.kept.chunks(RUN) {
         for &(place, mask, degree) in chunk {
-            let i = new.elements[place as usize];
-            let fall = pair_fall(table, i);
-            // signature-run-losses.3 cited-checked: eder-2013a §2, Theorem 2.4 -- where each pair's S-polynomial is non-minimal or has a standard representation, poly(G) is a Gröbner basis; eder-2017 §4.2, Theorem -- a basis whose regular S-pairs below T s-reduce to zero is a signature Gröbner basis up to T
-            // The criteria ran before: a pair they keep for its lcm stands for
-            // the others of that lcm, and one left out here is settled.
-            if fall.checked_add(degree).is_some_and(|s| s <= covered) {
+            let i = scratch.elements[place as usize];
+            let kept = kept_pair::<_, _, O, _>(
+                table, basis, sugar, i, t, t_fall, degree, defers, covered,
+            )?;
+            let Some(pair) = kept else {
                 continue;
-            }
-            let sugar = pair_sugar(fall, degree)?;
+            };
             let at = place as usize * w;
             pairs.push(
-                Pair {
-                    i,
-                    j: t,
-                    lcm: MonoId::NONE,
-                    degree,
-                    sugar,
-                },
+                pair,
                 mask,
-                &new.words[at..at + w],
-                lead_support.map(|_| new.supports[place as usize]),
-            );
+                &scratch.words[at..at + w],
+                lead_support.map(|_| scratch.supports[place as usize]),
+            )?;
         }
         // A kept pair reads its element's lead's degree from the table and
         // writes its lcm's words into the set.
@@ -1102,6 +1256,62 @@ pub(crate) fn update<F: Field, M: Format, O: Order<M>, D: Module>(
         lead_support,
         budget,
     )
+}
+
+// order-family.7 cited-checked: giovini-1991 §1, §4 -- the normal selection strategy works fine for a degree-compatible term-ordering but is quite bad for the lexicographic one; the sugar option is usually the best, especially with Lex, and a selection by the degree of the S-polynomial was sometimes considerably worse; faugere-1999 §2.5, Definition 2.9, after [Gio91] -- the sugar degree of the polynomials of F4
+// silent-fallbacks.8 design-checked -- a sugar past u32::MAX is Limit::Overflow, which halts the run as an lcm past the format does, not the sugar saturated, a u64 sugar, or a Limit variant of its own
+// cooper-rest-gap.1 tuned-checked -- in a graded order a pair one of whose elements fell counts at the lcm's degree plus one, not at the lcm's degree (f4-gfp.3), at the sugar, at the lcm's degree plus the fall capped at 2, nor plus one only at a fall of 2 or more, of 3 or more, or of exactly 1, or only where the lcm's degree reaches the fallen element's sugar (log 0110-1, _Step 0_)
+// fallen-pair-losses.2 design-checked -- a pair deferred before the latch closes keeps its sugar, the lcm's degree plus one, not every pending pair sent back to its lcm's degree, which loses the gain of the pairs deferred before the set grew past the bound (log 0111-1, _Step 0_)
+/// The pair (i, t) of lcm degree `degree` that the criteria keep for
+/// element t, entering now, as the pair set takes it, its lcm
+/// `MonoId::NONE`: t's fall is `t_fall`, and `defers` whether the set
+/// deferred as t's update began (`PairSet::latch`). In a graded order the
+/// pair counts at its lcm's degree, or one more where its fall is positive
+/// and the set defers; in another order at its sugar (`update`). None
+/// where its sugar in giovini-1991's sense, its fall plus its lcm's
+/// degree, is at most `covered`; Overflow where its sugar passes
+/// `u32::MAX`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table, basis, and sugars the pair's fall reads, its two elements, t's fall, the lcm's degree, the set's latch, and the sugar the pairs must pass, none of which belongs with another"
+)]
+#[inline]
+fn kept_pair<F: Field, M: Format, O: Order<M>, D: Module>(
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    sugar: &[u32],
+    i: ElementId,
+    t: ElementId,
+    t_fall: u32,
+    degree: u32,
+    defers: bool,
+    covered: u32,
+) -> Result<Option<Pair>, Limit> {
+    // The pair (i, t) with lcm τ has the sugar max(s_i − deg lm(g_i), s_t −
+    // deg lm(h)) + deg τ (giovini-1991, Appendix). An element's sugar is at
+    // least its leading monomial's degree, so no subtraction wraps, and
+    // the larger of the two differences is the pair's fall.
+    let pair_fall = fall(table, sugar[i.index()], basis.lead(i)).max(t_fall);
+    // signature-run-losses.3 cited-checked: eder-2013a §2, Theorem 2.4 -- where each pair's S-polynomial is non-minimal or has a standard representation, poly(G) is a Gröbner basis; eder-2017 §4.2, Theorem -- a basis whose regular S-pairs below T s-reduce to zero is a signature Gröbner basis up to T
+    // The criteria ran before: a pair they keep for its lcm stands for the
+    // others of that lcm, and one left out here is settled.
+    if pair_fall.checked_add(degree).is_some_and(|s| s <= covered) {
+        return Ok(None);
+    }
+    let sugar = if !O::GRADED {
+        pair_fall.checked_add(degree).ok_or(Limit::Overflow)?
+    } else if pair_fall > 0 && defers {
+        degree.checked_add(1).ok_or(Limit::Overflow)?
+    } else {
+        degree
+    };
+    Ok(Some(Pair {
+        i,
+        j: t,
+        lcm: MonoId::NONE,
+        degree,
+        sugar,
+    }))
 }
 
 // f4-gfp.2 cited-checked: gebauer-1988 §4.6, via joux-2011 §2.2 Algorithm 2 -- with the inputs ordered by decreasing head term, an element is redundant exactly when a later one's head term divides its own
@@ -1150,9 +1360,18 @@ fn enter_min<F: Field, M: Format, D: Module>(
             Some(support) => {
                 per_words!(
                     format.words(),
-                    leaving::<_>(&format, new, lead_words, support, budget)
+                    leaving::<_, _>(
+                        &format,
+                        &mut new.min,
+                        &Every,
+                        &mut new.scratch.buffer,
+                        lead_words,
+                        lead_mask,
+                        Some(support),
+                        budget
+                    )
                 )?;
-                basis.push_min_leaving(table, h, &new.left, budget)?
+                basis.push_min_leaving(table, h, &new.min.left, budget)?
             }
             None if searched => basis.push_min_known(table, h, false, budget)?,
             None => basis.push_min(table, h, budget)?,
@@ -1163,20 +1382,171 @@ fn enter_min<F: Field, M: Format, D: Module>(
         "members leave G_min only for an element that joins it"
     );
     // pair-index-upkeep-time.4 practice-checked: tombstones -- where the pair set indexes, a member that leaves G_min stays at its place in the arrays as a tombstone, its index bits cleared, and the arrays are rebuilt where the tombstones reach the live members, not the arrays and index rebuilt wherever members leave (pair-update-rest-time.4): the index names the live members alone to the new pairs and to the divisor's search (log 0171-1, 0171-2)
+    let min = &mut new.min;
     if entombed && entered.left != 0 {
-        new.entomb(budget)?;
+        min.entomb(budget)?;
     }
     // pair-index-upkeep-time.5 design-checked -- where the set does not index, the arrays are rebuilt where members leave, not tombstones at every count of variables, whose places last_divisor's and new_pairs' loops would read and test each without the index (log 0171-2)
     // The arrays follow G_min: the new member appended where it joined,
     // and where members left, the arrays rebuilt but where the tombstones
     // stay below the live members before h.
-    let live = new.min_ids.len() - new.tombs;
-    if entered.left != 0 && !(entombed && new.tombs < live) {
-        new.rebuild_min(table, basis, supports, budget)?;
+    let live = min.min_ids.len() - min.tombs;
+    if entered.left != 0 && !(entombed && min.tombs < live) {
+        min.rebuild_min(table, basis, supports, budget)?;
     } else if entered.joined {
-        new.append_min(entered.id, lead_mask, lead_words, lead_support);
+        min.append_min(entered.id, lead_mask, lead_words, lead_support);
     }
     Ok(())
+}
+
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
+/// The kept pairs of an element of lead `lead_words`, of mask `lead_mask`,
+/// degree `lead_degree`, and where the pair set indexes support
+/// `lead_support`, with the members of `G_min`'s arrays `min` that `live`
+/// names, in `scratch`: `kept` by increasing place, beside their lcms'
+/// words, elements, and supports. `divisor` is what `last_divisor` found
+/// for the lead, None where it found none or did not search; `choices` are
+/// the test profile's. Spent on `spend` as the parts spend; a stop where
+/// the spend stops the call.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the format, G_min's arrays and the members read, the buffers of one element's pairs, the lead's words, mask, support, and degree, what the divisor's search found, the test profile's choices, and the spend, none of which belongs with another"
+)]
+fn form_kept<M: Format, L: Live, S: Spend>(
+    format: &M,
+    min: &MinArrays<M::Word>,
+    live: &L,
+    scratch: &mut Scratch<M::Word>,
+    lead_words: &[M::Word],
+    lead_mask: u32,
+    lead_support: Option<u128>,
+    lead_degree: u32,
+    divisor: Option<Divisor>,
+    choices: Choices,
+    spend: &mut S,
+) -> Result<(), Stop> {
+    let w = format.words();
+    match divisor {
+        // gf2-chain-criteria-time.1 design-checked -- where a member of G_min of nonconstant leading monomial divides lm(h), h's new pairs are the one pair M and F keep, with the last such member in G_min's order, of lcm lm(h), and no pair of P1 is formed, sorted, or tested, not every pair of P1 formed and run through M and F (divisibility-time.2, .3) (log 0170-1, 0170-2)
+        Some(Divisor::Member(k)) => {
+            one_pair(
+                min,
+                scratch,
+                k,
+                lead_words,
+                lead_mask,
+                lead_support,
+                lead_degree,
+            );
+        }
+        // The constant divides lm(h) and shares no variable with it: its
+        // pair is the product criterion's (.1).
+        Some(Divisor::Unit) => scratch.kept.clear(),
+        None => {
+            let (keys, lead_key) = keys(format, lead_mask, lead_support, choices.colons);
+            per_words!(
+                w,
+                new_pairs::<_, _, _>(
+                    format,
+                    min,
+                    live,
+                    scratch,
+                    lead_words,
+                    lead_mask,
+                    lead_support,
+                    keys,
+                    lead_degree,
+                    choices.first,
+                    spend
+                )
+            )?;
+            let Scratch {
+                order,
+                counts,
+                sorted,
+                ..
+            } = scratch;
+            by_degree(order, counts, sorted, spend)?;
+            per_words!(
+                w,
+                criteria::<_, _>(format, scratch, keys, lead_key, lead_degree, spend)
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// One element's kept pairs as `update` forms them before its pushes, on
+/// the update's buffers `new`: the divisor's search where the update
+/// searches (`ONE_PAIR`), the forming, the sort by degree, and M and F,
+/// over the members of `G_min` that `live` names, for the lead `lead`,
+/// which is no element's of the basis. `G_min`'s arrays stand in step with
+/// the basis, as an update leaves them, and the lead's support is read
+/// where they hold an index. Each kept pair as its other element, its
+/// lcm's exponents, and its degree, by increasing place. The members of P1
+/// the update before visited stay as they were. A stop where the budget's
+/// check stops the call: the test profile's entry to the parts.
+#[cfg(test)]
+pub(crate) fn kept_for<F: Field, M: Format, D: Module>(
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    new: &mut NewPairs<M::Word>,
+    lead: MonoId,
+    live: &impl Live,
+    budget: &mut Budget,
+) -> Result<Vec<(ElementId, Vec<u32>, u32)>, Stop> {
+    let format = *table.format();
+    let w = format.words();
+    let min = &new.min;
+    debug_assert_eq!(
+        min.min_ids.len() - min.tombs,
+        basis.min().len(),
+        "G_min's arrays in step with the basis"
+    );
+    let (lead_words, lead_mask) = (table.monomial(lead), table.mask(lead));
+    let lead_support = min.min_index.as_ref().map(|_| format.support(lead_words));
+    let divisor = if searches() {
+        per_words!(
+            w,
+            last_divisor::<_, _, _>(
+                &format,
+                min,
+                live,
+                lead_words,
+                lead_mask,
+                lead_support,
+                budget
+            )
+        )?
+    } else {
+        None
+    };
+    let visited = new.scratch.visited;
+    form_kept(
+        &format,
+        &new.min,
+        live,
+        &mut new.scratch,
+        lead_words,
+        lead_mask,
+        lead_support,
+        table.degree(lead),
+        divisor,
+        Choices::here(),
+        budget,
+    )?;
+    let scratch = &mut new.scratch;
+    scratch.visited = visited;
+    let mut e = vec![0u32; format.variables()];
+    Ok(scratch
+        .kept
+        .iter()
+        .map(|&(place, _, degree)| {
+            let at = place as usize * w;
+            format.unpack(&scratch.words[at..at + w], &mut e);
+            (scratch.elements[place as usize], e.clone(), degree)
+        })
+        .collect())
 }
 
 // call-stop-latency.47 design-checked -- the update's units bound its work's slowest case: a place scanned a unit, a place the B criterion may test TESTED, 3 · PROBE, units, a member of G_min visited a unit and its words and a new pair formed PROBE units and its lcm's words, a kept pair a pair of P1 may test a unit and its words, the kept pairs pushed PROBE units and their words, and G_min's arrays rebuilt PROBE units and its words a member, not a unit per place and member alone (call-stop-latency.1), which leaves untold the reads of the table at random that a place passing its mask is tested by (not measured)
@@ -1191,43 +1561,66 @@ const TESTERS: usize = 64;
 
 // plain-update-time.1 cited-checked: drepper-2007 §6.2.1 -- where a frequently run job over a big array of records reads only some of their fields, the others are loaded into the caches for nothing, and the record is better split, the fields the job reads stored in a structure of their own
 // plain-update-time.2 design-checked -- the array holds the masks' complements, so that the reducer search's block scan tests the lead's mask against them, not the masks as they are with a block scan of their own for the reverse inclusion (not measured)
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
 /// The B criterion for a format of N words (`per_words`): `B_t` drops a
 /// pair (i, j) whose lcm the lead `lead_words` divides where each of
 /// lcm(i, t) and lcm(j, t) divides its lcm strictly or is the lcm of a
 /// pair the product criterion drops (`drops`). The places of the pairs
-/// it drops go to `new.dropped`. `find_passing` visits k where
+/// it drops go to `scratch.dropped`. `find_passing` visits k where
 /// `excluded[k] & lead_mask == 0`: the lead's mask passes the lcm's, which
 /// LM(h) | lcm needs. A dropped pair passes where the lead is a constant
 /// alone, which the run never enters (f4-gfp.22); the scan skips it, so
 /// that it stays total. The scan goes `RUN` places at a time, each chunk
-/// spending a unit a place and `TESTED` units a pair tested at
-/// `Site::Update`; a stop where the budget's check stops the call.
+/// spending on `spend` a unit a place and `TESTED` units a pair tested at
+/// `Site::Update`; a stop where the spend stops the call.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the table, basis, and pair set the criterion reads, the lead's words and mask, the update's buffers, and the call's budget, none of which belongs with another"
+    reason = "the table, basis, and pair set the criterion reads, the lead's words and mask, the buffers of one element's pairs, and the spend, none of which belongs with another"
 )]
-fn b_criterion<const N: usize, F: Field, M: Format, D: Module>(
+fn b_criterion<const N: usize, F: Field, M: Format, D: Module, S: Spend>(
     format: &M,
     table: &Table<M>,
     basis: &Basis<F, D>,
     pairs: &PairSet<M::Word>,
     lead_words: &[M::Word],
     lead_mask: u32,
-    new: &mut NewPairs<M::Word>,
-    budget: &mut Budget,
+    scratch: &mut Scratch<M::Word>,
+    spend: &mut S,
+) -> Result<(), Stop> {
+    scan_masks(
+        &pairs.excluded,
+        lead_mask,
+        &mut scratch.dropped,
+        spend,
+        |k| drops::<N, _, _, _>(format, table, basis, pairs, lead_words, k),
+    )
+}
+
+/// The B criterion's scan of the complements `excluded`: each place k whose
+/// complement the lead's mask `lead_mask` passes, in increasing order, goes
+/// to `dropped` where `test(k)` holds. The scan goes `RUN` places at a time,
+/// each chunk spending on `spend` a unit a place and `TESTED` units a place
+/// tested at `Site::Update`; a stop where the spend stops the call.
+#[inline(always)]
+fn scan_masks<S: Spend>(
+    excluded: &[u32],
+    lead_mask: u32,
+    dropped: &mut Vec<usize>,
+    spend: &mut S,
+    mut test: impl FnMut(usize) -> bool,
 ) -> Result<(), Stop> {
     // A chunk of RUN masks holds whole blocks of the scan's eight.
-    for (c, chunk) in pairs.excluded.chunks(RUN).enumerate() {
+    for (c, chunk) in excluded.chunks(RUN).enumerate() {
         let base = c * RUN;
         let mut tested = 0;
         find_passing(chunk, !lead_mask, |k| {
             tested += 1;
-            if drops::<N, _, _, _>(format, table, basis, pairs, lead_words, base + k) {
-                new.dropped.push(base + k);
+            if test(base + k) {
+                dropped.push(base + k);
             }
             false
         });
-        budget.spend(chunk.len() + tested * TESTED, Site::Update)?;
+        spend.spend(chunk.len() + tested * TESTED, Site::Update)?;
     }
     Ok(())
 }
@@ -1237,14 +1630,14 @@ fn b_criterion<const N: usize, F: Field, M: Format, D: Module>(
 /// of N words: as `b_criterion`, over the places whose lcm's support holds
 /// every bit of the lead's support `lead_support`, which every lcm the lead
 /// divides does, in increasing order, so that the same pairs drop. The
-/// index spends its intersection at `Site::Update` as it goes, and
-/// `TESTED` units a place it may test (`Bitmap::holding`); a stop where the
-/// budget's check stops the call.
+/// index spends its intersection on `spend` at `Site::Update` as it goes,
+/// and `TESTED` units a place it may test (`Bitmap::holding`); a stop where
+/// the spend stops the call.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the table, basis, pair set, and index the criterion reads, the lead's words and support, the update's buffers, and the call's budget, none of which belongs with another"
+    reason = "the table, basis, pair set, and index the criterion reads, the lead's words and support, the buffers of one element's pairs, and the spend, none of which belongs with another"
 )]
-fn b_criterion_indexed<const N: usize, F: Field, M: Format, D: Module>(
+fn b_criterion_indexed<const N: usize, F: Field, M: Format, D: Module, S: Spend>(
     format: &M,
     table: &Table<M>,
     basis: &Basis<F, D>,
@@ -1252,18 +1645,18 @@ fn b_criterion_indexed<const N: usize, F: Field, M: Format, D: Module>(
     index: &Bitmap,
     lead_words: &[M::Word],
     lead_support: u128,
-    new: &mut NewPairs<M::Word>,
-    budget: &mut Budget,
+    scratch: &mut Scratch<M::Word>,
+    spend: &mut S,
 ) -> Result<(), Stop> {
-    let NewPairs {
+    let Scratch {
         buffer, dropped, ..
-    } = new;
+    } = scratch;
     index.holding(
         lead_support,
         pairs.pairs.len(),
         buffer,
         TESTED,
-        budget,
+        spend,
         Site::Update,
         |k| {
             if drops::<N, _, _, _>(format, table, basis, pairs, lead_words, k) {
@@ -1273,13 +1666,8 @@ fn b_criterion_indexed<const N: usize, F: Field, M: Format, D: Module>(
     )
 }
 
-// plain-zero-pairs-time.1 cited-checked: roune-2012 §D.1 -- where in(c) divides lcm(in(a), in(b)), (a, b) is eliminated right away if each of lcm(a, c) and lcm(b, c) differs from lcm(a, b) or its pair is eliminated, the relatively prime criterion's pairs among them, with no possibility of a circular argument
-// plain-zero-pairs-time.3 design-checked -- the settled pairs drop over every field, not over GF(2) alone, where most of the gain lies (log 0164-1, 0164-2)
 /// Whether `B_t` drops the pair at place k, for a format of N words: the
-/// pair is live, the lead `lead_words` divides its lcm, and each of the
-/// pairs (i, t) and (j, t) has an lcm that differs from the pair's or
-/// leading monomials that are coprime. Both lcms divide the pair's, so
-/// they differ from it exactly where their degree is smaller.
+/// pair is live, and `drops_pair` drops it.
 #[inline(always)]
 fn drops<const N: usize, F: Field, M: Format, D: Module>(
     format: &M,
@@ -1293,72 +1681,139 @@ fn drops<const N: usize, F: Field, M: Format, D: Module>(
         return false;
     }
     let p = pairs.pairs[k];
-    if !format.divides_n::<N>(lead_words, pairs.lcm_words(k)) {
+    drops_pair::<N, _, _, _>(
+        format,
+        table,
+        basis,
+        lead_words,
+        pairs.lcm_words(k),
+        p.degree,
+        p.i,
+        p.j,
+    )
+}
+
+// plain-zero-pairs-time.1 cited-checked: roune-2012 §D.1 -- where in(c) divides lcm(in(a), in(b)), (a, b) is eliminated right away if each of lcm(a, c) and lcm(b, c) differs from lcm(a, b) or its pair is eliminated, the relatively prime criterion's pairs among them, with no possibility of a circular argument
+// plain-zero-pairs-time.3 design-checked -- the settled pairs drop over every field, not over GF(2) alone, where most of the gain lies (log 0164-1, 0164-2)
+// gf2-pair-update-threads.19 design-checked -- the test of a live pair is drops_pair, which takes an lcm's words, its degree, and its two elements, and which the B criterion over an enter's kept pairs calls too, not a test of its own for the kept pairs (log 0194-2)
+/// Whether `B_t` drops a pair (i, j) whose lcm has the words `lcm` and the
+/// degree `degree`, for a format of N words: the lead `lead_words` divides
+/// the lcm, and each of the pairs (i, t) and (j, t) has an lcm that
+/// differs from the pair's or leading monomials that are coprime. Both
+/// lcms divide the pair's, so they differ from it exactly where their
+/// degree is smaller.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the format, table, and basis the test reads, the lead's words, and the pair's lcm words, degree, and two elements, none of which belongs with another"
+)]
+#[inline(always)]
+fn drops_pair<const N: usize, F: Field, M: Format, D: Module>(
+    format: &M,
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    lead_words: &[M::Word],
+    lcm: &[M::Word],
+    degree: u32,
+    i: ElementId,
+    j: ElementId,
+) -> bool {
+    if !format.divides_n::<N>(lead_words, lcm) {
         return false;
     }
-    let (li, lj) = (
-        table.monomial(basis.lead(p.i)),
-        table.monomial(basis.lead(p.j)),
-    );
+    let (li, lj) = (table.monomial(basis.lead(i)), table.monomial(basis.lead(j)));
     // plain-zero-pairs-time.2 design-checked -- a pair of lcm equal to the pair's counts as settled where the product criterion drops it alone, not where the update's criteria M and F drop it or where it was reduced, roune-2012 §D.1's whole rule, which needs each pair's fate recorded and an order among the pairs of one lcm (log 0164-1, 0164-2)
     let settled = |l: &[M::Word]| {
-        format.lcm_degree_n::<N>(l, lead_words) != p.degree || format.coprime_n::<N>(l, lead_words)
+        format.lcm_degree_n::<N>(l, lead_words) != degree || format.coprime_n::<N>(l, lead_words)
     };
     settled(li) && settled(lj)
 }
 
 // pair-index-upkeep-time.6 practice-checked: bitmap index -- where the pair set indexes, the members an element makes redundant are found by G_min's index, the live members whose supports hold the lead's, tested by division, and handed to the basis's push and to the tombstones, not push_min_known's scan of every member through the table, nor a scan of the arrays for the members the basis marked redundant (log 0171-1, 0171-2)
-/// The members of `G_min` the lead `lead_words`, of support `lead_support`,
-/// makes redundant, for a format of N words (`per_words`): the live members
-/// whose leading monomials the lead divides, their places in `new.leaving`
-/// and their ids in `new.left`, in `G_min`'s order. They are among the
-/// places `G_min`'s index names as holding every bit of the lead's support,
-/// each tested live and then by division. Spent at `Site::Update` as
+// gf2-pair-update-threads.20 design-checked -- in an enter that batches, the entry finds the members an element makes redundant in G_min's arrays, by the index where the set indexes and by the masks elsewhere, and hands them to Basis::push_min_leaving, not Basis::push_min_known's own scan where the set does not index, as the update enters, whose finding names no place in the arrays that the batch's tombstones need (not measured)
+/// The members of `G_min` the lead `lead_words`, of mask `lead_mask`,
+/// makes redundant, for a format of N words (`per_words`), among the
+/// members of its arrays that `live` names: the live members whose leading
+/// monomials the lead divides, their places in `min.leaving` and their ids
+/// in `min.left`, in `G_min`'s order. Where the pair set indexes,
+/// `lead_support` the lead's support, they are among the places `G_min`'s
+/// index names as holding every bit of it, each tested live and then by
+/// division, the index's chunks in `buffer`, spent at `Site::Update` as
 /// `Bitmap::holding` spends, 1 + w units a place it visits
-/// (pair-index-upkeep-time.7); a stop where the budget's check stops the
-/// call.
+/// (pair-index-upkeep-time.7). Elsewhere every member is tested by its mask
+/// and then its words, a unit a member and its words a member whose mask
+/// passes, spent at `Site::Update` `RUN` members at a time. A stop where the
+/// budget's check stops the call.
 // pair-index-upkeep-time.7 design-checked -- a vacated place spends a unit, and where the set indexes 2 · PROBE units and a unit per set of the index besides, its elements' supports read and its bits cleared, as a place of the index's rebuild spends, RUN places at a time at the update's and the selection's site; the search for the members that leave spends as Bitmap::holding spends, 1 + w units a place it visits, and a member entombed a unit per set of the index; not the vacated places unspent, which a selection of a large piece or an update whose B criterion drops many pairs vacates by the thousand between two checks (log 0171-2)
 #[allow(
-    clippy::expect_used,
-    reason = "the update finds the leaving members where the pair set indexes, and its arrays' check before rebuilds G_min's index wherever it stands missing there"
+    clippy::too_many_arguments,
+    reason = "the format, G_min's arrays and the members read, the buffer of the index's chunks, the lead's words, mask, and support, and the call's budget, none of which belongs with another"
 )]
-fn leaving<const N: usize, M: Format>(
+fn leaving<const N: usize, M: Format, L: Live>(
     format: &M,
-    new: &mut NewPairs<M::Word>,
+    min: &mut MinArrays<M::Word>,
+    live: &L,
+    buffer: &mut Vec<u64>,
     lead_words: &[M::Word],
-    lead_support: u128,
+    lead_mask: u32,
+    lead_support: Option<u128>,
     budget: &mut Budget,
 ) -> Result<(), Stop> {
     let w = format.words();
-    let NewPairs {
+    let MinArrays {
         min_ids,
+        min_masks,
         min_words,
         min_index,
         min_dead,
-        buffer,
         leaving,
         left,
         ..
-    } = new;
+    } = min;
     leaving.clear();
     left.clear();
-    let index = min_index
-        .as_ref()
-        .expect("G_min's index stands where the pair set indexes");
-    index.holding(
-        lead_support,
-        min_ids.len(),
-        buffer,
-        1 + w,
-        budget,
-        Site::Update,
-        |k| {
-            if !min_dead[k] && format.divides_n::<N>(lead_words, &min_words[k * w..(k + 1) * w]) {
+    let leaves = |k: usize| {
+        !min_dead[k]
+            && live.live(k)
+            && format.divides_n::<N>(lead_words, &min_words[k * w..(k + 1) * w])
+    };
+    debug_assert!(
+        lead_support.is_none() || min_index.is_some(),
+        "G_min's index stands where the pair set indexes"
+    );
+    if let (Some(support), Some(index)) = (lead_support, min_index.as_ref()) {
+        return index.holding(
+            support,
+            min_ids.len(),
+            buffer,
+            1 + w,
+            budget,
+            Site::Update,
+            |k| {
+                if leaves(k) {
+                    leaving.push(k);
+                    left.push(min_ids[k]);
+                }
+            },
+        );
+    }
+    for start in (0..min_ids.len()).step_by(RUN) {
+        let end = (start + RUN).min(min_ids.len());
+        let mut passed = 0;
+        for k in start..end {
+            // The lead divides the member's leading monomial only where its
+            // mask lies in the member's.
+            if lead_mask & !min_masks[k] != 0 {
+                continue;
+            }
+            passed += 1;
+            if leaves(k) {
                 leaving.push(k);
                 left.push(min_ids[k]);
             }
-        },
-    )
+        }
+        budget.spend(end - start + passed * w, Site::Update)?;
+    }
+    Ok(())
 }
 
 /// What the search for a divided element's pair found (`last_divisor`).
@@ -1372,32 +1827,35 @@ enum Divisor {
 }
 
 // gf2-chain-criteria-time.2 design-checked -- a divided element's divisor is searched before any pair of P1 is formed, from the last member of G_min's order, among the members the index names where the set indexes (Bitmap::meeting_last), and the search stops at the first divisor, not each member tested for division as P1 is formed with no pair formed after the first divisor, where the divisors stand late in G_min's order, among the members that joined last, so that most of P1 was formed before its divisor (log 0170-1, 0170-2)
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
 /// The search for a divided element's pair, for a format of N words
-/// (`per_words`): `Unit` where `G_min` is one member of mask 0, the
-/// constant; else the place in `G_min`'s arrays of the last member whose
-/// leading monomial divides the lead `lead_words`, None where none does.
-/// A member of mask 0 is no member the search returns. Where the pair set
-/// indexes, `lead_support` the lead's support, the members are those
-/// `G_min`'s index names as sharing a bit with it, each tested by its
-/// support and then its words; elsewhere every member from the last, by its
-/// mask and then its words. A stop where the budget's check stops the
+/// (`per_words`), among the members of `G_min`'s arrays `min` that `live`
+/// names: `Unit` where the arrays hold one member of mask 0, the constant;
+/// else the place in the arrays of the last member whose leading monomial
+/// divides the lead `lead_words`, None where none does. A member of mask
+/// 0 is no member the search returns. Where the pair set indexes,
+/// `lead_support` the lead's support, the members are those `G_min`'s
+/// index names as sharing a bit with it, each tested by its support and
+/// then its words; elsewhere every member from the last, by its mask and
+/// then its words. Spent on `spend`; a stop where the spend stops the
 /// call.
-fn last_divisor<const N: usize, M: Format>(
+fn last_divisor<const N: usize, M: Format, L: Live, S: Spend>(
     format: &M,
-    new: &NewPairs<M::Word>,
+    min: &MinArrays<M::Word>,
+    live: &L,
     lead_words: &[M::Word],
     lead_mask: u32,
     lead_support: Option<u128>,
-    budget: &mut Budget,
+    spend: &mut S,
 ) -> Result<Option<Divisor>, Stop> {
     let w = format.words();
-    let NewPairs {
+    let MinArrays {
         min_masks,
         min_words,
         min_index,
         min_supports,
         ..
-    } = new;
+    } = min;
     if let [0] = min_masks[..] {
         return Ok(Some(Divisor::Unit));
     }
@@ -1408,8 +1866,8 @@ fn last_divisor<const N: usize, M: Format>(
     );
     // gf2-chain-criteria-time.9 design-checked -- the search for a divided element's divisor spends a unit per word of each index set it reads and a unit and the words per member it tests, or a unit a member and the words per member whose mask passes, and the criteria M and F a unit a pair, a unit a bit of the walk of the masks of two variables, and a unit and the words per pair of the kept list's rest tested, each as it goes, not a unit and the words per pair of the whole kept list (call-stop-latency.50), as most pairs test no kept pair's words (log 0170-2)
     if let (Some(support), Some(index)) = (lead_support, min_index.as_ref()) {
-        let found = index.meeting_last(support, 1 + w, budget, Site::Update, |k| {
-            min_supports[k] & !support == 0 && divides(k)
+        let found = index.meeting_last(support, 1 + w, spend, Site::Update, |k| {
+            live.live(k) && min_supports[k] & !support == 0 && divides(k)
         })?;
         return Ok(found.map(Divisor::Member));
     }
@@ -1419,14 +1877,14 @@ fn last_divisor<const N: usize, M: Format>(
         let mut passed = 0;
         let found = (start..end).rev().find(|&k| {
             let mask = min_masks[k];
-            if mask == 0 || mask & !lead_mask != 0 {
+            if mask == 0 || mask & !lead_mask != 0 || !live.live(k) {
                 return false;
             }
             passed += 1;
             divides(k)
         });
         let visited = found.map_or(end - start, |k| end - k);
-        budget.spend(visited + passed * w, Site::Update)?;
+        spend.spend(visited + passed * w, Site::Update)?;
         if let Some(k) = found {
             return Ok(Some(Divisor::Member(k)));
         }
@@ -1435,37 +1893,38 @@ fn last_divisor<const N: usize, M: Format>(
     Ok(None)
 }
 
-/// A divided element's P1 and kept pairs (gf2-chain-criteria-time.1): the
-/// one pair with the member at place k of `G_min`'s arrays, whose leading
-/// monomial divides the lead `lead_words`, of mask `lead_mask`, degree
-/// `lead_degree`, and where the pair set indexes support `lead_support`.
-/// The pair's lcm is the lead. lm(g) | lm(h) makes lcm(g, h) = lm(h) divide
-/// every lcm(i, h) (eder-2012 §2.4, Lemma 2.4.1), so M drops every pair of
-/// P1 of a larger lcm, and of the pairs of lcm lm(h), those of the members
-/// that divide it, F keeps the last in `G_min`'s order, the one
-/// `last_divisor` finds.
+/// A divided element's P1 and kept pairs (gf2-chain-criteria-time.1), in
+/// `scratch`: the one pair with the member at place k of `G_min`'s arrays
+/// `min`, whose leading monomial divides the lead `lead_words`, of mask
+/// `lead_mask`, degree `lead_degree`, and where the pair set indexes
+/// support `lead_support`. The pair's lcm is the lead. lm(g) | lm(h) makes
+/// lcm(g, h) = lm(h) divide every lcm(i, h) (eder-2012 §2.4, Lemma 2.4.1),
+/// so M drops every pair of P1 of a larger lcm, and of the pairs of lcm
+/// lm(h), those of the members that divide it, F keeps the last in
+/// `G_min`'s order, the one `last_divisor` finds.
 fn one_pair<W: Copy>(
-    new: &mut NewPairs<W>,
+    min: &MinArrays<W>,
+    scratch: &mut Scratch<W>,
     k: usize,
     lead_words: &[W],
     lead_mask: u32,
     lead_support: Option<u128>,
     lead_degree: u32,
 ) {
-    debug_assert!(k < new.min_ids.len(), "member {k} of G_min");
+    debug_assert!(k < min.min_ids.len(), "member {k} of G_min");
     debug_assert_eq!(
-        new.min_masks[k] & !lead_mask,
+        min.min_masks[k] & !lead_mask,
         0,
         "a divisor's mask lies in its multiple's"
     );
-    new.words.clear();
-    new.words.extend_from_slice(lead_words);
-    new.elements.clear();
-    new.elements.push(new.min_ids[k]);
-    new.supports.clear();
-    new.supports.extend(lead_support);
-    new.kept.clear();
-    new.kept.push((0, lead_mask, lead_degree));
+    scratch.words.clear();
+    scratch.words.extend_from_slice(lead_words);
+    scratch.elements.clear();
+    scratch.elements.push(min.min_ids[k]);
+    scratch.supports.clear();
+    scratch.supports.extend(lead_support);
+    scratch.kept.clear();
+    scratch.kept.push((0, lead_mask, lead_degree));
 }
 
 // gf2-pair-update-time.3 tuned-checked -- an update finds the kept colons of one variable first where the update before visited more than 128 members of P1, not at every update whose keys hold colons, which took more instructions on sr's calls, whose P1 is small and thinned by no such colon, nor past 16, 32, 64, or 256 members (log 0180-1)
@@ -1475,19 +1934,18 @@ const FIRST_LEAST: usize = 128;
 
 /// Whether an update finds the kept colons of one variable before it
 /// forms the new pairs (gf2-pair-update-time.1), where the update before
-/// visited `visited` members of P1: past `FIRST_LEAST`, or in the test
-/// profile what `COLONS_FIRST` holds where Some.
-fn finds_first(visited: usize) -> bool {
-    let first = visited > FIRST_LEAST;
-    #[cfg(test)]
-    let first = COLONS_FIRST.get().unwrap_or(first);
-    first
+/// visited `visited` members of P1: past `FIRST_LEAST`, or what `forced`
+/// holds where Some, the test profile's `COLONS_FIRST` (`Choices`).
+fn finds_first(visited: usize, forced: Option<bool>) -> bool {
+    forced.unwrap_or(visited > FIRST_LEAST)
 }
 
-/// The new pairs with `G_min` for a format of N words (`per_words`): the
-/// coprime ones P0 are dropped, and the others, P1, get their lcms,
-/// elements, and (degree, place, mask) in `new`, read off `G_min`'s arrays
-/// in its order (pair-update-rest-time.4). An lcm's degree may pass the
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
+/// The new pairs with `G_min` for a format of N words (`per_words`), with
+/// the members of its arrays `min` that `live` names: the coprime ones P0
+/// are dropped, and the others, P1, get their lcms, elements, and (degree,
+/// place, mask) in `scratch`, read off the arrays in `G_min`'s order
+/// (pair-update-rest-time.4). An lcm's degree may pass the
 /// format's degree bound (gf2-monomial-time.3). Where the pair set indexes,
 /// `lead_support` the lead's support, the members are those `G_min`'s index
 /// names as sharing a bit with it (gf2-update-rest-time.7), in its order,
@@ -1496,7 +1954,8 @@ fn finds_first(visited: usize) -> bool {
 /// formed (gf2-pair-update-time.4).
 ///
 /// Where the keys `keys` hold colons (`Keys::colons`) and the update before
-/// visited more than `FIRST_LEAST` members of P1, the update first finds the
+/// visited more than `FIRST_LEAST` members of P1, or as `colons_first`
+/// holds where Some (`finds_first`), the update first finds the
 /// kept colons of one variable outside the lead's key: the bits of the
 /// members' colons of one bit whose lcm with the lead has the lead's degree
 /// `lead_degree` plus one, which `criteria` would keep in `ones`. It forms
@@ -1505,47 +1964,53 @@ fn finds_first(visited: usize) -> bool {
 /// indexes, the index leaves those members out by their sets, and the
 /// members of a colon of one bit stay (.2, .5).
 ///
-/// Spent at `Site::Update` as the members are visited, `RUN` at a time or
-/// as the index spends (`Bitmap::meeting`, `Bitmap::meeting_less`). Where
+/// Spent on `spend` at `Site::Update` as the members are visited, `RUN` at
+/// a time or as the index spends (`Bitmap::meeting`, `Bitmap::meeting_less`). Where
 /// the set indexes, a member the forming visits spends its slowest case, a
 /// unit and its words read and a new pair of P1 formed, `PROBE` units and
 /// its lcm's words; where the kept colons are found first, a member the pass
 /// that finds them visits a unit and its words (gf2-pair-update-time.7).
 /// Elsewhere a member the pass gathers spends a unit and its words read and
 /// its lcm's degree, its words again, and a pair formed from the buffer
-/// `PROBE` units and its lcm's words. A stop where the budget's check stops
-/// the call.
+/// `PROBE` units and its lcm's words. A stop where the spend stops the
+/// call.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the format, the update's buffers, the lead's words, mask, support, and degree, the criteria's keys, and the call's budget, none of which belongs with another"
+    reason = "the format, G_min's arrays and the members read, the buffers of one element's pairs, the lead's words, mask, support, and degree, the criteria's keys, the test profile's choice, and the spend, none of which belongs with another"
 )]
-fn new_pairs<const N: usize, M: Format>(
+fn new_pairs<const N: usize, M: Format, L: Live, S: Spend>(
     format: &M,
-    new: &mut NewPairs<M::Word>,
+    min: &MinArrays<M::Word>,
+    live: &L,
+    scratch: &mut Scratch<M::Word>,
     lead_words: &[M::Word],
     lead_mask: u32,
     lead_support: Option<u128>,
     keys: Keys,
     lead_degree: u32,
-    budget: &mut Budget,
+    colons_first: Option<bool>,
+    spend: &mut S,
 ) -> Result<(), Stop> {
     let w = format.words();
-    let NewPairs {
-        words,
-        elements,
-        order,
-        supports,
+    let MinArrays {
         min_ids,
         min_masks,
         min_words,
         min_index,
         min_supports,
+        ..
+    } = min;
+    let Scratch {
+        words,
+        elements,
+        order,
+        supports,
         buffer,
         members,
         singles,
         visited,
         ..
-    } = new;
+    } = scratch;
     words.clear();
     elements.clear();
     order.clear();
@@ -1578,7 +2043,7 @@ fn new_pairs<const N: usize, M: Format>(
         "G_min's index stands where the pair set indexes"
     );
     // gf2-pair-update-time.1 design-checked -- the update finds the kept colons of one variable outside the lead's key first, the bits of the colons of one bit whose lcm with the lead has the lead's degree plus one, and forms no pair of P1 whose colon holds one of them and another bit, which M drops for that colon, not every pair of P1 formed, sorted by degree, and dropped by `ones` in `criteria` (gf2-chain-criteria-time.4), nor the lcm words formed for the kept pairs alone with every pair of P1 sorted and tested (gf2-chain-criteria-time.7), where such a colon drops most of P1 on sat, hfe, and mqbool (log 0180-1)
-    let first = keys.colons() && finds_first(*visited);
+    let first = keys.colons() && finds_first(*visited, colons_first);
     let mut ones = 0;
     let mut seen = 0;
     singles.clear();
@@ -1587,7 +2052,10 @@ fn new_pairs<const N: usize, M: Format>(
         if first {
             // gf2-pair-update-time.5 design-checked -- the pass keeps every member whose colon is one bit for the forming and tests the lcm's degree only for a bit not yet among the kept colons, not only the members of a kept colon kept, each one-bit colon's degree tested, which took sat-r60-256-s1-p2 more instructions (log 0180-1)
             // gf2-pair-update-time.7 design-checked -- the pass that finds the kept colons spends a unit and the member's words a member it visits, as the index spends, its slowest case the lcm's degree read, not left unspent beside the forming's units, which a set of thousands of members would take past a check's interval (not measured)
-            index.meeting(support, 1 + w, budget, Site::Update, |k| {
+            index.meeting(support, 1 + w, spend, Site::Update, |k| {
+                if !live.live(k) {
+                    return;
+                }
                 seen += 1;
                 let colon = min_supports[k] & !support;
                 if one_bit(colon) {
@@ -1605,6 +2073,9 @@ fn new_pairs<const N: usize, M: Format>(
         for start in (0..min_ids.len()).step_by(RUN) {
             let end = (start + RUN).min(min_ids.len());
             for (k, &mask_i) in (start..end).zip(&min_masks[start..end]) {
+                if !live.live(k) {
+                    continue;
+                }
                 let li = member(k);
                 // divisibility-time.1 design-checked -- a new pair whose leading monomials are coprime gets no lcm, and no other new pair is tested against it, not P0's lcms formed and tested against every pair of P1 (log 0043-1)
                 // lm(g_i)·lm(h) divides lcm(lm(g_j), lm(h)) exactly where lm(g_i)
@@ -1624,7 +2095,7 @@ fn new_pairs<const N: usize, M: Format>(
                     }
                 }
             }
-            budget.spend((end - start) * gathered, Site::Update)?;
+            spend.spend((end - start) * gathered, Site::Update)?;
         }
     }
     // The new pair of the member at place k, P0's left out where `tested`.
@@ -1679,10 +2150,12 @@ fn new_pairs<const N: usize, M: Format>(
             singles,
             buffer,
             per,
-            budget,
+            spend,
             Site::Update,
             |k| {
-                form(k, folded);
+                if live.live(k) {
+                    form(k, folded);
+                }
             },
         )?;
         *visited = if first { seen } else { elements.len() };
@@ -1691,7 +2164,7 @@ fn new_pairs<const N: usize, M: Format>(
             for &k in chunk {
                 form(k as usize, false);
             }
-            budget.spend(chunk.len() * formed, Site::Update)?;
+            spend.spend(chunk.len() * formed, Site::Update)?;
         }
         *visited = members.len();
     }
@@ -1733,13 +2206,15 @@ impl Keys {
 // gf2-chain-criteria-time.10 design-checked -- where the set indexes on 32 variables or fewer, which the test profile alone forces, a pair's key is its lcm's support, as gf2-update-rest-time.9 tests a kept pair where the set indexes, not its divisor mask (not measured)
 /// The keys of an update's criteria M and F on `format`, whose lead has the
 /// mask `lead_mask` and, where the pair set indexes, the support
-/// `lead_support`, and the lead's key. In the test profile `COLON_MASKS`
-/// false takes `Keys::Folded` at every count of variables.
-fn keys<M: Format>(format: &M, lead_mask: u32, lead_support: Option<u128>) -> (Keys, u128) {
-    #[cfg(not(test))]
-    let colons = true;
-    #[cfg(test)]
-    let colons = COLON_MASKS.get();
+/// `lead_support`, and the lead's key. `colons` false, the test profile's
+/// `COLON_MASKS` (`Choices`), takes `Keys::Folded` at every count of
+/// variables.
+fn keys<M: Format>(
+    format: &M,
+    lead_mask: u32,
+    lead_support: Option<u128>,
+    colons: bool,
+) -> (Keys, u128) {
     let n = format.variables();
     match lead_support {
         Some(support) if colons && n <= SUPPORT_BITS => (Keys::Supports, support),
@@ -1773,14 +2248,15 @@ fn two_of(x: u128) -> (u32, u32) {
 // order-family.11 design-checked -- the Gebauer–Möller criteria of update run as they are, whatever the sugar of the pairs they drop, the sloppy variant, not the fussy variant, in which a pair goes only where the pairs that replace it have no larger sugar (not measured)
 // divisibility-time.3 design-checked -- M and F run over P1 by increasing lcm degree, ties in G_min's order, each pair against the pairs kept so far, not each pair against the rest of P1 and the kept pairs in G_min's order (log 0043-1)
 // gf2-chain-criteria-time.4 design-checked -- the criteria M and F keep the kept pairs whose colon lcm(i, h)/lm(h) is one variable outside the lead's key in a mask, and those whose colon is two such variables or the square of one in a mask per key bit, each with its index in the kept list, and scan the other kept pairs alone, where each bit of a key stands for one variable, not every kept pair scanned (pair-update-rest-time.5), where a kept colon of one variable is the first divisor of most pairs a kept pair drops, nor session 0160-1's hash set of the kept colons with every proper divisor of a colon looked up, whose lookups at random places took more time than its instructions spared (log 0170-1, 0170-2)
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
 /// The criteria M and F for a format of N words (`per_words`), over P1 by
-/// increasing degree, `new.sorted`: a pair of P1 stays, in P2, where no
+/// increasing degree, `scratch.sorted`: a pair of P1 stays, in P2, where no
 /// pair of the rest of P1 or of P2 has an lcm that divides its lcm,
 /// whatever the sugars. By increasing degree, a pair goes where a kept
 /// pair's lcm divides its own: a proper divisor has a smaller degree and
 /// came before. Where the two degrees are equal, so are the lcms, and the
 /// pair takes the kept pair's place: of each lcm the last pair in `G_min`'s
-/// order stays. P2 is `new.kept`, by increasing place. A pair's key is
+/// order stays. P2 is `scratch.kept`, by increasing place. A pair's key is
 /// `keys`'s, the lead's `lead_key`, and the lead's degree `lead_degree`.
 ///
 /// Where a key's bit stands for one variable (`Keys::colons`), the pair
@@ -1788,10 +2264,10 @@ fn two_of(x: u128) -> (u32, u32) {
 /// has the bits C, its key's outside the lead's, each naming a variable
 /// that divides c, at most as many of a variable as its exponent in c
 /// (`Format::mask`). A kept pair whose colon has degree 1 and one bit in C,
-/// a variable x, stands in `new.ones`; one whose colon has degree 2 and
-/// two bits a and b in C, x·y or x², stands in `new.twos` at a and
+/// a variable x, stands in `scratch.ones`; one whose colon has degree 2
+/// and two bits a and b in C, x·y or x², stands in `scratch.twos` at a and
 /// at b, each holding the other's bit; every other kept pair stands in
-/// `new.listed`. A pair goes where its C meets `ones`, else where a bit of
+/// `scratch.listed`. A pair goes where its C meets `ones`, else where a bit of
 /// its C has a `twos` entry that meets its C, else where a kept pair of
 /// `listed` whose key lies in its key has an lcm that divides its own.
 /// Each test is exact: a kept colon in `ones` or `twos` divides c exactly
@@ -1801,21 +2277,21 @@ fn two_of(x: u128) -> (u32, u32) {
 /// one kept pair of its own lcm, and where it meets one it meets no proper
 /// divisor. Elsewhere every kept pair stands in `listed`.
 ///
-/// The pairs of P1 spend at `Site::Update` `TESTERS` at a time: a unit a
-/// pair, a unit a bit the walk of `twos` visits, and a unit and the lcm's
-/// words per pair of `listed` tested (gf2-chain-criteria-time.9); P2's
-/// sort by place as `sort_runs` spends. A stop where the budget's check
-/// stops the call.
-fn criteria<const N: usize, M: Format>(
+/// The pairs of P1 spend on `spend` at `Site::Update` `TESTERS` at a time:
+/// a unit a pair, a unit a bit the walk of `twos` visits, and a unit and
+/// the lcm's words per pair of `listed` tested (gf2-chain-criteria-time.9);
+/// P2's sort by place as `sort_runs` spends. A stop where the spend stops
+/// the call.
+fn criteria<const N: usize, M: Format, S: Spend>(
     format: &M,
-    new: &mut NewPairs<M::Word>,
+    scratch: &mut Scratch<M::Word>,
     keys: Keys,
     lead_key: u128,
     lead_degree: u32,
-    budget: &mut Budget,
+    spend: &mut S,
 ) -> Result<(), Stop> {
     let w = format.words();
-    let NewPairs {
+    let Scratch {
         words,
         sorted,
         supports,
@@ -1828,7 +2304,7 @@ fn criteria<const N: usize, M: Format>(
         two_at,
         listed,
         ..
-    } = new;
+    } = scratch;
     kept.clear();
     kept_keys.clear();
     two_at.clear();
@@ -1923,26 +2399,27 @@ fn criteria<const N: usize, M: Format>(
             }
         }
         // gf2-chain-criteria-time.9 design-checked -- the search for a divided element's divisor spends a unit per word of each index set it reads and a unit and the words per member it tests, or a unit a member and the words per member whose mask passes, and the criteria M and F a unit a pair, a unit a bit of the walk of the masks of two variables, and a unit and the words per pair of the kept list's rest tested, each as it goes, not a unit and the words per pair of the whole kept list (call-stop-latency.50), as most pairs test no kept pair's words (log 0170-2)
-        budget.spend(units, Site::Update)?;
+        spend.spend(units, Site::Update)?;
     }
-    sort_runs(kept, |a, b| a.0.cmp(&b.0), budget, Site::Update)
+    sort_runs(kept, |a, b| a.0.cmp(&b.0), spend, Site::Update)
 }
 
 // plain-update-time.5 practice-checked: counting sort -- the new pairs of P1 are ordered by degree by a counting sort, stable in G_min's order, not by a comparison sort on degree, place, and mask, nor on a 64-bit key of degree and place
 // plain-update-time.6 design-checked -- the counting sort runs where the degrees span at most as many values as P1 holds pairs, and a comparison sort past that, not the counting sort at every span, nor a fixed bound on the span (not measured)
+// gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
 /// `order`'s entries, (degree, place, mask) by increasing place, to
 /// `sorted` by increasing degree, ties by place. A counting sort by degree
 /// (`sort::counting`) keeps the places' order within a degree. It runs
 /// where the degrees span at most as many values as `order` holds entries,
 /// so that `counts` is no longer than `order` and one more. Each pass
-/// spends a unit an entry at `Site::Update` after each `RUN` entries, and
-/// a comparison sort as `sort_runs` spends; a stop where the budget's check
-/// stops the call.
+/// spends on `spend` a unit an entry at `Site::Update` after each `RUN`
+/// entries, and a comparison sort as `sort_runs` spends; a stop where the
+/// spend stops the call.
 fn by_degree(
     order: &[(u32, u32, u32)],
     counts: &mut Vec<u32>,
     sorted: &mut Vec<(u32, u32, u32)>,
-    budget: &mut Budget,
+    spend: &mut impl Spend,
 ) -> Result<(), Stop> {
     debug_assert!(
         order.windows(2).all(|e| e[0].1 < e[1].1),
@@ -1957,16 +2434,16 @@ fn by_degree(
         for &(d, _, _) in chunk {
             (lo, hi) = (lo.min(d), hi.max(d));
         }
-        budget.spend(chunk.len(), Site::Update)?;
+        spend.spend(chunk.len(), Site::Update)?;
     }
     let span = (hi - lo) as usize + 1;
     if span > order.len() {
         for chunk in order.chunks(RUN) {
             sorted.extend_from_slice(chunk);
-            budget.spend(chunk.len(), Site::Update)?;
+            spend.spend(chunk.len(), Site::Update)?;
         }
         // The places tell every two entries apart.
-        return sort_runs(sorted, Ord::cmp, budget, Site::Update);
+        return sort_runs(sorted, Ord::cmp, spend, Site::Update);
     }
     counting(
         order,
@@ -1974,9 +2451,1089 @@ fn by_degree(
         span,
         counts,
         sorted,
-        budget,
+        spend,
         Site::Update,
     )
+}
+
+// gf2-pair-update-threads.14 design-checked -- an enter on more than one thread updates as a batch where it holds BATCH_LEAST, 64, elements or more, not every enter of two elements or more, nor 128, 256, or 512, nor 32 or 256 with chunks of 4, each of which ran within the margin of 64 over every field (log 0194-1, 0194-4)
+/// The fewest elements of an enter that updates as a batch on more than one
+/// thread (`batches`).
+pub(crate) const BATCH_LEAST: usize = 64;
+
+// gf2-pair-update-threads.15 design-checked -- a chunk of a batch holds CHUNK, 16, elements, not 4, 8, or 32, each of which ran within the margin of 16 over every field (log 0194-4)
+/// The elements of a batch a job takes at a time (`update_all`).
+pub(crate) const CHUNK: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    // gf2-pair-update-threads.17 design-checked -- in the test profile a thread-local, None by default, sets the fewest elements of an enter that batches and the elements of a chunk, so that test code batches the enters of its small systems, not a parameter of the call nor the constants lowered (not measured)
+    /// The test profile's fewest elements of an enter that batches and
+    /// elements of a chunk on this thread, where Some; None leaves
+    /// `BATCH_LEAST` and `CHUNK`.
+    pub(crate) static ENTER_FORCED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// The fewest elements of an enter that batches and the elements of a
+/// chunk: `BATCH_LEAST` and `CHUNK`, or in the test profile what
+/// `ENTER_FORCED` holds.
+fn enter_bounds() -> (usize, usize) {
+    #[cfg(test)]
+    if let Some(bounds) = ENTER_FORCED.get() {
+        return bounds;
+    }
+    (BATCH_LEAST, CHUNK)
+}
+
+/// Whether an enter of `elements` elements on `threads` threads updates
+/// as a batch (`update_all`): on more than one thread, where the elements
+/// number `BATCH_LEAST` or more, or in the test profile what
+/// `ENTER_FORCED` sets.
+pub(crate) fn batches(threads: usize, elements: usize) -> bool {
+    threads > 1 && elements >= enter_bounds().0
+}
+
+/// What the entry of a batch's element recorded (`update_all`, step 1):
+/// its id, its leading monomial with its mask, its support where the pair
+/// set indexes, and its degree, and the divisor its kept pairs are formed
+/// by, what `last_divisor` found where the update searches (`searches`) and
+/// None elsewhere.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    id: ElementId,
+    lead: MonoId,
+    mask: u32,
+    support: Option<u128>,
+    degree: u32,
+    divisor: Option<Divisor>,
+}
+
+/// A kept pair (i, j) of a batch, j the element that keeps it, with its
+/// lcm's mask and degree, and its lcm's support where the pair set indexes,
+/// 0 elsewhere.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    i: ElementId,
+    j: ElementId,
+    mask: u32,
+    degree: u32,
+    support: u128,
+}
+
+// gf2-pair-update-threads.9 cited-checked: monagan-2009 §2 -- each thread writes its result to a finite circular buffer that is read by the global merge
+/// What a job found for one chunk of a batch's elements, each element's
+/// entries from `…_at[e]` to `…_at[e + 1]`, e its index in the chunk: its
+/// kept pairs and their lcms' words, the format's words each (task 1); the
+/// places of the pairs of the set as the enter found it that its B
+/// criterion drops, increasing (task 1); and the indices among the batch's
+/// kept pairs of those of the elements before it that its B criterion
+/// drops, increasing (task 3).
+struct Out<W> {
+    kept: Vec<Kept>,
+    words: Vec<W>,
+    kept_at: Vec<usize>,
+    old: Vec<usize>,
+    old_at: Vec<usize>,
+    fresh: Vec<usize>,
+    fresh_at: Vec<usize>,
+}
+
+impl<W> Out<W> {
+    fn new() -> Out<W> {
+        Out {
+            kept: Vec::new(),
+            words: Vec::new(),
+            kept_at: Vec::new(),
+            old: Vec::new(),
+            old_at: Vec::new(),
+            fresh: Vec::new(),
+            fresh_at: Vec::new(),
+        }
+    }
+}
+
+/// The buffers of one element's pairs a job of a batch's tasks works in,
+/// and what a helper's part left: the units it counted and how its chunks
+/// ended.
+struct Lane<W> {
+    scratch: Scratch<W>,
+    units: Spent,
+    ended: Result<(), Stop>,
+}
+
+impl<W> Lane<W> {
+    fn new() -> Lane<W> {
+        Lane {
+            scratch: Scratch::new(),
+            units: Spent::default(),
+            ended: Ok(()),
+        }
+    }
+}
+
+/// The place in the pair set of a batch's kept pair that stands in no
+/// place: not pushed, or vacated.
+const UNPLACED: usize = usize::MAX;
+
+/// The buffers of a batch of updates (`update_all`), kept by the run from
+/// one batch to the next.
+pub(crate) struct Batch<W> {
+    // gf2-pair-update-threads.8 design-checked -- each job forms its pairs in a lane of its own, each thread its own buffer (monagan-2015 §2.2, monagan-2009 §2.4), the lanes kept by the run from enter to enter, not lanes made at each enter that batches (not measured)
+    /// Per job of a task, its lane: job 0's, the calling thread's, first.
+    lanes: Vec<Lane<W>>,
+    /// Per element of the enter, what its entry recorded (step 1).
+    steps: Vec<Step>,
+    /// Per place in `G_min`'s arrays, the ids of the first and the last
+    /// element of the enter whose `G_min` holds its member, the last
+    /// `u32::MAX` while the member stays, and an empty range at a tombstone
+    /// of the arrays before the enter (`For`).
+    from: Vec<u32>,
+    until: Vec<u32>,
+    /// The places in `G_min`'s arrays of the members the enter's elements
+    /// made redundant.
+    tombs: Vec<usize>,
+    /// Per chunk of the enter's elements, what its job found.
+    outs: Vec<Out<W>>,
+    /// The enter's kept pairs, in the enter's order, and their lcms' words,
+    /// the format's words each.
+    kept: Vec<Kept>,
+    words: Vec<W>,
+    /// Per element of the enter, the index in `kept` of its first kept
+    /// pair, and `kept`'s length last.
+    starts: Vec<usize>,
+    /// Where the pair set indexes, the index over `kept` by their lcms'
+    /// supports.
+    index: Option<Bitmap>,
+    /// Where it does not, the complements of their lcms' masks.
+    excluded: Vec<u32>,
+    /// Per kept pair, its place in the pair set, `UNPLACED` while it stands
+    /// in none.
+    placed: Vec<usize>,
+    /// Per place the pair set held as the enter began, whether step 5
+    /// vacated its pair.
+    vacated: Vec<bool>,
+    /// An element's drops in step 5: the places of the set as the enter
+    /// began, those of the kept pairs, and both merged.
+    olds: Vec<usize>,
+    fresh: Vec<usize>,
+    drops: Vec<usize>,
+    // gf2-pair-update-threads.11 design-checked -- job 0 spends on the call's budget, each helper counts its units, which the call's thread spends after the task, and the call's thread, its chunks done, waits for the helpers while it ticks its budget, a stop raising the abort flag, which a helper reads at each spend, not each job on a budget of its own, nor the crew's wait, which checks nothing (not measured)
+    /// Whether a task's helpers leave their chunks: raised at a stop of the
+    /// calling thread.
+    abort: Flag,
+}
+
+impl<W> Batch<W> {
+    pub(crate) fn new() -> Batch<W> {
+        Batch {
+            lanes: Vec::new(),
+            steps: Vec::new(),
+            from: Vec::new(),
+            until: Vec::new(),
+            tombs: Vec::new(),
+            outs: Vec::new(),
+            kept: Vec::new(),
+            words: Vec::new(),
+            starts: Vec::new(),
+            index: None,
+            excluded: Vec::new(),
+            placed: Vec::new(),
+            vacated: Vec::new(),
+            olds: Vec::new(),
+            fresh: Vec::new(),
+            drops: Vec::new(),
+            abort: Flag(AtomicBool::new(false)),
+        }
+    }
+
+    /// Gives back the buffers' memory. The next batch makes them again.
+    pub(crate) fn release(&mut self) {
+        *self = Batch::new();
+    }
+}
+
+// gf2-pair-update-threads.5 design-checked -- within an enter G_min's arrays keep every member that leaves as a tombstone with its index bits, each place records the first and the last element it is a member for, and a job forms t's pairs from the members for t, the arrays settled by the update's rule after the enter, not a copy of G_min's arrays per element, which holds G_min's size times the enter's elements, nor the arrays rebuilt within the enter as the update rebuilds them, which moves the places the jobs read (not measured)
+/// The places of `G_min`'s arrays whose members are members of `G_min` for
+/// element t of a batch: those whose range from `from` to `until`, the ids
+/// of the first and the last element of the enter they are members for,
+/// holds t's id.
+struct For<'a> {
+    t: u32,
+    from: &'a [u32],
+    until: &'a [u32],
+}
+
+impl Live for For<'_> {
+    #[inline]
+    fn live(&self, k: usize) -> bool {
+        self.from[k] <= self.t && self.t <= self.until[k]
+    }
+}
+
+// gf2-pair-update-threads.1 design-checked -- on more than one thread an enter's updates run as a batch, the entries on the call's thread, each element's kept pairs and B criterion over the crew, and the drops and pushes applied in the enter's order, as the criteria do not depend on the pairs' succession (gebauer-1988 §1, eder-2012 §2.4), not each update's B criterion and new pairs spread over the crew on its own, nor the updates one at a time on the call's thread (log 0194-1, 0194-4)
+/// Enters `elements`, each monic and nonzero, in their order, into the
+/// basis and updates the pair set as `update` does one element at a time,
+/// the enter's updates judged at once: `sugar` holds every element's sugar,
+/// theirs the last, and `covered` and `new` are `update`'s. The B criterion
+/// of element t drops a pair where t's leading monomial divides its lcm
+/// and each of its elements' pairs with t has a smaller lcm or coprime
+/// leading monomials (`drops_pair`), a test of the leading monomials alone
+/// whatever else the set holds; t's new pairs and M and F read `G_min`
+/// before t alone. So each element's findings are made apart and applied
+/// in the enter's order. In five steps:
+///
+/// 1. On the calling thread each element in turn takes its id and its
+///    support (`PairSet::index_element`), its divisor's search
+///    (`last_divisor`), and its entry into the basis and `G_min`, the
+///    members it makes redundant found in the arrays (`leaving`), which
+///    keep them as the enter's tombstones (`enter_all`).
+/// 2. Task 1, over `crew`: each element's kept pairs as `update` forms them
+///    over the members of `G_min` for it (`For`), and its B criterion over
+///    the set as the enter found it, whose pairs the enter's earlier
+///    elements drop it tests again (`Forming`).
+/// 3. On the calling thread the kept pairs in the enter's order, and over
+///    `crew` their index where the set indexes, their masks' complements
+///    elsewhere (`gather`).
+/// 4. Task 3, over `crew`: each element's B criterion over the kept pairs
+///    of the elements before it (`Fresh`).
+/// 5. On the calling thread, for each element in the enter's order, the
+///    latch, its drops still live merged by increasing place and vacated,
+///    and its kept pairs pushed as `update` pushes them (`push_all`); then
+///    `G_min`'s arrays settled (`settle_min`).
+///
+/// The set's places, holes, live pairs, latch, and index, the basis, and
+/// `G_min` are then those of the sequential updates; the update's
+/// `visited` takes the enter's last element's. The elements go in chunks of
+/// `CHUNK`, chunk c on job c mod J, J at most the lesser of the crew's
+/// threads and the chunks, each task's J its claim's helpers and the
+/// calling thread, job 0 on the calling thread; None for the crew runs every
+/// chunk on the calling thread. The parts the helpers ran. Overflow, Size,
+/// and a stop as `update`'s: the set, the basis, and the buffers then part
+/// updated, which the stopped run drops.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table, order, basis, pair set, sugars, and elements of the update, its buffers and the batch's, the sugar its pairs must pass, the call's crew, and its budget, none of which belongs with another"
+)]
+pub(crate) fn update_all<F: Field, M: Format, O: Order<M>, D: Module>(
+    table: &Table<M>,
+    _: &O,
+    basis: &mut Basis<F, D>,
+    pairs: &mut PairSet<M::Word>,
+    sugar: &[u32],
+    elements: Vec<Poly<F, D>>,
+    new: &mut NewPairs<M::Word>,
+    batch: &mut Batch<M::Word>,
+    covered: u32,
+    crew: Option<&Crew>,
+    budget: &mut Budget,
+) -> Result<u64, Halt> {
+    debug_assert_eq!(
+        sugar.len(),
+        basis.len() + elements.len(),
+        "a sugar per element, the enter's last"
+    );
+    if elements.is_empty() {
+        return Ok(0);
+    }
+    let chunk = enter_bounds().1;
+    debug_assert!(chunk > 0, "a chunk of an element or more");
+    let chunks = elements.len().div_ceil(chunk);
+    let jobs = crew.map_or(1, |crew| (crew.helpers() + 1).min(chunks));
+    while batch.lanes.len() < jobs {
+        batch.lanes.push(Lane::new());
+    }
+    if batch.outs.len() < chunks {
+        batch.outs.resize_with(chunks, Out::new);
+    }
+    enter_all(table, basis, pairs, elements, new, batch, budget)?;
+    let mut parts = form_all(table, basis, pairs, new, batch, chunk, jobs, crew, budget)?;
+    parts += gather(
+        table.format().words(),
+        pairs,
+        batch,
+        chunks,
+        jobs,
+        crew,
+        budget,
+    )?;
+    let task = Fresh {
+        table,
+        basis,
+        steps: &batch.steps,
+        chunk,
+        kept: &batch.kept,
+        words: &batch.words,
+        starts: &batch.starts,
+        index: batch.index.as_ref(),
+        excluded: &batch.excluded,
+    };
+    parts += run_task(
+        &task,
+        crew,
+        jobs,
+        &mut batch.lanes,
+        &mut batch.outs[..chunks],
+        &batch.abort.0,
+        budget,
+    )? as u64;
+    push_all::<_, _, O, _>(table, basis, pairs, sugar, batch, chunk, covered, budget)?;
+    settle_min(table, basis, pairs, new, batch, budget)?;
+    Ok(parts)
+}
+
+// gf2-pair-update-threads.4 design-checked -- the divisors' searches and the entries into the basis and G_min run on the call's thread, element by element, not the searches spread, each lead tested against G_min as the enter found it and against the enter's earlier leads: whether an element joins G_min and which members leave depend on the elements before it, and a search among the enter's earlier leads tests about k²/2 pairs of leads (log 0194-1)
+/// Step 1 of a batch (`update_all`): each of `elements` in turn, on the
+/// calling thread, takes its id and its support (`PairSet::index_element`),
+/// at the first `G_min`'s arrays kept in step (`MinArrays::keep_in_step`),
+/// then its divisor's search over the members of `G_min` for it (`For`,
+/// `last_divisor`), `Divisor::Unit` where a constant joined `G_min` before
+/// it, and its entry into the basis and `G_min`. Where no member divides it,
+/// the members it makes redundant are found in the arrays (`leaving`) and
+/// handed to `Basis::push_min_leaving`; they stay in the arrays, the last
+/// element they are members for recorded in `batch.until` and their places
+/// in `batch.tombs`, and an element that joins `G_min` is appended, the
+/// first it is a member for the next. Each element's `Step` goes to
+/// `batch.steps`. The search runs whether or not the update searches, as
+/// the entry needs its finding, and the step's divisor is the search's
+/// finding where it does. Spent as `update` spends; Size where the basis is
+/// full, and a stop where the budget's check stops the call.
+fn enter_all<F: Field, M: Format, D: Module>(
+    table: &Table<M>,
+    basis: &mut Basis<F, D>,
+    pairs: &mut PairSet<M::Word>,
+    elements: Vec<Poly<F, D>>,
+    new: &mut NewPairs<M::Word>,
+    batch: &mut Batch<M::Word>,
+    budget: &mut Budget,
+) -> Result<(), Halt> {
+    let format = *table.format();
+    let w = format.words();
+    let searched = searches();
+    let Batch {
+        steps,
+        from,
+        until,
+        tombs,
+        ..
+    } = batch;
+    steps.clear();
+    tombs.clear();
+    for (e, h) in elements.into_iter().enumerate() {
+        debug_assert!(!h.is_zero(), "h is nonzero");
+        let t = ElementId::new(basis.len())?;
+        let lead = h.lead();
+        let (lead_words, lead_mask) = (table.monomial(lead), table.mask(lead));
+        pairs.index_element(table, basis, t, lead_words, budget)?;
+        let lead_support = pairs.element_supports().map(|s| s[t.index()]);
+        let min = &mut new.min;
+        if e == 0 {
+            min.keep_in_step(table, basis, pairs.element_supports(), budget)?;
+            from.clear();
+            until.clear();
+            for &dead in &min.min_dead {
+                from.push(u32::from(dead));
+                until.push(if dead { 0 } else { u32::MAX });
+            }
+        }
+        let live = For {
+            t: t.raw(),
+            from,
+            until,
+        };
+        // The arrays keep the enter's tombstones beside a constant that
+        // joined G_min in it, where `last_divisor` finds no Unit.
+        let unit = matches!(basis.min(), [c] if table.mask(basis.lead(*c)) == 0);
+        let divisor = if unit {
+            Some(Divisor::Unit)
+        } else {
+            per_words!(
+                w,
+                last_divisor::<_, _, _>(
+                    &format,
+                    min,
+                    &live,
+                    lead_words,
+                    lead_mask,
+                    lead_support,
+                    budget
+                )
+            )?
+        };
+        let entered = match divisor {
+            Some(Divisor::Member(_) | Divisor::Unit) => {
+                basis.push_min_known(table, h, true, budget)?
+            }
+            None => {
+                per_words!(
+                    w,
+                    leaving::<_, _>(
+                        &format,
+                        min,
+                        &live,
+                        &mut new.scratch.buffer,
+                        lead_words,
+                        lead_mask,
+                        lead_support,
+                        budget
+                    )
+                )?;
+                let entered = basis.push_min_leaving(table, h, &min.left, budget)?;
+                for &k in &min.leaving {
+                    until[k] = t.raw();
+                }
+                tombs.extend_from_slice(&min.leaving);
+                entered
+            }
+        };
+        debug_assert!(
+            entered.joined || entered.left == 0,
+            "members leave G_min only for an element that joins it"
+        );
+        if entered.joined {
+            min.append_min(entered.id, lead_mask, lead_words, lead_support);
+            // An id lies below u32::MAX (`narrow::id`).
+            from.push(t.raw() + 1);
+            until.push(u32::MAX);
+        }
+        steps.push(Step {
+            id: t,
+            lead,
+            mask: lead_mask,
+            support: lead_support,
+            degree: table.degree(lead),
+            divisor: divisor.filter(|_| searched),
+        });
+    }
+    Ok(())
+}
+
+/// A task of a batch over its chunks (`run_task`).
+trait Task<W>: Sync {
+    /// Job's work on chunk c of the enter's elements, in the buffers
+    /// `scratch`, its findings in `out`, spent on `spend`; a stop where the
+    /// spend stops the call.
+    fn chunk<S: Spend>(
+        &self,
+        c: usize,
+        scratch: &mut Scratch<W>,
+        out: &mut Out<W>,
+        spend: &mut S,
+    ) -> Result<(), Stop>;
+}
+
+/// Task 1 of a batch (`update_all`): each element's kept pairs over the
+/// members of `G_min` for it, and its B criterion over the pair set as the
+/// enter found it.
+struct Forming<'a, F: Field, M: Format, D: Module> {
+    table: &'a Table<M>,
+    basis: &'a Basis<F, D>,
+    pairs: &'a PairSet<M::Word>,
+    min: &'a MinArrays<M::Word>,
+    from: &'a [u32],
+    until: &'a [u32],
+    steps: &'a [Step],
+    chunk: usize,
+    choices: Choices,
+    /// The members of P1 the update before the enter visited.
+    visited: usize,
+}
+
+impl<F: Field, M: Format, D: Module> Task<M::Word> for Forming<'_, F, M, D> {
+    /// For each element of chunk c, in order: its kept pairs as `update`
+    /// forms them (`form_kept`), over the members of `G_min` for it, copied
+    /// to `out` with their lcms' words, a unit and the words a pair; and its
+    /// B criterion over the pair set as the enter found it, which nobody
+    /// writes while the task runs, the places it drops copied to `out`, a
+    /// unit a place.
+    fn chunk<S: Spend>(
+        &self,
+        c: usize,
+        scratch: &mut Scratch<M::Word>,
+        out: &mut Out<M::Word>,
+        spend: &mut S,
+    ) -> Result<(), Stop> {
+        let format = self.table.format();
+        let w = format.words();
+        out.kept.clear();
+        out.words.clear();
+        out.kept_at.clear();
+        out.kept_at.push(0);
+        out.old.clear();
+        out.old_at.clear();
+        out.old_at.push(0);
+        // gf2-pair-update-threads.7 design-checked -- a chunk's first element decides finds_first by the visited of the enter's update before, each later element of the chunk by its element before's, not the visited of the enter's element before t, as one thread decides it, which lies in another job's chunk, nor each job's own element before: the kept pairs are the same either way (gf2-pair-update-time.1), and a chunk's own rule makes the batch's units the same on every thread count (not measured)
+        scratch.visited = self.visited;
+        let end = ((c + 1) * self.chunk).min(self.steps.len());
+        for step in &self.steps[c * self.chunk..end] {
+            let lead_words = self.table.monomial(step.lead);
+            let live = For {
+                t: step.id.raw(),
+                from: self.from,
+                until: self.until,
+            };
+            form_kept(
+                format,
+                self.min,
+                &live,
+                scratch,
+                lead_words,
+                step.mask,
+                step.support,
+                step.degree,
+                step.divisor,
+                self.choices,
+                spend,
+            )?;
+            for &(place, mask, degree) in &scratch.kept {
+                let place = place as usize;
+                out.kept.push(Kept {
+                    i: scratch.elements[place],
+                    j: step.id,
+                    mask,
+                    degree,
+                    support: step.support.map_or(0, |_| scratch.supports[place]),
+                });
+                out.words
+                    .extend_from_slice(&scratch.words[place * w..(place + 1) * w]);
+            }
+            out.kept_at.push(out.kept.len());
+            spend.spend(scratch.kept.len() * (1 + w), Site::Update)?;
+            // gf2-pair-update-threads.2 design-checked -- each element's B criterion runs over the set as the enter found it, the pairs the enter's earlier elements drop tested again, and over the kept pairs of the elements before it (`Fresh`), not the enter in waves of 256 elements, each wave's B criteria over the set the waves before left: the surplus tests spread over the crew, and waves add a task and a pass of drops and pushes a wave for little (log 0194-1)
+            scratch.dropped.clear();
+            debug_assert_eq!(
+                step.support.is_some(),
+                matches!(self.pairs.indexing, Indexing::On { .. }),
+                "a support where the set indexes"
+            );
+            match (&self.pairs.indexing, step.support) {
+                (Indexing::On { index, .. }, Some(support)) => per_words!(
+                    w,
+                    b_criterion_indexed::<_, _, _, _>(
+                        format, self.table, self.basis, self.pairs, index, lead_words, support,
+                        scratch, spend
+                    )
+                )?,
+                (Indexing::On { .. }, None)
+                | (Indexing::Undecided | Indexing::Off, Some(_) | None) => per_words!(
+                    w,
+                    b_criterion::<_, _, _, _>(
+                        format, self.table, self.basis, self.pairs, lead_words, step.mask, scratch,
+                        spend
+                    )
+                )?,
+            }
+            out.old.extend_from_slice(&scratch.dropped);
+            out.old_at.push(out.old.len());
+            spend.spend(scratch.dropped.len(), Site::Update)?;
+        }
+        Ok(())
+    }
+}
+
+/// Task 1 of a batch (`update_all`) over `crew` (`Forming`, `run_task`),
+/// the test profile's choices read on the calling thread
+/// (gf2-pair-update-threads.13), and the update's `visited` then the
+/// enter's last element's. The parts the helpers ran; a stop where the
+/// budget's check stops the call.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table, basis, and pair set the task reads, the update's buffers and the batch's, the chunk and the jobs, the call's crew, and its budget, none of which belongs with another"
+)]
+fn form_all<F: Field, M: Format, D: Module>(
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    pairs: &PairSet<M::Word>,
+    new: &mut NewPairs<M::Word>,
+    batch: &mut Batch<M::Word>,
+    chunk: usize,
+    jobs: usize,
+    crew: Option<&Crew>,
+    budget: &mut Budget,
+) -> Result<u64, Stop> {
+    debug_assert!(chunk > 0, "a chunk of an element or more");
+    let Batch {
+        lanes,
+        steps,
+        from,
+        until,
+        outs,
+        abort,
+        ..
+    } = batch;
+    let chunks = steps.len().div_ceil(chunk);
+    let task = Forming {
+        table,
+        basis,
+        pairs,
+        min: &new.min,
+        from,
+        until,
+        steps,
+        chunk,
+        choices: Choices::here(),
+        visited: new.scratch.visited,
+    };
+    let helped = run_task(
+        &task,
+        crew,
+        jobs,
+        lanes,
+        &mut outs[..chunks],
+        &abort.0,
+        budget,
+    )?;
+    // The last element's chunk ran on job (chunks − 1) mod J, J the jobs
+    // the task ran.
+    new.scratch.visited = lanes[(chunks - 1) % (helped + 1)].scratch.visited;
+    Ok(helped as u64)
+}
+
+// gf2-pair-update-threads.10 design-checked -- the enter's kept pairs are copied into arrays in the enter's order, and where the set indexes a bitmap index over them by their lcms' supports is built by the crew, each job a range of words, which each element's B criterion queries below its first kept pair, their masks' complements elsewhere, not the index built on the call's thread, whose build reads every kept pair's support, nor the kept pairs pushed into the set before the B criteria and found by its index, which moves the set's places from the sequential updates' (gf2-pair-update-threads.3) (not measured)
+/// Step 3 of a batch (`update_all`): the chunks' kept pairs copied to
+/// `batch.kept` and their lcms' words to `batch.words` in the enter's order,
+/// each element's first in `batch.starts`, a unit and the format's `w` words
+/// a pair; where the pair set indexes, their index over `crew`
+/// (`Bitmap::fill`), spent after it as `Bitmap::rebuild` spends, a unit a
+/// pair its support's cost; elsewhere their masks' complements, a unit a
+/// pair. Spent at `Site::Update`. The parts the helpers ran; a stop where
+/// the budget's check stops the call, or where `blocks::room` refuses the
+/// arrays' growth.
+fn gather<W: Copy + Send + Sync>(
+    w: usize,
+    pairs: &PairSet<W>,
+    batch: &mut Batch<W>,
+    chunks: usize,
+    jobs: usize,
+    crew: Option<&Crew>,
+    budget: &mut Budget,
+) -> Result<u64, Stop> {
+    debug_assert!(
+        (1..=batch.outs.len()).contains(&chunks),
+        "{chunks} chunks of {outs} outputs",
+        outs = batch.outs.len()
+    );
+    let Batch {
+        outs,
+        kept,
+        words,
+        starts,
+        index,
+        excluded,
+        ..
+    } = batch;
+    kept.clear();
+    words.clear();
+    starts.clear();
+    excluded.clear();
+    let outs = &outs[..chunks];
+    let n: usize = outs.iter().map(|out| out.kept.len()).sum();
+    let n_words: usize = outs.iter().map(|out| out.words.len()).sum();
+    let firsts: usize = outs.iter().map(|out| out.kept_at.len() - 1).sum();
+    blocks::room_for(kept, n)?;
+    blocks::room_for(words, n_words)?;
+    blocks::room_for(starts, firsts + 1)?;
+    kept.reserve(n);
+    words.reserve(n_words);
+    starts.reserve(firsts + 1);
+    for out in outs {
+        let base = kept.len();
+        let firsts = &out.kept_at[..out.kept_at.len() - 1];
+        starts.extend(firsts.iter().map(|&a| base + a));
+        kept.extend_from_slice(&out.kept);
+        words.extend_from_slice(&out.words);
+        budget.spend(out.kept.len() * (1 + w), Site::Update)?;
+    }
+    starts.push(kept.len());
+    match &pairs.indexing {
+        Indexing::On { index: by, .. } => {
+            let bits = by.bits();
+            if index.as_ref().is_none_or(|i| i.bits() != bits) {
+                *index = Some(Bitmap::new(bits));
+            }
+            let index = index.get_or_insert_with(|| Bitmap::new(bits));
+            let kept = &*kept;
+            let parts = index.fill(kept.len(), |q| kept[q].support, crew, jobs)?;
+            budget.spend(
+                kept.len().div_ceil(64) * bits + kept.len() * (1 + bits),
+                Site::Update,
+            )?;
+            Ok(parts as u64)
+        }
+        Indexing::Undecided | Indexing::Off => {
+            blocks::room_for(excluded, kept.len())?;
+            excluded.extend(kept.iter().map(|p| !p.mask));
+            budget.spend(kept.len(), Site::Update)?;
+            Ok(0)
+        }
+    }
+}
+
+/// Task 3 of a batch (`update_all`): each element's B criterion over the
+/// kept pairs of the elements before it.
+struct Fresh<'a, F: Field, M: Format, D: Module> {
+    table: &'a Table<M>,
+    basis: &'a Basis<F, D>,
+    steps: &'a [Step],
+    chunk: usize,
+    kept: &'a [Kept],
+    words: &'a [M::Word],
+    starts: &'a [usize],
+    index: Option<&'a Bitmap>,
+    excluded: &'a [u32],
+}
+
+impl<F: Field, M: Format, D: Module> Task<M::Word> for Fresh<'_, F, M, D> {
+    /// For each element of chunk c, in order, its B criterion over the kept
+    /// pairs below its first (`fresh_drops`), the indices it drops copied
+    /// to `out`, a unit an index.
+    fn chunk<S: Spend>(
+        &self,
+        c: usize,
+        scratch: &mut Scratch<M::Word>,
+        out: &mut Out<M::Word>,
+        spend: &mut S,
+    ) -> Result<(), Stop> {
+        let w = self.table.format().words();
+        out.fresh.clear();
+        out.fresh_at.clear();
+        out.fresh_at.push(0);
+        let Scratch {
+            buffer, dropped, ..
+        } = scratch;
+        for e in c * self.chunk..((c + 1) * self.chunk).min(self.steps.len()) {
+            dropped.clear();
+            per_words!(
+                w,
+                fresh_drops::<_, _, _, _>(self, e, buffer, dropped, spend)
+            )?;
+            // hard-memory-ceiling.15 design-checked -- a pair task's part asks room for its own growth on the thread that runs it, as its chunk carries a stop out through its lane, not a bound checked by `fits` before the task (hard-memory-ceiling.14), which for an element's drops, every kept pair below its first, is quadratic in the batch's kept pairs (not measured)
+            blocks::room_for(&out.fresh, dropped.len())?;
+            out.fresh.extend_from_slice(dropped);
+            out.fresh_at.push(out.fresh.len());
+            spend.spend(dropped.len(), Site::Update)?;
+        }
+        Ok(())
+    }
+}
+
+/// Element e's B criterion over the kept pairs of a batch's elements before
+/// it, those below `starts[e]`, for a format of N words (`per_words`): the
+/// indices of the kept pairs `drops_pair` drops for its lead, increasing, to
+/// `dropped`. Where the pair set indexes, they are among the kept pairs the
+/// batch's index names as holding every bit of e's support
+/// (`Bitmap::holding`), its chunks in `buffer`; elsewhere those whose
+/// complement e's mask passes (`scan_masks`). Spent on `spend` as the B
+/// criterion over the set spends (`b_criterion`); a stop where the spend
+/// stops the call.
+fn fresh_drops<const N: usize, F: Field, M: Format, D: Module, S: Spend>(
+    task: &Fresh<'_, F, M, D>,
+    e: usize,
+    buffer: &mut Vec<u64>,
+    dropped: &mut Vec<usize>,
+    spend: &mut S,
+) -> Result<(), Stop> {
+    debug_assert!(
+        e < task.steps.len(),
+        "element {e} of {k}",
+        k = task.steps.len()
+    );
+    let format = task.table.format();
+    let w = format.words();
+    let step = task.steps[e];
+    let below = task.starts[e];
+    let lead_words = task.table.monomial(step.lead);
+    let test = |q: usize| {
+        let p = task.kept[q];
+        drops_pair::<N, _, _, _>(
+            format,
+            task.table,
+            task.basis,
+            lead_words,
+            &task.words[q * w..(q + 1) * w],
+            p.degree,
+            p.i,
+            p.j,
+        )
+    };
+    debug_assert!(
+        step.support.is_none() || task.index.is_some(),
+        "the kept pairs' index stands where the pair set indexes"
+    );
+    if let (Some(support), Some(index)) = (step.support, task.index) {
+        return index.holding(support, below, buffer, TESTED, spend, Site::Update, |q| {
+            if test(q) {
+                dropped.push(q);
+            }
+        });
+    }
+    scan_masks(&task.excluded[..below], step.mask, dropped, spend, test)
+}
+
+// gf2-pair-update-threads.6 practice-checked: static round-robin (cyclic) scheduling -- the enter's elements go in chunks of CHUNK, chunk c on job c mod J, job 0 on the call's thread, not a cursor the jobs share, a chunk at a time, so that the call's thread runs the same elements under every schedule (not measured)
+// gf2-pair-update-threads.11 design-checked -- job 0 spends on the call's budget, each helper counts its units, which the call's thread spends after the task, and the call's thread, its chunks done, waits for the helpers while it ticks its budget, a stop raising the abort flag, which a helper reads at each spend, not each job on a budget of its own, nor the crew's wait, which checks nothing (not measured)
+/// Runs `task` over a batch's chunks `outs`, chunk c on job c mod J, J the
+/// helpers of a claim of at most `jobs` − 1 of `crew`'s and the calling
+/// thread, job j in `lanes[j]` (crew-tasks-at-once.7): job 0 on the calling
+/// thread, spending on `budget` as it runs, and job i on the claim's helper
+/// i, counting its units in `Units`, which read `abort`. The calling
+/// thread, its chunks done, waits for the helpers while it ticks its budget
+/// at `Site::Update` each turn of the wait; a stop of its chunks or its
+/// wait raises `abort` and returns once every helper has left. Then it
+/// spends every helper's units at `Site::Update`, job by job. Every chunk
+/// runs on the calling thread where `crew` is None, `jobs` is 1, or the
+/// claim holds no helper. The helpers the task ran on, J − 1; a stop where
+/// the budget's check stops the call.
+fn run_task<W: Send, T: Task<W>>(
+    task: &T,
+    crew: Option<&Crew>,
+    jobs: usize,
+    lanes: &mut [Lane<W>],
+    outs: &mut [Out<W>],
+    abort: &AtomicBool,
+    budget: &mut Budget,
+) -> Result<usize, Stop> {
+    debug_assert!(
+        crew.map_or(jobs == 1, |crew| (1..=crew.helpers() + 1).contains(&jobs))
+            && jobs <= lanes.len()
+            && jobs <= outs.len(),
+        "{jobs} jobs over {chunks} chunks and {lanes} lanes",
+        chunks = outs.len(),
+        lanes = lanes.len()
+    );
+    let claim = crew
+        .filter(|_| jobs > 1)
+        .map(|crew| crew.claim(jobs - 1))
+        .filter(|claim| claim.helpers() > 0);
+    let jobs = claim.as_ref().map_or(1, |claim| claim.helpers() + 1);
+    let mut own: Chunks<'_, W> = Vec::new();
+    let mut theirs: Vec<Chunks<'_, W>> = (1..jobs).map(|_| Vec::new()).collect();
+    for (c, out) in outs.iter_mut().enumerate() {
+        match (c % jobs).checked_sub(1) {
+            None => own.push((c, out)),
+            Some(i) => theirs[i].push((c, out)),
+        }
+    }
+    let (first, rest) = lanes[..jobs].split_at_mut(1);
+    let scratch = &mut first[0].scratch;
+    let Some(claim) = claim else {
+        chunks_on(task, scratch, &mut own, budget)?;
+        return Ok(0);
+    };
+    let helping = jobs - 1;
+    let helpers: Vec<Mutex<Share<'_, W>>> = rest.iter_mut().zip(theirs).map(Mutex::new).collect();
+    // The helpers whose chunks are done.
+    let finished = AtomicUsize::new(0);
+    abort.store(false, atomic::Ordering::Relaxed);
+    let part = |i: usize| {
+        let _done = Finished(&finished);
+        let mut share = lock(&helpers[i - 1]);
+        let (lane, outs) = &mut *share;
+        let mut units = Units::new(abort);
+        lane.ended = chunks_on(task, &mut lane.scratch, outs, &mut units);
+        lane.units = units.spent();
+    };
+    let ran = claim.run(&part, || {
+        let done = chunks_on(task, scratch, &mut own, budget);
+        budget.wait_helpers(done, (&finished, helping), abort, Site::Update)
+    });
+    drop(helpers);
+    ran?;
+    for lane in rest.iter() {
+        // A helper's chunks stop at the abort flag, which only a stop of the
+        // calling thread raises, and where `blocks::room` refuses their
+        // growth (hard-memory-ceiling.15).
+        lane.ended?;
+        lane.units.spend(Site::Update, budget)?;
+    }
+    Ok(helping)
+}
+
+/// The chunks of a batch's elements a job of a task runs, each with its
+/// index (`run_task`).
+type Chunks<'a, W> = Vec<(usize, &'a mut Out<W>)>;
+
+/// A helper's lane and its chunks (`run_task`).
+type Share<'a, W> = (&'a mut Lane<W>, Chunks<'a, W>);
+
+/// `task` on each chunk of `outs`, in order, in `scratch`, spent on
+/// `spend`; a stop where the spend stops the call.
+fn chunks_on<W, T: Task<W>, S: Spend>(
+    task: &T,
+    scratch: &mut Scratch<W>,
+    outs: &mut Chunks<'_, W>,
+    spend: &mut S,
+) -> Result<(), Stop> {
+    for (c, out) in outs {
+        task.chunk(*c, scratch, out, spend)?;
+    }
+    Ok(())
+}
+
+// gf2-pair-update-threads.3 design-checked -- at element t the drops still live, merged by increasing place, are vacated before t's kept pairs are pushed, so that the set's places, holes, latch, and index are the sequential updates', not the drops and pushes in an order of the batch's own, whose places the selection's order by key would leave unread: one layout on every thread count lets the test code compare the batch with the updates place for place (not measured)
+/// Step 5 of a batch (`update_all`), on the calling thread, for each
+/// element in the enter's order: the latch (`PairSet::latch`); its drops
+/// still live, those of task 1 whose place holds the pair it held as the
+/// enter began and those of task 3 whose kept pair stands pushed and live,
+/// merged by increasing place, a unit a drop read and the kept pairs'
+/// places sorted as `sort_runs` spends, and vacated
+/// (`PairSet::vacate_all`); and its kept pairs pushed as `update` pushes
+/// them (`kept_pair`), each pushed pair's place recorded, spent as `update`
+/// spends. Spent at `Site::Update`; Overflow where a kept pair's sugar
+/// passes `u32::MAX`, and a stop where the budget's check stops the call
+/// or `blocks::room` refuses a growth.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the table, basis, pair set, and sugars of the update, the batch's buffers, its chunk, the sugar its pairs must pass, and the call's budget, none of which belongs with another"
+)]
+fn push_all<F: Field, M: Format, O: Order<M>, D: Module>(
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    pairs: &mut PairSet<M::Word>,
+    sugar: &[u32],
+    batch: &mut Batch<M::Word>,
+    chunk: usize,
+    covered: u32,
+    budget: &mut Budget,
+) -> Result<(), Halt> {
+    debug_assert!(chunk > 0, "a chunk of an element or more");
+    debug_assert_eq!(
+        batch.starts.len(),
+        batch.steps.len() + 1,
+        "a first kept pair per element, and the kept pairs' count"
+    );
+    let w = table.format().words();
+    let Batch {
+        steps,
+        outs,
+        kept,
+        words,
+        starts,
+        placed,
+        vacated,
+        olds,
+        fresh,
+        drops,
+        ..
+    } = batch;
+    placed.clear();
+    blocks::room_for(placed, kept.len())?;
+    placed.resize(kept.len(), UNPLACED);
+    vacated.clear();
+    blocks::room_for(vacated, pairs.pairs.len())?;
+    vacated.resize(pairs.pairs.len(), false);
+    for (e, step) in steps.iter().enumerate() {
+        let defers = pairs.latch();
+        let (out, i) = (&outs[e / chunk], e % chunk);
+        let old = &out.old[out.old_at[i]..out.old_at[i + 1]];
+        let new = &out.fresh[out.fresh_at[i]..out.fresh_at[i + 1]];
+        olds.clear();
+        blocks::room_for(olds, old.len())?;
+        olds.reserve(old.len());
+        for &k in old {
+            if !vacated[k] {
+                vacated[k] = true;
+                olds.push(k);
+            }
+        }
+        fresh.clear();
+        blocks::room_for(fresh, new.len())?;
+        fresh.reserve(new.len());
+        for &q in new {
+            if placed[q] != UNPLACED {
+                fresh.push(placed[q]);
+                placed[q] = UNPLACED;
+            }
+        }
+        budget.spend(old.len() + new.len(), Site::Update)?;
+        if fresh.is_empty() {
+            pairs.vacate_all(olds, budget, Site::Update)?;
+        } else {
+            sort_runs(fresh, Ord::cmp, budget, Site::Update)?;
+            merge_increasing(olds, fresh, drops)?;
+            pairs.vacate_all(drops, budget, Site::Update)?;
+        }
+        let t_fall = fall(table, sugar[step.id.index()], step.lead);
+        for start in (starts[e]..starts[e + 1]).step_by(RUN) {
+            let end = (start + RUN).min(starts[e + 1]);
+            for q in start..end {
+                let p = kept[q];
+                let pair = kept_pair::<_, _, O, _>(
+                    table, basis, sugar, p.i, step.id, t_fall, p.degree, defers, covered,
+                )?;
+                let Some(pair) = pair else {
+                    continue;
+                };
+                placed[q] = pairs.push(
+                    pair,
+                    p.mask,
+                    &words[q * w..(q + 1) * w],
+                    step.support.map(|_| p.support),
+                )?;
+            }
+            // A kept pair reads its element's lead's degree from the table and
+            // writes its lcm's words into the set, as `update`'s push.
+            budget.spend((end - start) * (PROBE + w), Site::Update)?;
+        }
+    }
+    Ok(())
+}
+
+/// `a` and `b`, each increasing and the two disjoint, merged into `out`,
+/// increasing; a stop where `blocks::room` refuses `out`'s growth.
+fn merge_increasing(a: &[usize], b: &[usize], out: &mut Vec<usize>) -> Result<(), Stop> {
+    out.clear();
+    blocks::room_for(out, a.len() + b.len())?;
+    out.reserve(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] < b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    Ok(())
+}
+
+/// The last part of a batch (`update_all`): `G_min`'s arrays settled by
+/// `update`'s rule (gf2-pair-update-threads.5). Where members left in the
+/// enter and the pair set indexes, their places leave `G_min`'s index and
+/// stand as tombstones (`MinArrays::entomb`), and the arrays are rebuilt
+/// where the tombstones then reach the live members; elsewhere the arrays
+/// are rebuilt where members left. The batch's ranges are emptied. Spent as
+/// `update` spends; a stop where the budget's check stops the call.
+fn settle_min<F: Field, M: Format, D: Module>(
+    table: &Table<M>,
+    basis: &Basis<F, D>,
+    pairs: &PairSet<M::Word>,
+    new: &mut NewPairs<M::Word>,
+    batch: &mut Batch<M::Word>,
+    budget: &mut Budget,
+) -> Result<(), Stop> {
+    batch.from.clear();
+    batch.until.clear();
+    let min = &mut new.min;
+    if !batch.tombs.is_empty() {
+        let supports = pairs.element_supports();
+        if supports.is_some() && entombs() {
+            std::mem::swap(&mut min.leaving, &mut batch.tombs);
+            min.entomb(budget)?;
+            if min.tombs >= min.min_ids.len() - min.tombs {
+                min.rebuild_min(table, basis, supports, budget)?;
+            }
+        } else {
+            min.rebuild_min(table, basis, supports, budget)?;
+        }
+    }
+    debug_assert!(
+        min.min_in_step(table, basis, pairs.element_supports()),
+        "the arrays hold G_min's members in its order"
+    );
+    Ok(())
 }
 
 // redundant-round-pairs.3 tuned-checked -- a selection splits a sugar of more than 2,048 live pairs, not of more than 512, the pairs a split takes, nor 3,072 or 4,096 (log 0095-1, _Step 3_)
@@ -2052,9 +3609,10 @@ fn split_bounds() -> (usize, usize) {
 /// the pairs left (`PairSet::compact`, pair-index-upkeep-time.3). Overflow
 /// where a pair taken has an lcm past the format's degree bound
 /// (gf2-monomial-time.3), Size where the table is full, and a stop where
-/// interning an lcm grows the table or the selection's spend meets the
-/// budget's check stopping the call; the set is then left as the run drops
-/// it. The selection spends at `Site::Select` as it goes, `RUN` places at
+/// interning an lcm grows the table, `blocks::room` refuses the
+/// selection's arrays, or the selection's spend meets the budget's check
+/// stopping the call; the set is then left as the run drops it. The
+/// selection spends at `Site::Select` as it goes, `RUN` places at
 /// a time: a unit a place of each pass and `PROBE` units an lcm interned;
 /// the sort of the places taken as `sort_runs` spends; the least lcms of a
 /// split as `least_lcms` spends; the places vacated as
@@ -2127,6 +3685,7 @@ pub(crate) fn select<M: Format, O: Order<M>>(
     let places = if let Some(places) = piece {
         places
     } else {
+        blocks::room_of::<usize>(n)?;
         let mut places = Vec::with_capacity(n);
         for start in (0..pairs.pairs.len()).step_by(RUN) {
             let end = (start + RUN).min(pairs.pairs.len());
@@ -2144,6 +3703,7 @@ pub(crate) fn select<M: Format, O: Order<M>>(
         )?;
         places
     };
+    blocks::room_of::<Pair>(places.len())?;
     let mut selected = Vec::with_capacity(places.len());
     for chunk in places.chunks(RUN) {
         for &k in chunk {

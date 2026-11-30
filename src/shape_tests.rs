@@ -29,7 +29,7 @@ fn params() -> Params {
 /// The replay of `record` over `text` at the prime `p`: from or into the
 /// shape `kept` holds where `kept` is Some, the full replay where it is
 /// None.
-fn replay(
+pub(crate) fn replay(
     text: &str,
     params: &Params,
     record: &Record,
@@ -41,7 +41,6 @@ fn replay(
     let mut budget = Budget::new(Instant::now(), params).unwrap();
     let got = image_in(
         Gf31::prime(p),
-        text,
         params,
         Some(record),
         &named,
@@ -116,7 +115,7 @@ fn an_element_term_that_vanishes() {
     let a = U1 + 1;
     let text = format!("x,y,z\n0\nx^2+{a}*z,\nx^2+y+z\n");
     let mut p = params();
-    p.echelon = false;
+    p.options.echelon = false;
     let record = learn(&text, &p, L1);
     let vanished = replay(&text, &p, &record, U1, None).expect("the full replay at U1 fits");
     let full = replay(&text, &p, &record, L2, None).unwrap();
@@ -137,7 +136,7 @@ fn an_inter_reduced_term_that_vanishes() {
     let a = U1 + 1;
     let text = format!("x,y,z\n0\nx+y+z,\ny+{a}*z\n");
     let mut p = params();
-    p.echelon = false;
+    p.options.echelon = false;
     let record = learn(&text, &p, L1);
     let vanished = replay(&text, &p, &record, U1, None).unwrap();
     let full = replay(&text, &p, &record, L2, None).unwrap();
@@ -159,7 +158,7 @@ fn a_misfit_from_the_shape_is_the_full_replays() {
     // The generators as read: in echelon form they misfit at the inputs
     // (input-redundancy-time.8).
     let mut p = params();
-    p.echelon = false;
+    p.options.echelon = false;
     let record = learn(&text, &p, L1);
     let mut kept = Kept::default();
     same_as_full("misfit", &text, &p, &record, L2, &mut kept);
@@ -185,9 +184,9 @@ fn a_replay_with_cofactors_equals_the_full_replay() {
     // generators as read where its replays track cofactors
     // (input-redundancy-time.8).
     let mut p = params();
-    p.echelon = false;
+    p.options.echelon = false;
     let record = learn(&text, &p, L1);
-    p.cofactors = true;
+    p.options.cofactors = true;
     let mut kept = Kept::default();
     for q in [L2, L3] {
         same_as_full("cofactors", &text, &p, &record, q, &mut kept);

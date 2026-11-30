@@ -2,7 +2,7 @@
 //! and the pair-work test over the rounds of a signature run
 //! (`iterations/0067-pair-work-handover/plan.md`, _Test code_, 1 to 3).
 
-use crate::f4::{Handover, PAIRS, pairs_formed};
+use crate::f4::{EARLY_ZEROS, Handover, PAIRS, pairs_formed};
 
 /// The S-pairs an update forms by counting them: each new element with
 /// every element before it.
@@ -70,7 +70,7 @@ fn the_pairs_an_update_forms() {
 #[test]
 fn the_pair_work_test_reads_a_round_of_pairs() {
     assert_eq!(PAIRS, 1_000);
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     // .4: 999 S-pairs are too few to read, however little was subtracted.
     assert_eq!(pair_work(&mut h, 999, 0), (false, None, None));
     // A round that subtracted nothing hands over where the test reads it.
@@ -101,7 +101,7 @@ fn the_pair_work_test_reads_every_round() {
     ] {
         let pairs = pairs_formed(made, basis);
         assert!(
-            pair_work(&mut Handover::new(true), pairs, subtracted).0,
+            pair_work(&mut Handover::new(true, EARLY_ZEROS), pairs, subtracted).0,
             "{stem}"
         );
     }
@@ -119,17 +119,17 @@ fn the_pair_work_test_reads_every_round() {
     ] {
         let pairs = pairs_formed(made, basis);
         assert!(
-            !pair_work(&mut Handover::new(true), pairs, subtracted).0,
+            !pair_work(&mut Handover::new(true, EARLY_ZEROS), pairs, subtracted).0,
             "{stem}"
         );
     }
 
     // .2: one run's rounds, each read: stay, then hand over.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(!pair_work(&mut h, 1_000, 1_001).0);
     assert!(pair_work(&mut h, 4_000, 1_000).0);
     // After its early and its gap round stayed, the run's test still reads.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(
         !h.after_round(true, true, 100, 50, || Ok(0)).unwrap(),
         "early and gap rounds that stay"
@@ -145,7 +145,7 @@ fn the_pair_work_test_reads_every_round() {
     assert_eq!(h.tests().pair_work, Some(true));
     // .6: after the outgrown test read a round and stayed, the pair-work
     // test reads it and hands over; the line keeps both verdicts.
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     assert!(
         !h.after_round(false, false, 100, 0, || Ok(79)).unwrap(),
         "79 in 100 stay"

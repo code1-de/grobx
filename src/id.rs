@@ -123,3 +123,42 @@ pub struct RowSource {
     /// A monomial of the run's table.
     pub multiplier: MonoId,
 }
+
+/// Where the pivot of a column is: a row of the matrix, or a row the
+/// reduction made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pivot {
+    None,
+    Row(RowId),
+    New(MadeId),
+}
+
+impl Pivot {
+    /// Whether the column has no pivot.
+    #[inline]
+    pub(crate) fn is_none(self) -> bool {
+        match self {
+            Pivot::None => true,
+            Pivot::Row(_) | Pivot::New(_) => false,
+        }
+    }
+
+    /// Whether the pivot is a row the reduction made.
+    #[inline]
+    pub(crate) fn is_new(self) -> bool {
+        match self {
+            Pivot::New(_) => true,
+            Pivot::None | Pivot::Row(_) => false,
+        }
+    }
+
+    /// Whether the pivot is a row the reduction made once it had made
+    /// `made` rows: made row `made` or a later one.
+    #[inline]
+    pub(crate) fn made_since(self, made: usize) -> bool {
+        match self {
+            Pivot::New(k) => k.index() >= made,
+            Pivot::None | Pivot::Row(_) => false,
+        }
+    }
+}

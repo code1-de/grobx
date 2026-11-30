@@ -532,18 +532,17 @@ fn calls_return_what_they_return_without() {
     for (c, (name, text)) in texts.iter().enumerate() {
         for signatures in [false, true] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.signatures = signatures;
+            params.options.signatures = signatures;
             let off = call(text, &params, false);
             let on = call(text, &params, true);
             assert!(
-                on.basis.is_some(),
+                !on.basis.is_empty(),
                 "{name}, signatures {signatures}: a basis"
             );
             assert_eq!(on.basis, off.basis, "{name}, signatures {signatures}");
             if c >= EDGE.len() {
                 assert_ne!(
-                    on.basis.as_deref(),
-                    Some("[1]:\n"),
+                    on.basis, "[1]:\n",
                     "{name}: the system vanishes at its point"
                 );
             }
@@ -552,13 +551,13 @@ fn calls_return_what_they_return_without() {
             continue;
         }
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if crate::call::built(&params).is_err() {
             continue;
         }
-        let on = call(text, &params, true);
-        assert_eq!(on.certified, Some(true), "{name} with cofactors: certified");
+        // `call` returns only an outcome, which the exact checker certified.
+        call(text, &params, true);
     }
 }
 

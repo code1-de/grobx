@@ -1,40 +1,36 @@
 //! matrix-sort-time, the item's test code: calls whose matrices sort their
 //! columns and their rows on grevlex keys (matrix-sort-time.1 to .8), over
-//! GF(p) and ℚ, in grevlex, lex, and block orders, with cofactors, and in
+//! GF(p) and ℚ, in grevlex, lex, and block orders, with the checker, and in
 //! the wider formats, where two monomials' keys can agree (plan.md, _Test
 //! code_, 4, 6, and 7).
 
-use grobx_checker::Mode;
-
 use crate::common::{
-    EDGE_BASES, P, P31, assert_accepted, dense, params, random_square, run, with_cofactors,
+    EDGE_BASES, P, P31, checked, dense, params, random_square, run, run_certified,
 };
 use crate::orders::{accepted_in, assert_canonical};
 use crate::q::accepted_q;
 
 /// The edge cases over 65521 and 2^31 − 1 in grevlex, signatures on and
 /// off, in lex, and in `block:1`, and over ℚ in the three: each basis
-/// canonical and accepted by the checker in the exact mode with its
-/// cofactors, and over 65521 in grevlex as written.
+/// canonical and certified by the exact checker, and over 65521 in
+/// grevlex as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
         for p in [P, P31] {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
-                let mut params = with_cofactors(0x5047);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
-                let basis = outcome.basis.as_deref().unwrap();
+                let mut params = checked(0x5047);
+                params.options.signatures = signatures;
+                let basis = run_certified(&text, &params).basis;
                 let name = format!("{case} over {p}, signatures {signatures}");
-                assert_canonical(&name, &text, basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
+                assert_canonical(&name, &text, &basis, "grevlex");
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
             }
             for order in ["lex", "block:1"] {
-                accepted_in(&format!("{case} over {p}"), &text, order, Mode::Exact);
+                accepted_in(&format!("{case} over {p}"), &text, order);
             }
         }
         let text = format!("x,y,z\n0\n{generators}\n");
@@ -64,14 +60,14 @@ fn with_t(text: &str, e: u64) -> String {
 fn wider_formats_and_long_keys() {
     // test-mq-systems.9 design-checked -- the dense cubic system on six variables, so that beside t its distinct monomials share their keys, where the map's on five variables gives no two monomials one key (not measured)
     let text = dense(6, 3, P, 1);
-    let alone = run(&text, &params(0x5047)).basis.unwrap();
+    let alone = run(&text, &params(0x5047)).basis;
     for e in [130u64, 40000] {
         let with = with_t(&text, e);
         let want = alone.replace("]:\n", &format!(",\nt^{e}+65520]:\n"));
         for signatures in [true, false] {
             let mut p = params(0x5047);
-            p.signatures = signatures;
-            let basis = run(&with, &p).basis.unwrap();
+            p.options.signatures = signatures;
+            let basis = run(&with, &p).basis;
             assert_eq!(
                 basis, want,
                 "cubic-6 with t^{e} − 1, signatures {signatures}"
@@ -79,20 +75,19 @@ fn wider_formats_and_long_keys() {
         }
     }
     let text = with_t(&dense(4, 3, P, 2), 130);
-    accepted_in("cubic-4 with t^130 − 1", &text, "grevlex", Mode::Exact);
+    accepted_in("cubic-4 with t^130 − 1", &text, "grevlex");
 }
 
 /// The orders that keep the comparison sort: x*y − z^2, y*z − x over
 /// 65521, a positive-dimensional ideal that lex runs F4 on, in lex,
 /// `block:1`, and `block:2`; a random square system over 65521 on three
-/// variables in `block:2`. Each is accepted with its cofactors by the
-/// checker in the exact mode.
+/// variables in `block:2`. Each is certified by the call's exact checker.
 #[test]
 fn orders_without_a_key() {
     let text = format!("x,y,z\n{P}\nx*y-z^2,\ny*z-x\n");
     for order in ["lex", "block:1", "block:2"] {
-        accepted_in("x*y − z^2, y*z − x", &text, order, Mode::Exact);
+        accepted_in("x*y − z^2, y*z − x", &text, order);
     }
     // test-mq-systems.12 design-checked -- a call that F4 runs in block:2 takes the random square system of degrees 2, 3, and 2, where the map's dense cubic one on three variables runs for seconds (log 0084-3)
-    accepted_in("square-27", &random_square(P, 27), "block:2", Mode::Exact);
+    accepted_in("square-27", &random_square(P, 27), "block:2");
 }

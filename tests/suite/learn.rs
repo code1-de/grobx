@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use grobx::trace::{NoTrace, Record};
-use grobx::{Cancel, Outcome, Params, Stop};
+use grobx::{Cancel, Error, Outcome, Params, Stop};
 
 use crate::common::{PRIMES, TRACE_REPLAY_EDGE, dense, random_system, with};
 
@@ -29,18 +29,19 @@ fn instances() -> Vec<(String, String)> {
     list
 }
 
-fn learn(text: &str, params: &Params) -> (Outcome, Option<Record>) {
+fn learn(text: &str, params: &Params) -> (Outcome, Record) {
     grobx::learn(text, params, &mut NoTrace).unwrap_or_else(|e| panic!("{e:?}\n{text}"))
 }
 
-/// `learn` returns what a run returns but for the counts, and a record.
+/// `learn` returns what a run returns but for the counts, and a record,
+/// which its type holds.
 #[test]
 fn learn_returns_what_a_run_returns() {
     for (name, text) in instances() {
         for signatures in [false, true] {
             for cof in [false, true] {
                 let params = with(1, signatures, cof);
-                let (outcome, record) = learn(&text, &params);
+                let (outcome, _) = learn(&text, &params);
                 let run = grobx::groebner(&text, &params).unwrap();
                 assert_eq!(
                     Outcome {
@@ -50,7 +51,6 @@ fn learn_returns_what_a_run_returns() {
                     run,
                     "{name}, signatures {signatures}, cofactors {cof}: all but the counts"
                 );
-                assert!(record.is_some(), "{name}: a run with a basis has a record");
             }
         }
     }
@@ -63,14 +63,16 @@ fn a_stopped_learn_has_no_record() {
         let mut cancelled = with(1, signatures, false);
         let cancel = Cancel::new();
         cancel.set();
-        cancelled.cancel = Some(cancel);
+        cancelled.options.cancel = Some(cancel);
         let mut late = with(1, signatures, false);
-        late.deadline = Some(Duration::ZERO);
+        late.options.deadline = Some(Duration::ZERO);
         for (params, why) in [(cancelled, Stop::Cancel), (late, Stop::Deadline)] {
-            let (outcome, record) = learn(&text, &params);
-            assert_eq!(outcome.stopped, Some(why), "signatures {signatures}");
-            assert_eq!(outcome.basis, None);
-            assert!(record.is_none(), "a stopped learn run has no record");
+            // `Error::Stopped` carries no basis and no record.
+            let got = grobx::learn(&text, &params, &mut NoTrace);
+            assert!(
+                matches!(got, Err(Error::Stopped { stop, .. }) if stop == why),
+                "signatures {signatures}: {got:?}"
+            );
         }
     }
 }

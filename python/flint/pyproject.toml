@@ -1,0 +1,46 @@
+# The check of layout.py, which grobx's extension module holds, and its test against python-flint: no package.
+# The test's grobx is the wheel the Makefile builds from ../, not one this project installs.
+[project]
+name = "grobx-flint-check"
+version = "0"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=9.1.1", "python-flint>=0.9"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "D",                         # a docstring is written where it says what the code cannot
+    "COM812",                    # fights the formatter
+    "TRY003", "EM101", "EM102",  # an exception's message is written where it is raised
+]
+
+[tool.ruff.lint.per-file-ignores]
+"test_*.py" = [
+    "S101", "SLF001",           # pytest's assert; a test reaches into what it set up
+    "PLR2004",                  # expected values are literals
+    "PERF401",                  # a loop noting each failing case reads as the cases do
+    # one test function holds every case of its function under test
+    "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915", "FBT",
+]
+
+[tool.pyright]
+typeCheckingMode = "strict"
+venvPath = "."
+venv = ".venv"
+# typings/ holds the type stub of grobx's extension module, which is built from ../: no source stands beside it.
+stubPath = "typings"
+reportMissingModuleSource = "none"
+# ../ holds grobx_probe.py, which layout.py imports; the repo's pyproject.toml checks it.
+extraPaths = [".."]
+
+[tool.pytest.ini_options]
+pythonpath = [".."]

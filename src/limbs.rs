@@ -3,9 +3,17 @@
 
 use std::cmp::Ordering;
 
-use num_bigint::BigUint;
+use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::narrow::Narrow;
+
+/// Whether `x` is below 0.
+pub(crate) fn is_negative(x: &BigInt) -> bool {
+    match x.sign() {
+        Sign::Minus => true,
+        Sign::NoSign | Sign::Plus => false,
+    }
+}
 
 /// x against y, each on limbs, least significant first, with no zero limb
 /// at the top.

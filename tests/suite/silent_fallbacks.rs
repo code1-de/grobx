@@ -46,7 +46,7 @@ impl Write for Refusing {
 fn with_sink(params: &Params, left: Option<usize>) -> (Params, Arc<Mutex<Vec<u8>>>) {
     let took = Arc::new(Mutex::new(Vec::new()));
     let mut p = params.clone();
-    p.report_sink = Some(ReportSink::new(Refusing {
+    p.options.report_sink = Some(ReportSink::new(Refusing {
         took: Arc::clone(&took),
         left,
     }));
@@ -80,13 +80,11 @@ fn call(case: &str, text: &str, params: &Params) -> Outcome {
 }
 
 /// `got` and `want` agree in all but the sink's error and the report's
-/// times.
+/// times. Neither stopped nor was rejected: `call` returns an outcome of
+/// neither.
 fn assert_same(case: &str, got: &Outcome, want: &Outcome) {
     assert_eq!(got.basis, want.basis, "{case}: the basis");
-    assert_eq!(got.stopped, want.stopped, "{case}: the stop");
     assert_eq!(got.cofactors, want.cofactors, "{case}: the cofactors");
-    assert_eq!(got.certified, want.certified, "{case}: the verdict");
-    assert_eq!(got.flaw, want.flaw, "{case}: the flaw");
     assert_eq!(got.stats, want.stats, "{case}: the stats");
     assert_eq!(
         untimed(&lines_of(got)),
@@ -104,8 +102,8 @@ fn a_refused_write_is_the_outcomes() {
     for (case, text) in cases() {
         for cofactors in [false, true] {
             let mut base = params(SEED);
-            base.report = true;
-            base.cofactors = cofactors;
+            base.options.report = true;
+            base.options.cofactors = cofactors;
             let without = call(&case, &text, &base);
             for k in [1, 3] {
                 let name = format!("{case}, cofactors {cofactors}, write {k} refused");
@@ -129,7 +127,7 @@ fn a_refused_write_is_the_outcomes() {
 fn a_sink_that_takes_every_line() {
     for (case, text) in cases() {
         let mut on = params(SEED);
-        on.report = true;
+        on.options.report = true;
         let without = call(&case, &text, &on);
         assert_eq!(without.sink_error, None, "{case}: no sink");
         let (p, took) = with_sink(&on, None);

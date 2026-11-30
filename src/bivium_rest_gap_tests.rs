@@ -25,7 +25,7 @@ use crate::input_redundancy_tests::{read, table};
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
 use crate::report_tests::Line;
-use crate::shared_tests::{P, below, divides, rng, sig_divides};
+use crate::shared_tests::{P, below, divides, formed_syzygy, rng, sig_divides};
 use crate::sig::{Formed, Sig, Signatures};
 use crate::systems::random_system;
 use crate::table::Table;
@@ -243,8 +243,8 @@ fn calls_with_the_squares_left_out() {
 /// input's lead, among them multiples of a Koszul signature and of one
 /// recorded before: two signatures of the same inputs record each
 /// signature no known one divides, one by `push_syzygy` and the other by
-/// `push_coprime`, and after every record `is_syzygy` and
-/// `is_syzygy_formed` answer alike in both, as brute force over the
+/// `push_coprime`, and after every record `is_syzygy` and the test of the
+/// formed signature (`shared_tests::formed_syzygy`) answer alike in both, as brute force over the
 /// recorded signatures and the Koszul signatures `lm(f_i)·lm(f_j)·e_j`,
 /// i below j, answers.
 #[test]
@@ -302,11 +302,14 @@ fn coprime_records_answer_as_the_searched_ones() {
                         .iter()
                         .any(|(e, i)| sig_divides((e, *i), (&se, s.index)));
                 let case = format!("n {n}, seed {seed}, draw {draw}: {se:?} of index {j}");
-                let degree = t.form_quotient(s.monomial, ids[j], ids[j]).unwrap();
+                let mut words = vec![0; t.format().words()];
+                let degree = t
+                    .form_quotient_words(s.monomial, ids[j], ids[j], &mut words)
+                    .unwrap();
                 let formed = Formed {
                     index: s.index,
                     degree,
-                    mask: t.format().mask(t.formed()),
+                    mask: t.format().mask(&words),
                 };
                 for (sigs, how) in [(&mut searched, "searched"), (&mut coprime, "coprime")] {
                     assert_eq!(
@@ -315,7 +318,7 @@ fn coprime_records_answer_as_the_searched_ones() {
                         "{case}, {how}"
                     );
                     assert_eq!(
-                        sigs.is_syzygy_formed(&mut t, &formed, &mut b).unwrap(),
+                        formed_syzygy(sigs, &t, &formed, &words, &mut b).unwrap(),
                         known,
                         "{case}, {how}, formed"
                     );
@@ -386,20 +389,11 @@ fn learns_and_replays_over_gf2() {
         let params = reported(1, true);
         let (learned, record) = forcing(Some(0), || crate::learn(&text, &params, &mut NoTrace))
             .unwrap_or_else(|e| panic!("{name}: the learn failed: {e:?}"));
-        assert_eq!(
-            learned.basis.as_deref(),
-            Some(want.as_str()),
-            "{name}: learned"
-        );
-        let record = record.unwrap_or_else(|| panic!("{name}: no record"));
+        assert_eq!(learned.basis, want, "{name}: learned");
         let replayed = forcing(Some(0), || {
             crate::replay(&text, &params, &record, &mut NoTrace)
         })
         .unwrap_or_else(|e| panic!("{name}: the replay failed: {e:?}"));
-        assert_eq!(
-            replayed.basis.as_deref(),
-            Some(want.as_str()),
-            "{name}: replayed"
-        );
+        assert_eq!(replayed.basis, want, "{name}: replayed");
     }
 }

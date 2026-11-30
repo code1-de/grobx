@@ -33,13 +33,40 @@ pub fn lib_file() -> String {
     format!("{DLL_PREFIX}grobxc{DLL_SUFFIX}")
 }
 
-/// The directory of the library: `deps/`, where the test binary lies, and
-/// where cargo builds the cdylib with it.
+// blocks-at-once-row-work.11 design-checked -- the suite builds the library by a cargo build of the C interface for its own profile and takes the file cargo puts in the profile's directory, the directory under the target directory that holds the test binary at any depth, not the file beside the test binary, where cargo 1.100.0's layout of build/<package>/<hash>/out/ leaves none (log 0239-1)
+/// The directory of the library: the test's profile directory, into which
+/// a cargo build of the C interface, run once by the suite, puts the
+/// cdylib.
 pub fn lib_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let exe = std::env::current_exe().unwrap();
-        let dir = exe.parent().unwrap().to_path_buf();
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+        let below = exe.strip_prefix(target).unwrap();
+        let dir = target.join(below.components().next().unwrap());
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        // Cargo builds the profile dev into debug/.
+        let profile = if name == "debug" {
+            "dev".to_string()
+        } else {
+            name
+        };
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--offline",
+                "--profile",
+                &profile,
+                "-p",
+                "grobx-c",
+                "--manifest-path",
+            ])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../Cargo.toml"))
+            .arg("--target-dir")
+            .arg(target)
+            .status()
+            .expect("cargo runs");
+        assert!(status.success(), "the library does not build: {status}");
         let file = lib_file();
         assert!(
             dir.join(&file).is_file(),
@@ -204,15 +231,15 @@ impl Args {
             Some(n) => Threads::Count(n),
         };
         let mut params = Params::new(self.order.clone(), threads, self.seed);
-        params.deadline = self.deadline.map(Duration::from_millis);
-        params.memory = self.memory;
-        params.checker = self.checker;
-        params.cofactors = self.cofactors;
+        params.options.deadline = self.deadline.map(Duration::from_millis);
+        params.options.memory = self.memory;
+        params.options.checker = self.checker;
+        params.options.cofactors = self.cofactors;
         match self.cancel {
             Raise::Before => {
                 let cancel = grobx::Cancel::new();
                 cancel.set();
-                params.cancel = Some(cancel);
+                params.options.cancel = Some(cancel);
             }
             Raise::None | Raise::Never | Raise::After(_) => {}
         }
@@ -247,8 +274,8 @@ impl Args {
             or_dash(self.memory),
             match self.checker {
                 None => "-".to_string(),
-                Some(CheckerMode::Exact) => "exact".to_string(),
-                Some(CheckerMode::Cheap { points }) => points.to_string(),
+                Some(CheckerMode::Exact) => "0".to_string(),
+                Some(CheckerMode::Bounded(bound)) => format!("{error:e}", error = bound.error()),
             },
             if self.cofactors { "1" } else { "0" }.to_string(),
             match self.cancel {
@@ -268,7 +295,6 @@ impl Args {
 pub struct Driven {
     pub status: i32,
     pub stopped: i32,
-    pub certified: i32,
     pub basis: Option<String>,
     pub cofactors: Option<String>,
     pub flaw: Option<String>,
@@ -276,9 +302,8 @@ pub struct Driven {
 }
 
 /// The driver's run on `text` with `args`, in the scratch directory
-/// `dir`: what it handed back, the basis text's digest by `grobx_digest`,
-/// and `grobx_version()`.
-pub fn drive(dir: &Path, text: &str, args: &Args) -> (Driven, Option<String>, String) {
+/// `dir`: what it handed back, and `grobx_version()`.
+pub fn drive(dir: &Path, text: &str, args: &Args) -> (Driven, String) {
     let instance = write_instance(dir, text);
     let out = dir.join("out");
     let _ = fs::remove_dir_all(&out);
@@ -293,42 +318,57 @@ pub fn drive(dir: &Path, text: &str, args: &Args) -> (Driven, Option<String>, St
             .to_string()
     };
     let file = |name: &str| fs::read_to_string(out.join(name)).ok();
-    let digest = Some(line("digest")).filter(|d| d != "-");
     let driven = Driven {
         status: line("status").parse().unwrap(),
         stopped: line("stopped").parse().unwrap(),
-        certified: line("certified").parse().unwrap(),
         basis: file("basis"),
         cofactors: file("cofactors"),
         flaw: file("flaw"),
         error: file("error"),
     };
-    (driven, digest, line("version"))
+    (driven, line("version"))
 }
 
 /// What the C interface hands back where the crate's call returns `got`.
 pub fn mapped(got: Result<Outcome, Error>) -> Driven {
+    let none = |status: i32, error: String| Driven {
+        status,
+        stopped: GROBX_STOP_NONE,
+        basis: None,
+        cofactors: None,
+        flaw: None,
+        error: Some(error),
+    };
     match got {
         Ok(o) => Driven {
             status: GROBX_OK,
-            stopped: match o.stopped {
-                None => GROBX_STOP_NONE,
-                Some(Stop::Deadline) => GROBX_STOP_DEADLINE,
-                Some(Stop::Cancel) => GROBX_STOP_CANCEL,
-                Some(Stop::Memory) => GROBX_STOP_MEMORY,
-            },
-            certified: match o.certified {
-                None => GROBX_UNCHECKED,
-                Some(false) => GROBX_REJECTED,
-                Some(true) => GROBX_CERTIFIED,
-            },
-            basis: o.basis,
+            stopped: GROBX_STOP_NONE,
+            basis: Some(o.basis),
             cofactors: o.cofactors,
-            flaw: o.flaw,
+            flaw: None,
             error: None,
         },
-        Err(e) => Driven {
-            status: match e {
+        Err(Error::Stopped { stop, .. }) => {
+            let message = format!("the call stopped at its {name}", name = stop.name());
+            let stopped = match stop {
+                Stop::Deadline => GROBX_STOP_DEADLINE,
+                Stop::Cancel => GROBX_STOP_CANCEL,
+                Stop::Memory => GROBX_STOP_MEMORY,
+            };
+            Driven {
+                stopped,
+                ..none(GROBX_STOPPED, message)
+            }
+        }
+        Err(Error::Rejected { flaw, .. }) => {
+            let message = format!("the checker rejected the basis: {flaw}");
+            Driven {
+                flaw: Some(flaw),
+                ..none(GROBX_REJECTED, message)
+            }
+        }
+        Err(e) => {
+            let status = match e {
                 Error::Syntax { .. } => GROBX_SYNTAX,
                 Error::UnknownVariable { .. } => GROBX_UNKNOWN_VARIABLE,
                 Error::RepeatedVariable { .. } => GROBX_REPEATED_VARIABLE,
@@ -340,15 +380,12 @@ pub fn mapped(got: Result<Outcome, Error>) -> Driven {
                 Error::Memory => GROBX_MEMORY,
                 Error::Drops { .. } => GROBX_DROPS,
                 Error::NotBuilt { .. } => GROBX_NOT_BUILT,
+                Error::Unsupported { .. } => GROBX_UNSUPPORTED,
+                Error::Threads => GROBX_THREADS,
                 _ => GROBX_ERROR,
-            },
-            stopped: GROBX_STOP_NONE,
-            certified: GROBX_UNCHECKED,
-            basis: None,
-            cofactors: None,
-            flaw: None,
-            error: Some(e.to_string()),
-        },
+            };
+            none(status, e.to_string())
+        }
     }
 }
 
@@ -359,17 +396,11 @@ pub fn expected(text: &str, args: &Args) -> Driven {
 }
 
 /// Runs the driver on `text` with `args` and asserts that it hands back
-/// what the crate gives, and the basis text's digest by `grobx_digest`.
-/// Returns what it handed back.
+/// what the crate gives. Returns what it handed back.
 pub fn assert_matches(name: &str, text: &str, args: &Args) -> Driven {
     let dir = scratch(name);
-    let (got, digest, _) = drive(&dir, text, args);
+    let (got, _) = drive(&dir, text, args);
     let want = expected(text, args);
     assert_eq!(got, want, "{name}: {args:?}");
-    assert_eq!(
-        digest,
-        got.basis.as_deref().map(grobx::digest),
-        "{name}: grobx_digest"
-    );
     got
 }

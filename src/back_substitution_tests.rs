@@ -19,13 +19,15 @@ use crate::cofactors::NoCofactors;
 use crate::field::{BAND, Field, Gf31};
 use crate::halt::Halt;
 use crate::id::{MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, Matrix, Reduced};
+use crate::matrix::{self, Buffers, Matrix};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::{GF31_PRIMES, budget, passed_after};
+use crate::sweep::Reduced;
 use crate::table::Table;
+use crate::waves;
 
 /// A row of a result: its row, columns, and coefficients.
 type Row = (RowId, Vec<MonoId>, Vec<u32>);
@@ -118,8 +120,8 @@ fn bands_back_substitute_as_one_row_at_a_time() {
 /// A random basis of `m`'s, and its inter-reduction's matrix as
 /// `f4::inter_matrix` builds it: `G_min`'s elements in the order made,
 /// multiplier one, and the reducers symbolic preprocessing adds, in round
-/// 2 of `m`'s table.
-fn inter_matrix(m: &mut Random) -> Matrix {
+/// 2 of `m`'s table. `final_inter_threads_tests.rs` takes it too.
+pub(crate) fn inter_matrix(m: &mut Random) -> Matrix {
     let one = m.table.intern(&[0; 4], &mut Budget::unbounded()).unwrap();
     let rows = m
         .basis
@@ -130,7 +132,7 @@ fn inter_matrix(m: &mut Random) -> Matrix {
             multiplier: one,
         })
         .collect();
-    matrix::build(
+    waves::build(
         &mut m.table,
         &m.basis,
         &Grevlex,
@@ -153,8 +155,10 @@ fn inter_reduce(m: &Random, matrix: &Matrix, bands: bool) -> Vec<Row> {
         &mut NoCofactors,
         &mut budget(),
         &mut bufs,
+        false,
     )
-    .unwrap();
+    .unwrap()
+    .made;
     let mut rows = rows_of(&made);
     rows.sort_by_key(|r| r.0);
     rows
@@ -254,7 +258,7 @@ fn a_reduced_row_comes_back_as_it_stands() {
                     multiplier: one,
                 })
                 .collect();
-            let matrix = matrix::build(
+            let matrix = waves::build(
                 &mut table,
                 &basis,
                 &Grevlex,
@@ -273,8 +277,10 @@ fn a_reduced_row_comes_back_as_it_stands() {
                     &mut NoCofactors,
                     &mut budget(),
                     &mut bufs,
+                    false,
                 )
-                .unwrap();
+                .unwrap()
+                .made;
                 let name = format!("p {p}, {n} elements, bands {bands}", n = k + 1);
                 assert_eq!(made.len(), matrix.given, "{name}");
                 for row in &made {

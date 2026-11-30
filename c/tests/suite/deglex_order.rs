@@ -27,7 +27,11 @@ fn the_c_interface_in_deglex() {
             ..Args::new(Deglex, 3)
         };
         let got = assert_matches(name, text, &checked);
-        assert_eq!(got.certified, GROBX_CERTIFIED, "{name}");
+        assert_eq!(
+            (got.status, &got.flaw),
+            (GROBX_OK, &None),
+            "{name}: {got:?}"
+        );
         let with = Args {
             cofactors: true,
             ..Args::new(Deglex, 5)

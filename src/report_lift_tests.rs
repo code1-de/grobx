@@ -10,7 +10,7 @@ use crate::report_tests::{Line, lines};
 use crate::shared_tests::{L1, L2, L3, U1, U2};
 use crate::substitute::SUBSTITUTE;
 use crate::trace::NoTrace;
-use crate::{MonomialOrder, Outcome, Params, Threads};
+use crate::{Ended, MonomialOrder, Params, Threads};
 
 fn params(seed: u64) -> Params {
     let mut p = Params::new(
@@ -18,14 +18,14 @@ fn params(seed: u64) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         seed,
     );
-    p.report = true;
+    p.options.report = true;
     p
 }
 
 /// The lift of `text` with the primes `forced` first, learning as `learns`
 /// says: its outcome, which must hold a basis, its report's lines, and the
 /// lift's `Report`.
-fn lift(text: &str, forced: &[u64], learns: Learns) -> (Outcome, Vec<Line>, Report) {
+fn lift(text: &str, forced: &[u64], learns: Learns) -> (Ended, Vec<Line>, Report) {
     let mut report = Report::default();
     let outcome = lift_text_as(
         text,

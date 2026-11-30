@@ -21,16 +21,18 @@ use crate::cofactors::NoCofactors;
 #[cfg(feature = "cofactors")]
 use crate::cofactors::Tracked;
 use crate::field::{BAND, Field, Gf31, Gf31Pair, Gf64, Gf64Pair};
-use crate::id::{KeepId, MonoId, RowId, RowSource};
-use crate::matrix::{self, BAND_ENTRIES, Buffers, Matrix, Pivot, Reduced, Reducer};
+use crate::id::{KeepId, MonoId, Pivot, RowId, RowSource};
+use crate::matrix::{self, BAND_ENTRIES, Buffers, Matrix, Reducer};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::{budget, passed_after, read_all};
 use crate::sort::SORTED;
+use crate::sweep::Reduced;
 use crate::systems::Rng;
 use crate::table::Table;
+use crate::waves;
 
 /// The primes of test 1: the smallest, below 2^16 on both sides of the
 /// combinations' bound, from 2^16, and the largest below 2^31.
@@ -67,7 +69,8 @@ fn sparse(f: &Gf31, rng: &mut Rng, width: usize, density: u64) -> (Vec<MonoId>, 
 }
 
 /// A random multiplier of [0, p), zero one time in four or more.
-fn multiplier(f: &Gf31, rng: &mut Rng) -> u32 {
+/// `sig_batched_rounds_threads_tests.rs` takes it too.
+pub(crate) fn multiplier(f: &Gf31, rng: &mut Rng) -> u32 {
     if rng.below(4) == 0 {
         0
     } else {
@@ -229,7 +232,7 @@ impl<F: Field> Random<F> {
                 }
             }
         }
-        let matrix = matrix::build(
+        let matrix = waves::build(
             &mut table,
             &basis,
             &Grevlex,
@@ -280,13 +283,13 @@ impl Random {
 /// start at a fresh budget's, zero, as those of the fresh budgets its
 /// callers reduce under, save test 2's two reducers, which share one
 /// budget, so that each counts the other's entries written as well.
-pub(crate) fn reducer_of<'a>(
-    field: &'a Gf31,
-    basis: &'a Basis<Gf31, Rank1>,
+pub(crate) fn reducer_of<'a, F: Field>(
+    field: &'a F,
+    basis: &'a Basis<F, Rank1>,
     m: &'a Matrix,
-    bufs: &mut Buffers<Gf31>,
-) -> (Reducer<'a, Gf31, Rank1>, Vec<RowId>) {
-    let mut red = Reducer::new(field, basis, m, bufs, &budget());
+    bufs: &mut Buffers<F>,
+) -> (Reducer<'a, F, Rank1>, Vec<RowId>) {
+    let mut red = Reducer::new(field, basis, m, bufs, &budget()).expect("room with no ceiling");
     let lead = |r: RowId| m.row(r).lead().index();
     for r in (m.given..m.rows.len()).map(RowId::at) {
         red.pivot[lead(r)] = Pivot::Row(r);

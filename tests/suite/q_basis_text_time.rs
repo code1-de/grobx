@@ -65,7 +65,7 @@ fn the_edge_cases_over_q() {
         let text = format!("x,y,z\n0\n{generators}\n");
         let outcome = accepted_q(case, &text, "grevlex");
         if let Some(want) = want {
-            assert_eq!(outcome.basis.as_deref(), Some(want.as_str()), "{case}");
+            assert_eq!(outcome.basis, want, "{case}");
         }
     }
 }
@@ -94,8 +94,8 @@ fn integers_around_the_splits() {
         let ab = &a * &b;
         let want = format!("[z-{c},\ny-{ab},\nx-{a}]:\n");
         assert_eq!(
-            outcome.basis.as_deref(),
-            Some(want.as_str()),
+            outcome.basis,
+            want,
             "a of {a_bits} bits, b of {b_bits}",
             a_bits = a.bits(),
             b_bits = b.bits()
@@ -115,5 +115,5 @@ fn cofactors_with_large_integers() {
     let outcome = accepted_q("x·y − a and b·x − 1", &text, "grevlex");
     let ab = &a * &b;
     let want = format!("[y-{ab},\n{b}*x-1]:\n");
-    assert_eq!(outcome.basis.as_deref(), Some(want.as_str()));
+    assert_eq!(outcome.basis, want);
 }

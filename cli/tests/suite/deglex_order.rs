@@ -23,16 +23,16 @@ fn the_cli_in_deglex() {
         cases.push(random_system(65521, seed));
     }
     let mut params = Params::new(MonomialOrder::Deglex, Threads::Count(NonZeroUsize::MIN), 1);
-    params.checker = Some(CheckerMode::Exact);
+    params.options.checker = Some(CheckerMode::Exact);
     for text in &cases {
         let want = crate_call(text, &params);
         let ran = grobx(
-            &["--seed", "1", "--order", "deglex", "--checker", "exact"],
+            &["--seed", "1", "--order", "deglex", "--checker", "0"],
             text,
         );
         assert_eq!(ran.code(), 0, "{text}: {ran:?}");
-        assert_eq!(Some(ran.stdout.as_str()), want.basis.as_deref(), "{text}");
-        assert_eq!(ran.stderr, verdict(&want), "{text}");
+        assert_eq!(ran.stdout, want.basis, "{text}");
+        assert_eq!(ran.stderr, verdict(&params), "{text}");
         assert_eq!(ran.stderr, "grobx: checker: certified\n", "{text}");
     }
     let grevlex = grobx(&["--seed", "1", "--order", "grevlex"], &cases[0]);

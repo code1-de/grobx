@@ -28,8 +28,8 @@ use crate::monomial::{Dense8, Dense16, Dense32, Format, Overflow};
 use crate::order::Grevlex;
 use crate::poly::{Basis, Elements, Poly};
 use crate::shared_tests::{
-    SIG_INDICES, SIG_VARIABLES, below, budget, divides, exponents, grevlex, id, minus, rng,
-    sig_cmp, sig_divides, sig_table,
+    SIG_INDICES, SIG_VARIABLES, below, budget, divides, exponents, formed_syzygy, grevlex, id,
+    minus, rng, sig_cmp, sig_divides, sig_table,
 };
 use crate::sig::{self, Base, BaseDivisors, Formed, Pairs, Sig, Signatures, Triangle};
 use crate::systems::{dense, random_system};
@@ -289,21 +289,22 @@ fn the_formed_signature_is_the_pairs() {
                 }
                 let want = pair_sig(&w, g, h);
                 let (ge, he) = (ElementId::at(g), ElementId::at(h));
-                let got = sig::pair(&mut w.table, &w.basis, &w.sigs, ge, he).unwrap();
+                let mut words = vec![0; w.table.format().words()];
+                let got = sig::pair_into(&w.table, &w.basis, &w.sigs, ge, he, &mut words).unwrap();
                 match (got, want) {
                     (None, None) => {}
                     (Some(f), Some((e, index))) => {
                         let format = *w.table.format();
                         let formed: Vec<u32> = (0..SIG_VARIABLES)
-                            .map(|k| format.exponent(w.table.formed(), k))
+                            .map(|k| format.exponent(&words, k))
                             .collect();
                         assert_eq!(formed, e, "seed {seed}: pair {g}, {h}");
                         assert_eq!(f.index, index, "seed {seed}: pair {g}, {h}");
                         assert_eq!(f.degree, e.iter().sum::<u32>(), "seed {seed}");
-                        assert_eq!(f.mask, format.mask(w.table.formed()), "seed {seed}");
+                        assert_eq!(f.mask, format.mask(&words), "seed {seed}");
                         let interned = w
                             .table
-                            .intern_formed(f.degree, &mut Budget::unbounded())
+                            .intern_words(&words, f.degree, &mut Budget::unbounded())
                             .unwrap();
                         assert_eq!(exponents(&w.table, interned), e, "seed {seed}");
                         assert_eq!(interned, id(&mut w.table, &e), "seed {seed}");
@@ -536,15 +537,18 @@ fn the_syzygy_query_agrees_with_a_scan() {
                     known,
                     "seed {seed}: {se:?}"
                 );
-                let degree = table.form_quotient(s.monomial, one, one).unwrap();
+                let mut words = vec![0; table.format().words()];
+                let degree = table
+                    .form_quotient_words(s.monomial, one, one, &mut words)
+                    .unwrap();
                 let formed = Formed {
                     index: s.index,
                     degree,
-                    mask: table.format().mask(table.formed()),
+                    mask: table.format().mask(&words),
                 };
                 assert_eq!(degree, se.iter().sum::<u32>());
                 assert_eq!(
-                    sigs.is_syzygy_formed(&mut table, &formed, &mut Budget::unbounded())
+                    formed_syzygy(&mut sigs, &table, &formed, &words, &mut Budget::unbounded())
                         .unwrap(),
                     known,
                     "seed {seed}: {se:?}"
@@ -593,7 +597,7 @@ fn run<M: Format>(text: &str, bases: bool) -> Result<String, Halt> {
         &mut NoLearner,
         None,
         &mut pairs,
-        1,
+        Some(1),
     )
     .map(sig_basis);
     got.map(|elements| {

@@ -17,7 +17,7 @@ use crate::report_tests::lines;
 use crate::shared_tests::{OFF, rng};
 use crate::systems::{dense, random_square, random_system};
 use crate::table::Table;
-use crate::{CheckerMode, MonomialOrder, Outcome, Params, Threads};
+use crate::{CheckerMode, Error, MonomialOrder, Outcome, Params, Threads};
 
 /// The variables of the tests' lcms.
 const N: usize = 4;
@@ -118,7 +118,9 @@ impl World {
             degree: lcm.iter().sum(),
             sugar,
         };
-        self.set.push(pair, 1, &words, None);
+        self.set
+            .push(pair, 1, &words, None)
+            .expect("no ceiling refuses a test's room");
         self.lcms.push(lcm.to_vec());
         self.sugars.push(sugar);
         k
@@ -375,14 +377,15 @@ fn a_sugar_splits_once() {
 /// report on, the signatures off.
 pub(crate) fn reported(order: MonomialOrder, seed: u64) -> Params {
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), seed);
-    params.report = true;
-    params.signatures = false;
+    params.options.report = true;
+    params.options.signatures = false;
     params
 }
 
 /// The outcome of the call of `text` under the split `bounds` on this
 /// thread, and the bounds back to None after; None where an error ended
-/// the call.
+/// the call. A stop or a rejection fails the test, which would otherwise
+/// skip the system.
 pub(crate) fn outcome(
     text: &str,
     params: &Params,
@@ -391,6 +394,10 @@ pub(crate) fn outcome(
     SPLIT_BOUNDS.set(bounds);
     let outcome = crate::groebner(text, params);
     SPLIT_BOUNDS.set(None);
+    assert!(
+        !matches!(outcome, Err(Error::Stopped { .. } | Error::Rejected { .. })),
+        "{bounds:?}: {outcome:?} on\n{text}"
+    );
     outcome.ok()
 }
 
@@ -398,7 +405,7 @@ pub(crate) fn outcome(
 /// `bounds`; None where an error ended the call.
 fn call(text: &str, params: &Params, bounds: Option<(usize, usize)>) -> Option<(String, String)> {
     let outcome = outcome(text, params, bounds)?;
-    Some((outcome.basis.unwrap(), outcome.report.unwrap()))
+    Some((outcome.basis, outcome.report.unwrap()))
 }
 
 /// The edge cases of `OBJECTIVES.md` on x, y, z: their generators.
@@ -455,8 +462,8 @@ fn lowered_splits_leave_every_basis() {
     }
     for (i, text) in systems(65521).iter().enumerate() {
         let mut params = reported(MonomialOrder::Grevlex, 0x5be ^ i as u64);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         let Some((want, _)) = call(text, &params, OFF) else {
             continue;
         };

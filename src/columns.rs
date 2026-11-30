@@ -5,6 +5,8 @@
 use std::ops::Range;
 use std::slice;
 
+use crate::Stop;
+use crate::blocks;
 use crate::id::{Column, MonoId};
 
 /// `body` with `cols` bound to the columns of `row`, a `Row`, as `&[u16]`
@@ -106,6 +108,17 @@ impl Columns {
         }
     }
 
+    /// The most entries `words` words hold at the vector's width: the
+    /// entries e whose `words_for(e)` stays within `words` are those up to
+    /// it.
+    pub(crate) fn entries_in(&self, words: usize) -> usize {
+        if self.narrow {
+            words.saturating_mul(2)
+        } else {
+            words
+        }
+    }
+
     /// The capacity, in words.
     pub(crate) fn capacity(&self) -> usize {
         self.words.capacity()
@@ -123,15 +136,36 @@ impl Columns {
         self.narrow = narrow;
     }
 
-    /// Room for `words` more words, exactly.
-    pub(crate) fn reserve_exact(&mut self, words: usize) {
+    /// Room for `words` more words, exactly; a stop where `blocks::room`
+    /// refuses it.
+    pub(crate) fn reserve_exact(&mut self, words: usize) -> Result<(), Stop> {
+        blocks::room_exact_for(&self.words, words)?;
         self.words.reserve_exact(words);
+        Ok(())
     }
 
-    /// Room for `entries` more entries, by the words' growth.
-    pub(crate) fn reserve(&mut self, entries: usize) {
-        let words = self.words_for(self.len + entries) - self.words.len();
+    /// Room for `entries` more entries, by the words' growth; a stop where
+    /// `blocks::room` refuses it.
+    pub(crate) fn reserve(&mut self, entries: usize) -> Result<(), Stop> {
+        self.reserve_to(self.len + entries)
+    }
+
+    /// Room for `entries` entries in all, at or past the length, by the
+    /// words' growth: the capacity `reserve` leaves where the vector holds
+    /// as many entries as the room is made past. A batch of symbolic
+    /// preprocessing makes the room its rows' products make before their
+    /// entries are written (symbolic-threads.13). A stop where
+    /// `blocks::room` refuses it.
+    pub(crate) fn reserve_to(&mut self, entries: usize) -> Result<(), Stop> {
+        debug_assert!(
+            entries >= self.len,
+            "room for {entries} entries below the vector's {len}",
+            len = self.len
+        );
+        let words = self.words_for(entries) - self.words.len();
+        blocks::room_for(&self.words, words)?;
         self.words.reserve(words);
+        Ok(())
     }
 
     /// Gives back the slack of the words.
@@ -260,8 +294,9 @@ impl Columns {
     /// entries the growth wrote and those widened, `chunk` or fewer at a
     /// time, after each chunk: an Err it returns ends the widening there,
     /// the vector then narrow, its words grown and the entries from the
-    /// stop on garbled, which no caller reads after a stop.
-    pub(crate) fn widen<E>(
+    /// stop on garbled, which no caller reads after a stop. A refusal of
+    /// `blocks::room` before a chunk's growth ends it the same way.
+    pub(crate) fn widen<E: From<Stop>>(
         &mut self,
         chunk: usize,
         mut spend: impl FnMut(usize) -> Result<(), E>,
@@ -273,6 +308,7 @@ impl Columns {
         let len = self.len;
         while self.words.len() < len {
             let grown = chunk.min(len - self.words.len());
+            blocks::room_for(&self.words, grown)?;
             self.words
                 .resize(self.words.len() + grown, MonoId::from_raw(0));
             spend(grown)?;
@@ -312,7 +348,8 @@ impl Columns {
     pub(crate) fn extend(&mut self, entries: &[usize]) {
         /// Writes `entries` at width `I`, past the entries of `c`.
         fn write<I: Column>(c: &mut Columns, entries: &[usize]) {
-            c.reserve(entries.len());
+            c.reserve(entries.len())
+                .expect("no ceiling refuses a test's room");
             let (out, len) = (c.as_mut_ptr::<I>(), c.len());
             for (k, &e) in entries.iter().enumerate() {
                 // SAFETY: len + k lies below the entries reserved.

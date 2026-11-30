@@ -1,6 +1,6 @@
 //! mask-scan-time, the crate's test code: the divisor search of symbolic
 //! preprocessing against a plain scan of `G_min` in the order made, and the
-//! reducers `matrix::build` adds against the same rule
+//! reducers `waves::build` adds against the same rule
 //! (`iterations/0073-mask-scan-time/plan.md`, _Test code_, 1 and 2).
 
 #![allow(
@@ -15,13 +15,14 @@ use crate::build_tests::{SIZES, lead, poly, queries};
 use crate::divisors::Divisors;
 use crate::field::{Field, Gf31};
 use crate::id::{ElementId, MonoId, RowSource};
-use crate::matrix::{self, Buffers};
+use crate::matrix::Buffers;
 use crate::module::Rank1;
 use crate::monomial::{Dense8, Dense16, Dense32, Format};
 use crate::order::{Grevlex, Lex, Order};
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::{below, budget, divides, exponents, rng};
 use crate::table::Table;
+use crate::waves;
 
 /// How a case draws its elements' terms (plan.md, _Edge cases_).
 #[derive(Clone, Copy, Debug)]
@@ -274,7 +275,7 @@ fn random_basis<M: Format, O: Order<M>>(
     (t, basis)
 }
 
-/// Test 2 for one format, order, and seed: `matrix::build` from the halves
+/// Test 2 for one format, order, and seed: `waves::build` from the halves
 /// of up to eight random S-pairs of `G_min`, a draw of one element twice
 /// left out. Every reducer row's element is the
 /// rule's for its leading monomial, and the reducer rows' leading
@@ -307,7 +308,7 @@ fn reducers_agree<M: Format, O: Order<M>>(n: usize, order: &O, seed: u64) -> u32
         "{n} variables, seed {seed}, {len} given rows",
         len = given.len()
     );
-    let m = matrix::build(
+    let m = waves::build(
         &mut t,
         &basis,
         order,

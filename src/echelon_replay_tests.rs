@@ -59,7 +59,7 @@ fn rows<F: Field, O: Order<Dense16>>(
 /// Tests 4 and 6's check: where `echelon` over A and over B give the same
 /// leads, `replay` over B with A's leads gives `echelon`'s rows over B and
 /// its columns. Whether the leads agreed and the check ran.
-fn agrees<A: Field, B: Field, O: Order<Dense16>>(
+pub(crate) fn agrees<A: Field, B: Field, O: Order<Dense16>>(
     case: &str,
     a: &A,
     b: &B,

@@ -11,11 +11,11 @@ use crate::call::built;
 use crate::lift::{Learns, Reconstruct, Replays, Report, lift_text, lift_text_as};
 use crate::shared_tests::LIFT_DEADLINE;
 use crate::trace::NoTrace;
-use crate::{Error, MonomialOrder, Outcome, Params, Threads};
+use crate::{Ended, Error, MonomialOrder, Params, Threads};
 
 /// Primes near 2^30.5 that the cases make unlucky: `lift_tests.rs`'s U1
 /// and U2, and the next seven primes past U2.
-const U: [u64; 9] = [
+pub(crate) const U: [u64; 9] = [
     1_518_500_279,
     1_518_500_293,
     1_518_500_309,
@@ -27,10 +27,10 @@ const U: [u64; 9] = [
     1_518_500_471,
 ];
 /// Primes below 2^31 from the top down, lucky for every case here.
-const L: [u64; 4] = [2_147_483_647, 2_147_483_629, 2_147_483_587, 2_147_483_579];
+pub(crate) const L: [u64; 4] = [2_147_483_647, 2_147_483_629, 2_147_483_587, 2_147_483_579];
 /// Primes past 2^61 + 2^60, lucky for every case here: `later_runs_tests.rs`'s
 /// W1, W2, and W3, and the next five primes past W3.
-const W: [u64; 8] = [
+pub(crate) const W: [u64; 8] = [
     3_458_764_513_820_540_933,
     3_458_764_513_820_541_017,
     3_458_764_513_820_541_041,
@@ -53,13 +53,13 @@ fn params(cofactors: bool) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         1,
     );
-    p.deadline = Some(LIFT_DEADLINE);
-    p.cofactors = cofactors;
+    p.options.deadline = Some(LIFT_DEADLINE);
+    p.options.cofactors = cofactors;
     p
 }
 
 /// The product of `primes`.
-fn product(primes: &[u64]) -> BigUint {
+pub(crate) fn product(primes: &[u64]) -> BigUint {
     primes.iter().map(|&p| BigUint::from(p)).product()
 }
 
@@ -68,7 +68,7 @@ fn product(primes: &[u64]) -> BigUint {
 /// echelon x + y, 0, and a replay at a prime that divides no factor of c
 /// misfits at its inputs; a verification there finds the leading monomial
 /// x alone.
-fn span(c: &BigUint) -> String {
+pub(crate) fn span(c: &BigUint) -> String {
     format!("x,y\n0\nx+y,\nx+{coef}*y\n", coef = c + 1u32)
 }
 
@@ -87,7 +87,7 @@ fn lift(
     forced: &[u64],
     learns: Learns,
     report: &mut Report,
-) -> Result<Outcome, Error> {
+) -> Result<Ended, Error> {
     match learns {
         Learns::Alone => lift_text(text, params, forced.to_vec(), report),
         Learns::Pairs => lift_text_as(
@@ -104,7 +104,7 @@ fn lift(
 }
 
 /// What a lift returns where it drops records by why.
-fn dropped(misfits: u32, leads: u32, verification: u32) -> Result<Outcome, Error> {
+fn dropped(misfits: u32, leads: u32, verification: u32) -> Result<Ended, Error> {
     Err(Error::Drops {
         misfits,
         leads,
@@ -113,9 +113,9 @@ fn dropped(misfits: u32, leads: u32, verification: u32) -> Result<Outcome, Error
 }
 
 /// The basis of a lift that returns one, which a bound did not stop.
-fn basis(case: &str, got: Result<Outcome, Error>, report: &Report) -> String {
+fn basis(case: &str, got: Result<Ended, Error>, report: &Report) -> String {
     match got {
-        Ok(Outcome {
+        Ok(Ended {
             basis: Some(basis),
             stopped: None,
             ..

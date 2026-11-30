@@ -1,11 +1,15 @@
-//! Sub-item 3: cofactor tracking (f4-gfp.23, f4-gfp.25). The checker in
-//! the exact mode is the oracle: every row of the cofactor matrix must
-//! express its element of the basis in the generators.
+//! Sub-item 3: cofactor tracking (f4-gfp.23, f4-gfp.25): the cofactor
+//! matrix's shape, and the call's exact checker certifying the basis of a
+//! call that tracks. That every row expresses its element of the basis in
+//! the generators is the crate's `cofactor_matrix_tests`, on a few simple
+//! cases.
 
 use grobx::cofactors::NoCofactors;
-use grobx_checker::Mode;
 
-use crate::common::{PRIMES, assert_accepted, params, random_system, run, with_cofactors};
+use crate::common::{
+    PRIMES, checked, checked_with_cofactors, params, random_system, run, run_certified,
+    with_cofactors,
+};
 
 /// The rows of a cofactor text, each as its entries' texts.
 fn rows(text: &str) -> Vec<Vec<String>> {
@@ -55,47 +59,43 @@ fn no_cofactors_is_zero_sized() {
 fn cofactors_come_where_asked() {
     let text = "x,y\n65521\nx^2+y,\nx*y+1\n";
     assert_eq!(run(text, &params(1)).cofactors, None);
-    let outcome = run(text, &with_cofactors(1));
+    let outcome = run_certified(text, &checked_with_cofactors(1));
     let matrix = outcome
         .cofactors
         .as_deref()
         .expect("cofactors were asked for");
     let rows = rows(matrix);
-    assert_eq!(rows.len(), elements(outcome.basis.as_deref().unwrap()));
+    assert_eq!(rows.len(), elements(&outcome.basis));
     assert!(rows.iter().all(|r| r.len() == 2), "{matrix}");
     assert!(matrix.ends_with("]:\n"), "{matrix:?}");
-    assert_accepted("tiny", text, &outcome, Mode::Exact);
 }
 
 #[test]
 fn a_zero_generator_has_a_zero_column() {
     let text = "x,y,z\n65521\nx*y-z,\n0,\ny^2-x\n";
-    let outcome = run(text, &with_cofactors(1));
+    let outcome = run_certified(text, &checked_with_cofactors(1));
     let rows = rows(outcome.cofactors.as_deref().unwrap());
     assert_ne!(rows.len(), 0, "the cofactor text's rows");
     for row in &rows {
         assert_eq!(row.len(), 3, "{row:?}");
         assert_eq!(row[1], "0", "the zero generator's entry: {row:?}");
     }
-    assert_accepted("zero-generator", text, &outcome, Mode::Exact);
 }
 
 #[test]
 fn the_zero_and_the_unit_ideal() {
     for text in ["x,y\n65521\n0\n", "x,y\n65521\n0,\n0\n", "x,y\n65521\n"] {
-        let outcome = run(text, &with_cofactors(1));
-        assert_eq!(outcome.basis.as_deref(), Some("[]:\n"));
+        let outcome = run_certified(text, &checked_with_cofactors(1));
+        assert_eq!(outcome.basis, "[]:\n");
         assert_eq!(outcome.cofactors.as_deref(), Some("[]:\n"));
-        assert_accepted("zero", text, &outcome, Mode::Exact);
     }
     for text in [
         "x,y\n65521\nx*y-1,\nx\n",
         "x\n2\nx,\nx+1\n",
         "x,y\n65521\n5\n",
     ] {
-        let outcome = run(text, &with_cofactors(1));
-        assert_eq!(outcome.basis.as_deref(), Some("[1]:\n"));
-        assert_accepted(text, text, &outcome, Mode::Exact);
+        let outcome = run_certified(text, &checked(1));
+        assert_eq!(outcome.basis, "[1]:\n");
     }
 }
 
@@ -111,7 +111,7 @@ fn hand_cases_are_accepted() {
         "x,y,z\n2147483647\nx^2+123456789*y*z+1,\ny^2-x*z,\nz^2+x*y+2\n",
         "x,y\n7\n1/2*x^2+1/3*y,\nx*y-1/5\n",
     ] {
-        assert_accepted(text, text, &run(text, &with_cofactors(1)), Mode::Exact);
+        run_certified(text, &checked(1));
     }
 }
 
@@ -120,12 +120,7 @@ fn random_systems_are_accepted() {
     for p in PRIMES {
         for seed in 0..12 {
             let text = random_system(p, 100 + seed);
-            assert_accepted(
-                &format!("random p{p} {seed}"),
-                &text,
-                &run(&text, &with_cofactors(1)),
-                Mode::Exact,
-            );
+            run_certified(&text, &checked(1));
         }
     }
 }

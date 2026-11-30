@@ -5,8 +5,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use grobx::{CheckerMode, MonomialOrder, Outcome, Params, Stats, Stop, Threads};
-use grobx_cli::{DONE, ERROR, REJECTED, STOPPED, Usage, diagnostic, status};
+use grobx::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stats, Stop, Threads};
+use grobx_cli::{DONE, ERROR, REJECTED, STOPPED, Usage, ending};
 
 use crate::common::{crate_call, grobx, scratch, write_instance};
 use crate::systems::dense;
@@ -32,7 +32,7 @@ fn a_bound_that_stops_the_run_exits_1() {
 
         let dir = scratch(&format!("bound-{why}"));
         let (basis, cofactors) = (dir.join("basis.txt"), dir.join("cofactors.txt"));
-        let mut args = with(&["--seed", "1", switch, value, "--checker", "exact"], &[]);
+        let mut args = with(&["--seed", "1", switch, value, "--checker", "0"], &[]);
         args.extend(["--output".into(), basis.clone().into_os_string()]);
         args.extend(["--cofactors".into(), cofactors.clone().into_os_string()]);
         args.push(mid.clone().into_os_string());
@@ -73,7 +73,7 @@ fn usage_errors_exit_2() {
         &["--seed", ""],
         &["--deadline", "1.5", "--seed", "1"],
         &["--memory", "1GB", "--seed", "1"],
-        &["--checker", "0", "--seed", "1"],
+        &["--checker", "1", "--seed", "1"],
         &["--checker", "sometimes", "--seed", "1"],
         &["--seed", "1", "--seed", "2"],
         &["--seed=1", "--order=lex", "--order", "grevlex"],
@@ -120,6 +120,17 @@ fn the_usage_messages() {
     assert_eq!(usage(&["--help=x"]), "--help takes no value");
     assert_eq!(usage(&["--seed"]), "--seed takes a value");
     assert_eq!(usage(&["--seed", "1", "--seed", "2"]), "--seed given twice");
+    assert_eq!(usage(&["-O", "a", "-O", "b"]), "-O given twice");
+    assert_eq!(usage(&["--output", "a", "-O", "b"]), "-O given twice");
+    assert_eq!(usage(&["-O"]), "-O takes a value");
+    assert_eq!(
+        usage(&["--exact-reduction=on"]),
+        "--exact-reduction takes no value"
+    );
+    assert_eq!(
+        usage(&["--exact-reduction", "--exact-reduction"]),
+        "--exact-reduction given twice"
+    );
     assert_eq!(
         usage(&["--seed", "x"]),
         "--seed \"x\": not a decimal number from 0 to 18446744073709551615"
@@ -162,14 +173,21 @@ fn the_usage_messages() {
             )
         );
     }
-    assert_eq!(
-        usage(&["--checker", "sometimes"]),
-        "--checker \"sometimes\": exact, or a decimal number of points from 1 to 4294967295"
-    );
-    assert_eq!(
-        usage(&["--checker", "0"]),
-        "--checker \"0\": exact, or a decimal number of points from 1 to 4294967295"
-    );
+    for value in [
+        "sometimes",
+        "exact",
+        "1",
+        "4294967295",
+        "1.5",
+        "-1e-3",
+        "nan.",
+        "1e5",
+    ] {
+        assert_eq!(
+            usage(&["--checker", value]),
+            format!("--checker {value:?}: an error bound in [0, 1) such as 1e-20, 0 for exact")
+        );
+    }
     assert_eq!(
         usage(&["--order", "degneglex"]),
         "--order \"degneglex\": grevlex, deglex, lex, or block:k1,...,km"
@@ -253,69 +271,92 @@ fn an_output_that_cannot_be_created_exits_2_before_the_call() {
     }
 }
 
-fn outcome(stopped: Option<Stop>, certified: Option<bool>, flaw: Option<&str>) -> Outcome {
+fn outcome() -> Outcome {
     Outcome {
-        basis: stopped.is_none().then(|| "[1]:\n".to_string()),
-        stopped,
-        cofactors: None,
-        certified,
-        flaw: flaw.map(str::to_string),
+        basis: "[1]:\n".to_string(),
+        cofactors: Some("[[1]]:\n".to_string()),
+        derivation: Some("d".to_string()),
         stats: Stats::default(),
-        report: None,
+        report: Some("r".to_string()),
+        sink_error: None,
+    }
+}
+
+fn stopped(stop: Stop) -> Error {
+    Error::Stopped {
+        stop,
+        stats: Stats::default(),
+        report: Some("r".to_string()),
         sink_error: None,
     }
 }
 
 #[test]
-fn the_exit_status_reads_the_outcome() {
-    let cases = [
-        (outcome(None, None, None), DONE, None),
-        (
-            outcome(Some(Stop::Deadline), None, None),
-            STOPPED,
-            Some("stopped: deadline"),
-        ),
-        (
-            outcome(Some(Stop::Memory), None, None),
-            STOPPED,
-            Some("stopped: memory"),
-        ),
-        (
-            outcome(Some(Stop::Cancel), None, None),
-            STOPPED,
-            Some("stopped: cancel"),
-        ),
-        (
-            outcome(None, Some(true), None),
-            DONE,
-            Some("checker: certified"),
-        ),
-        (
-            outcome(None, Some(false), Some("f")),
-            REJECTED,
-            Some("checker: rejected: f"),
-        ),
-        (
-            outcome(None, Some(false), None),
-            REJECTED,
-            Some("checker: rejected"),
-        ),
-    ];
-    for (o, code, line) in cases {
-        assert_eq!(status(&o), code, "{o:?}");
-        assert_eq!(diagnostic(&o).as_deref(), line, "{o:?}");
-    }
-    assert_eq!((DONE, STOPPED, ERROR, REJECTED), (0, 1, 2, 3));
-    // A call with the checker on that the engine finishes is certified.
-    let mut p = Params::new(
+fn the_ending_reads_the_call() {
+    let plain = Params::new(
         MonomialOrder::Grevlex,
         Threads::Count(std::num::NonZeroUsize::MIN),
         1,
     );
-    p.checker = Some(CheckerMode::Exact);
-    let o = crate_call("x,y\n7\nx^2+y,\nx*y-1\n", &p);
+    let mut checked = plain.clone();
+    checked.options.checker = Some(CheckerMode::Exact);
+    let rejected = Error::Rejected {
+        flaw: "f".to_string(),
+        stats: Stats::default(),
+        report: Some("r".to_string()),
+        sink_error: None,
+    };
+    let cases = [
+        (Ok(outcome()), &plain, DONE, None),
+        (Ok(outcome()), &checked, DONE, Some("checker: certified")),
+        (
+            Err(stopped(Stop::Deadline)),
+            &plain,
+            STOPPED,
+            Some("stopped: deadline"),
+        ),
+        (
+            Err(stopped(Stop::Memory)),
+            &plain,
+            STOPPED,
+            Some("stopped: memory"),
+        ),
+        (
+            Err(stopped(Stop::Cancel)),
+            &plain,
+            STOPPED,
+            Some("stopped: cancel"),
+        ),
+        (
+            Err(rejected),
+            &checked,
+            REJECTED,
+            Some("checker: rejected: f"),
+        ),
+    ];
+    for (called, params, code, line) in cases {
+        let what = format!("{called:?}");
+        let done = called.is_ok();
+        let e = ending(called, params).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(e.status, code, "{what}");
+        assert_eq!(e.diagnostic.as_deref(), line, "{what}");
+        assert_eq!(e.report.as_deref(), Some("r"), "{what}");
+        // A stop or a rejection writes no basis, cofactors, or derivation.
+        assert_eq!(e.basis.is_some(), done, "{what}");
+        assert_eq!(e.cofactors.is_some(), done, "{what}");
+        assert_eq!(e.derivation.is_some(), done, "{what}");
+    }
     assert_eq!(
-        (status(&o), diagnostic(&o).as_deref()),
+        ending(Err(Error::Size), &plain),
+        Err(Error::Size),
+        "an error that is neither a stop nor a rejection is the call's"
+    );
+    assert_eq!((DONE, STOPPED, ERROR, REJECTED), (0, 1, 2, 3));
+    // A call with the checker on that the engine finishes is certified.
+    let o = crate_call("x,y\n7\nx^2+y,\nx*y-1\n", &checked);
+    let e = ending(Ok(o), &checked).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        (e.status, e.diagnostic.as_deref()),
         (DONE, Some("checker: certified"))
     );
 }

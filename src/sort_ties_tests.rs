@@ -13,75 +13,15 @@
 use std::cmp::Ordering;
 
 use rand_core::Rng;
-use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::budget::{Budget, Site};
 use crate::id::{MonoId, RowId};
-use crate::monomial::{Dense8, Dense16, Dense32, Format, KEY_BITS, PAYLOAD_BITS};
+use crate::monomial::{Dense8, Dense16, Dense32, Format, PAYLOAD_BITS};
 use crate::order::{Block, Grevlex, Lex, Order};
-use crate::shared_tests::{budget, rng};
+use crate::shared_tests::{budget, per_key, rng, windows};
 use crate::sig::Sig;
 use crate::sort::{by_signature, sort_decreasing};
 use crate::table::Table;
-
-/// The variables the first key holds on lanes of `bits` bits, the last
-/// ones after the degree's lane, and the lanes of a word.
-fn per_key(bits: u32) -> (usize, usize) {
-    ((KEY_BITS / bits) as usize - 1, (64 / bits) as usize)
-}
-
-/// Exponents of n variables of total degree `degree`, spread over the
-/// variables `from..to` alone: monomials of one set agree in their degree
-/// and in every variable outside the window, so their keys agree wherever
-/// the key reads no variable of the window.
-fn in_window(
-    r: &mut Xoshiro256PlusPlus,
-    n: usize,
-    from: usize,
-    to: usize,
-    degree: u32,
-) -> Vec<u32> {
-    let mut e = vec![0u32; n];
-    for _ in 0..degree {
-        let i = from + (r.next_u64() % (to - from) as u64) as usize;
-        e[i] += 1;
-    }
-    e
-}
-
-/// A table on n variables holding `count` drawn monomials of each window
-/// in `windows`, at degree `degree`, distinct: their ids, and the windows'
-/// sets of ids, each shuffled.
-fn windows<M: Format>(
-    n: usize,
-    windows: &[(usize, usize)],
-    degree: u32,
-    count: usize,
-    seed: u64,
-) -> (Table<M>, Vec<Vec<MonoId>>) {
-    let mut t = Table::new(M::new(n), &mut rng(seed));
-    let mut r = rng(seed ^ 0x7469);
-    let mut sets = Vec::new();
-    for &(from, to) in windows {
-        let mut ids: Vec<MonoId> = (0..count)
-            .map(|_| {
-                t.intern(
-                    &in_window(&mut r, n, from, to, degree),
-                    &mut Budget::unbounded(),
-                )
-                .unwrap()
-            })
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for i in (1..ids.len()).rev() {
-            let j = (r.next_u64() % (i as u64 + 1)) as usize;
-            ids.swap(i, j);
-        }
-        sets.push(ids);
-    }
-    (t, sets)
-}
 
 /// The elements of `ids` whose first keys agree with another's in grevlex,
 /// and with `deep` whose tie keys agree with it too.
@@ -135,7 +75,7 @@ fn sorts_agree<M: Format, O: Order<M>>(order: &O, n: usize, bits: u32, seed: u64
     let small: Vec<Vec<MonoId>> = vec![Vec::new(), all[..1].to_vec(), all[..2].to_vec()];
     for set in sets.iter().chain(&small).chain(std::iter::once(&all)) {
         let mut got = set.clone();
-        sort_decreasing(&t, order, &mut got, &mut budget(), Site::Columns).unwrap();
+        sort_decreasing(&t, order, &mut got, None, &mut budget(), Site::Columns).unwrap();
         let mut want = set.clone();
         want.sort_by(|&a, &b| t.cmp(order, b, a));
         assert_eq!(
@@ -285,6 +225,17 @@ fn the_tie_key_as_written() {
         tie_key_below::<Dense8>(&e, Some(24)),
         parts(!2, 0xF0F1_F2F3_F4F5_F6F7, 0xF8F9)
     );
+    // Variable 0 alone: at `u16::MAX` words the word's index still fits, and past it every tie
+    // key is none.
+    let words = usize::from(u16::MAX);
+    for (variables, want) in [
+        (2 * words, parts(!1, 0xFFFF_FFFF_FFFF_FFFE, 0xFFFF)),
+        (2 * words + 1, none),
+    ] {
+        let mut e = vec![0; variables];
+        e[0] = 1;
+        assert_eq!(tie_key::<Dense32>(&e), want, "{variables} variables");
+    }
 }
 
 /// Test 2: among elements whose first keys agree, the tie keys compare as

@@ -26,7 +26,7 @@ fn signature_kept(lines: &[Line]) -> usize {
 #[test]
 fn the_signature_run_takes_rows() {
     let mut params = reported(MonomialOrder::Grevlex);
-    params.signatures = true;
+    params.options.signatures = true;
     let mut total = 0;
     for p in [65521, 7] {
         for (name, text) in systems(p) {

@@ -14,7 +14,7 @@ use crate::budget::Budget;
 use crate::id::MonoId;
 use crate::monomial::{Dense4, Dense8, Dense16, Dense32, Format};
 use crate::packed_tests::mono;
-use crate::shared_tests::{below, divides, rng, sig_divides};
+use crate::shared_tests::{below, divides, formed_syzygy, rng, sig_divides};
 use crate::sig::{Formed, Sig, Signatures};
 use crate::table::Table;
 
@@ -42,9 +42,9 @@ pub(crate) fn product(a: &[u32], b: &[u32]) -> Vec<u32> {
 /// Test 1 (bivium-gap.1 to .6): on tables of 3, 40, and 150 variables,
 /// seeds 0 to 7, inputs whose leading monomials hold one to three
 /// variables, and signatures of their indices, a multiple of their input's
-/// lead, among them multiples of a Koszul signature: `is_syzygy`, and
-/// `is_syzygy_formed` on the signature formed in the table's scratch
-/// words, answer whether a pushed syzygy signature or a Koszul signature
+/// lead, among them multiples of a Koszul signature: `is_syzygy`, and the
+/// test of the signature formed in words of the caller's
+/// (`shared_tests::formed_syzygy`), answer whether a pushed syzygy signature or a Koszul signature
 /// `lm(f_i)·lm(f_j)·e_j` of an input i below j divides it, and `push_syzygy`
 /// whether neither does.
 #[test]
@@ -96,14 +96,17 @@ fn koszul_signatures_are_known_by_the_inputs_leads() {
                     known,
                     "{case}"
                 );
-                let degree = table.form_quotient(s.monomial, ids[j], ids[j]).unwrap();
+                let mut words = vec![0; table.format().words()];
+                let degree = table
+                    .form_quotient_words(s.monomial, ids[j], ids[j], &mut words)
+                    .unwrap();
                 let formed = Formed {
                     index: s.index,
                     degree,
-                    mask: table.format().mask(table.formed()),
+                    mask: table.format().mask(&words),
                 };
                 assert_eq!(
-                    sigs.is_syzygy_formed(&mut table, &formed, &mut b).unwrap(),
+                    formed_syzygy(&mut sigs, &table, &formed, &words, &mut b).unwrap(),
                     known,
                     "{case}, formed"
                 );

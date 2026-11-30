@@ -82,7 +82,7 @@ struct Path {
 /// its report.
 fn path(case: &str, text: &str, params: &Params) -> Path {
     let mut p = params.clone();
-    p.report = true;
+    p.options.report = true;
     let outcome = crate::groebner(text, &p).unwrap_or_else(|e| panic!("{case}: {e:?}"));
     let report = outcome
         .report
@@ -186,7 +186,7 @@ fn variants() -> Vec<(String, Params)> {
             if built(&p).is_err() {
                 continue;
             }
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             variants.push((format!("cofactors {cofactors}, signatures {signatures}"), p));
         }
     }
@@ -202,23 +202,10 @@ fn fields(n: usize) -> (String, String) {
     (boolean(n, 0, 0), basis)
 }
 
-/// A basis, certified where the call tracks cofactors.
-fn assert_held(case: &str, p: &Params, outcome: &Outcome) {
-    assert!(outcome.basis.is_some(), "{case}: {outcome:?}");
-    if p.cofactors {
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{case}: {flaw:?}",
-            flaw = outcome.flaw
-        );
-    }
-}
-
 /// The checks of a case whose change passes the bound of every width of
 /// `widths` but the last (plan.md, _Approach_): alone in each of those
-/// widths the call is `Error::Overflow` with no line; alone in the last it
-/// holds a basis, certified where it tracks cofactors; the call in
+/// widths the call is `Error::Overflow` in no generator; alone in the last
+/// it holds a basis, certified where it tracks cofactors; the call in
 /// `WIDTHS` returns that outcome and hears the matrices of the calls in
 /// `widths` alone, in their order. Returns the outcome.
 fn starts_over(case: &str, text: &str, p: &Params, widths: &[Width]) -> Outcome {
@@ -226,12 +213,12 @@ fn starts_over(case: &str, text: &str, p: &Params, widths: &[Width]) -> Outcome 
     for &w in passed {
         assert_eq!(
             alone(text, p, w),
-            Err(Error::Overflow { line: None }),
+            Err(Error::Overflow { at: None }),
             "{case}: {w:?} alone"
         );
     }
+    // An outcome holds a basis, certified where the call tracks cofactors.
     let held = alone(text, p, last).unwrap_or_else(|e| panic!("{case}: {last:?} alone: {e:?}"));
-    assert_held(case, p, &held);
     let (all, all_trace, _) = heard(text, p, WIDTHS.0, WIDTHS.1);
     assert_eq!(all.as_ref(), Ok(&held), "{case}: in WIDTHS");
     let mut want = Vec::new();
@@ -248,8 +235,8 @@ fn starts_over(case: &str, text: &str, p: &Params, widths: &[Width]) -> Outcome 
 /// and the call alone in `W8` and the call in `WIDTHS` return its outcome.
 /// Returns the outcome.
 fn stays(case: &str, text: &str, p: &Params) -> Outcome {
+    // An outcome holds a basis, certified where the call tracks cofactors.
     let w4 = alone(text, p, Width::W4).unwrap_or_else(|e| panic!("{case}: W4 alone: {e:?}"));
-    assert_held(case, p, &w4);
     assert_eq!(
         alone(text, p, Width::W8).as_ref(),
         Ok(&w4),
@@ -284,7 +271,7 @@ fn a_staircase_past_seven_starts_the_call_over() {
         for (variant, p) in variants() {
             let case = format!("{name}, {variant}");
             let held = starts_over(&case, text, &p, &[Width::W4, Width::W8]);
-            assert_eq!(held.basis.as_deref(), Some(basis), "{case}");
+            assert_eq!(held.basis, basis, "{case}");
             assert_eq!(path(&case, text, &p), expected(8), "{case}");
         }
     }
@@ -305,7 +292,7 @@ fn the_field_equations_start_over_by_their_degree() {
         for (variant, p) in variants() {
             let case = format!("the field equations on {n} variables, {variant}");
             let held = starts_over(&case, &text, &p, &widths(d));
-            assert_eq!(held.basis.as_deref(), Some(basis.as_str()), "{case}");
+            assert_eq!(held.basis, basis, "{case}");
             assert_eq!(path(&case, &text, &p), expected(d), "{case}");
         }
     }
@@ -323,7 +310,7 @@ fn a_staircase_within_seven_stays() {
         for (variant, p) in variants() {
             let case = format!("{name}, {variant}");
             let held = stays(&case, text, &p);
-            assert_eq!(held.basis.as_deref(), Some(basis), "{case}");
+            assert_eq!(held.basis, basis, "{case}");
             let want = d.map_or_else(positive_dimensional, expected);
             assert_eq!(path(&case, text, &p), want, "{case}");
         }
@@ -347,7 +334,7 @@ fn random_boolean_systems_by_their_staircase() {
             let text = boolean(n, m, seed);
             let mut staircases = Vec::new();
             for (variant, p) in variants() {
-                if p.cofactors && p.signatures {
+                if p.options.cofactors && p.options.signatures {
                     continue;
                 }
                 let case = format!("boolean({n}, {m}, {seed}), {variant}\n{text}");

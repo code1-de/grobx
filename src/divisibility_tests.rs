@@ -180,6 +180,44 @@ pub(crate) fn degree(e: &[u32]) -> u32 {
     e.iter().sum()
 }
 
+/// The pairs (i, t) of the lead `lead` with the members `min` of `G_min`, each with its leading
+/// monomial, that joux-2011 §2.2's Algorithm 2 keeps by P0, P1, and its criteria M and F, lines 7
+/// to 19, as (i, lcm, degree) in `min`'s order; a pair of P0 past `bound` left out, and Overflow
+/// where a pair of P1 passes it. The reference's update takes it, and so does
+/// gf2-pair-update-threads' test 2.
+pub(crate) fn kept_pairs(
+    min: &[(u32, &[u32])],
+    lead: &[u32],
+    bound: u32,
+) -> Result<Vec<(u32, Vec<u32>, u32)>, Overflow> {
+    let mut p0: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+    let mut p1: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+    for &(i, li) in min {
+        let l = lcm(li, lead);
+        let d = degree(&l);
+        if coprime(li, lead) {
+            if d <= bound {
+                p0.push((i, l, d));
+            }
+        } else {
+            if d > bound {
+                return Err(Overflow);
+            }
+            p1.push((i, l, d));
+        }
+    }
+    // M and F, lines 14 to 19.
+    let mut kept: Vec<(u32, Vec<u32>, u32)> = Vec::new();
+    for k in 0..p1.len() {
+        let p = &p1[k];
+        let div = |q: &(u32, Vec<u32>, u32)| divides(&q.1, &p.1);
+        if !p0.iter().any(div) && !p1[k + 1..].iter().any(div) && !kept.iter().any(div) {
+            kept.push(p.clone());
+        }
+    }
+    Ok(kept)
+}
+
 /// The update as joux-2011 §2.2's Algorithm 2 states it, with the code
 /// before's `B_t`, which also drops a pair where the pair of the new lead
 /// and one of its elements has its lcm and coprime leading monomials
@@ -244,41 +282,21 @@ impl Reference {
             let open = |l: &[u32]| degree(&lcm(l, &lead)) == p.degree && !coprime(l, &lead);
             open(&leads[p.i as usize]) || open(&leads[p.j as usize])
         });
-        // P0 and P1.
-        let mut p0: Vec<RefPair> = Vec::new();
-        let mut p1: Vec<RefPair> = Vec::new();
-        for &i in &self.min {
-            let li = &self.leads[i as usize];
-            let l = lcm(li, &lead);
-            let d = degree(&l);
-            let s = self.pair_sugar(i, &lead, sugar, d);
-            let pair = RefPair {
+        let min: Vec<(u32, &[u32])> = self
+            .min
+            .iter()
+            .map(|&i| (i, self.leads[i as usize].as_slice()))
+            .collect();
+        let kept: Vec<RefPair> = kept_pairs(&min, &lead, self.bound)?
+            .into_iter()
+            .map(|(i, l, d)| RefPair {
                 i,
                 j: t,
                 lcm: l,
                 degree: d,
-                sugar: s,
-            };
-            if coprime(li, &lead) {
-                if d <= self.bound {
-                    p0.push(pair);
-                }
-            } else {
-                if d > self.bound {
-                    return Err(Overflow);
-                }
-                p1.push(pair);
-            }
-        }
-        // M and F, lines 14 to 19.
-        let mut kept: Vec<RefPair> = Vec::new();
-        for k in 0..p1.len() {
-            let p = &p1[k];
-            let div = |q: &RefPair| divides(&q.lcm, &p.lcm);
-            if !p0.iter().any(div) && !p1[k + 1..].iter().any(div) && !kept.iter().any(div) {
-                kept.push(p.clone());
-            }
-        }
+                sugar: self.pair_sugar(i, &lead, sugar, d),
+            })
+            .collect();
         self.pairs.extend(kept);
         // G_min, lines 21 to 27.
         let divided = self
@@ -336,10 +354,10 @@ pub(crate) fn written<'a, M: Format>(
 /// sugars, and the update's buffers.
 pub(crate) struct Engine<M: Format> {
     pub(crate) table: Table<M>,
-    basis: Basis<Gf31, Rank1>,
+    pub(crate) basis: Basis<Gf31, Rank1>,
     pub(crate) pairs: PairSet<M::Word>,
-    sugar: Vec<u32>,
-    new: NewPairs<M::Word>,
+    pub(crate) sugar: Vec<u32>,
+    pub(crate) new: NewPairs<M::Word>,
     field: Gf31,
 }
 
@@ -380,7 +398,7 @@ impl<M: Format> Engine<M> {
         let got = got.map_err(|halt| match halt {
             Halt::Overflow => Limit::Overflow,
             Halt::Size => Limit::Size,
-            Halt::Stop(_) | Halt::Misfit(_) | Halt::Handover | Halt::Outworked => {
+            Halt::Stop(_) | Halt::Misfit(_) | Halt::Handover | Halt::Outworked | Halt::Threads => {
                 panic!("an update under an unbounded budget halted: {halt:?}")
             }
         });

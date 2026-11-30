@@ -8,11 +8,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use grobx::Outcome;
-use grobx_checker::Mode;
 
 use crate::common::systems::Q_BOUND;
 use crate::common::{
-    EDGE_BASES, P, P31, Rng, assert_accepted, params, reported, run, with_cofactors,
+    EDGE_BASES, P, P31, Rng, checked, params, reported, run, run_certified, with_cofactors,
 };
 use crate::orders::{accepted_in, assert_canonical};
 use crate::q::{accepted_q, assert_canonical_q};
@@ -351,9 +350,9 @@ fn echelon_lines(case: &str, outcome: &Outcome) -> Vec<Line> {
 
 /// Test 6, input-redundancy-time.1, .8: the edge cases over 65521, 7, and
 /// 2^31 − 1 in grevlex, signatures on and off, with the report: each basis
-/// canonical, as written over 65521, and the one with cofactors, whose
-/// generators stay as read, which the checker accepts in the exact mode;
-/// in lex and `block:1` and over ℚ, the same.
+/// canonical, as written over 65521, and the one with the checker, whose
+/// generators stay as read, which the exact checker certifies; in lex and
+/// `block:1` and over ℚ, the same.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
@@ -361,24 +360,23 @@ fn the_edge_cases() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
                 let mut plain = reported(params(0x1d0e));
-                plain.signatures = signatures;
+                plain.options.signatures = signatures;
                 let outcome = run(&text, &plain);
                 let name = format!("{case} over {p}, signatures {signatures}");
                 echelon_lines(&name, &outcome);
-                let basis = outcome.basis.unwrap();
-                let mut with = with_cofactors(0x1d0e);
-                with.signatures = signatures;
-                let outcome = run(&text, &with);
-                assert_eq!(outcome.basis.as_deref(), Some(basis.as_str()), "{name}");
+                let basis = outcome.basis;
+                let mut with = checked(0x1d0e);
+                with.options.signatures = signatures;
+                let outcome = run_certified(&text, &with);
+                assert_eq!(outcome.basis, basis, "{name}");
                 assert_canonical(&name, &text, &basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
             }
             for order in ["lex", "block:1"] {
                 let name = format!("{case} over {p} in {order}");
-                let with = accepted_in(&name, &text, order, Mode::Exact);
+                let with = accepted_in(&name, &text, order);
                 let mut plain = reported(params(0x1d0e));
                 plain.order = order.parse().unwrap();
                 let outcome = run(&text, &plain);
@@ -397,8 +395,8 @@ fn the_edge_cases() {
 
 /// Test 7, input-redundancy-time.1 to .4: the redundant systems over 65521,
 /// 7, 2^31 − 1, and ℚ, signatures on and off, the echelon on and off, 8
-/// seeds each: each basis canonical and the one with cofactors, which the
-/// checker accepts in the exact mode.
+/// seeds each: each basis canonical and the one with the checker, which
+/// the exact checker certifies.
 #[test]
 fn redundant_systems() {
     for p in [P, 7, P31, 0] {
@@ -406,24 +404,22 @@ fn redundant_systems() {
             let (names, gens) = redundant(p, seed);
             let instance = text(p, &names, &gens);
             let case = format!("redundant over {p}, seed {seed}");
-            let with = run(&instance, &with_cofactors(seed));
-            let basis = with.basis.clone().unwrap();
+            let with = run_certified(&instance, &checked(seed));
+            let basis = with.basis.clone();
             if p == 0 {
                 assert_canonical_q(&case, &instance, &basis, "grevlex");
                 assert_eq!(accepted_q(&case, &instance, "grevlex").basis, with.basis);
             } else {
                 assert_canonical(&case, &instance, &basis, "grevlex");
-                assert_accepted(&case, &instance, &with, Mode::Exact);
             }
             for signatures in [true, false] {
                 for echelon in [true, false] {
                     let mut plain = params(seed);
-                    plain.signatures = signatures;
-                    plain.echelon = echelon;
+                    plain.options.signatures = signatures;
+                    plain.options.echelon = echelon;
                     let outcome = run(&instance, &plain);
                     assert_eq!(
-                        outcome.basis.as_deref(),
-                        Some(basis.as_str()),
+                        outcome.basis, basis,
                         "{case}, signatures {signatures}, echelon {echelon}"
                     );
                 }
@@ -461,15 +457,15 @@ fn the_echelon_line() {
                 assert_eq!(line.num("columns"), columns(&taken), "{case}: {line:?}");
             }
             let mut with = reported(with_cofactors(seed));
-            with.signatures = seed % 2 == 0;
+            with.options.signatures = seed % 2 == 0;
             let lines = lines_of(&run(&instance, &with));
             assert!(of(&lines, "echelon").is_empty(), "{case} with cofactors");
             let mut checked = reported(params(seed));
-            checked.checker = Some(grobx::CheckerMode::Exact);
+            checked.options.checker = Some(grobx::CheckerMode::Exact);
             let lines = lines_of(&run(&instance, &checked));
             assert!(of(&lines, "echelon").is_empty(), "{case} with the checker");
             let mut off = reported(params(seed));
-            off.echelon = false;
+            off.options.echelon = false;
             let lines = lines_of(&run(&instance, &off));
             assert!(
                 of(&lines, "echelon").is_empty(),
@@ -492,7 +488,7 @@ fn the_echelon_line() {
         let lines = echelon_lines(&case, &outcome);
         assert!(lines.len() >= 2, "{case}: a learn and a replay at least");
         let mut with = reported(with_cofactors(seed));
-        with.signatures = seed % 2 == 0;
+        with.options.signatures = seed % 2 == 0;
         let all = lines_of(&run(&instance, &with));
         assert!(of(&all, "echelon").is_empty(), "{case} with cofactors");
         for line in &lines {

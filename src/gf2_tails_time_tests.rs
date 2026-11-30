@@ -92,7 +92,7 @@ fn calls(system: &str, p: u64) -> Vec<(String, Params)> {
     let mut out = Vec::new();
     for signatures in [false, true] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.signatures = signatures;
+        params.options.signatures = signatures;
         out.push((
             format!("{system} over {p}, signatures {signatures}"),
             params,
@@ -141,24 +141,23 @@ fn every_result_stays() {
                 let on = call(&text, &params, true);
                 let off = call(&text, &params, false);
                 assert_eq!(on.basis, off.basis, "{name}: the bases");
-                assert_eq!(on.stopped, off.stopped, "{name}: the stops");
-                assert_eq!(on.certified, off.certified, "{name}: the verdicts");
-                assert_eq!(on.flaw, off.flaw, "{name}: the flaws");
-                assert!(on.basis.is_some(), "{name}: a basis");
+                // Both returned an outcome: neither stopped, and the
+                // checker, where asked, accepted both.
+                assert!(!on.basis.is_empty(), "{name}: a basis");
                 changed += tails_lines(&on)
                     .iter()
                     .map(|l| count(l, "changed"))
                     .sum::<usize>();
             }
             let mut params = reported(MonomialOrder::Grevlex);
-            params.cofactors = true;
-            params.checker = Some(CheckerMode::Exact);
+            params.options.cofactors = true;
+            params.options.checker = Some(CheckerMode::Exact);
             if built(&params).is_err() {
                 continue;
             }
             let name = format!("{system} over {p} with cofactors");
+            // An outcome of the exact checker: it certified.
             let checked = call(&text, &params, true);
-            assert_eq!(checked.certified, Some(true), "{name}: certified");
             assert!(
                 tails_lines(&checked).is_empty(),
                 "{name}: no inter-reduction where the run tracks cofactors"

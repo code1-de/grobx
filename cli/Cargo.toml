@@ -27,9 +27,10 @@ grobx = { path = "..", default-features = false }
 # The core's features, passed on: a build without one leaves it out of the
 # core (`../Cargo.toml`, `[features]`).
 [features]
-default = ["cofactors", "checker"]
+default = ["cofactors", "checker", "threads"]
 cofactors = ["grobx/cofactors"]
 checker = ["cofactors", "grobx/checker"]
+threads = ["grobx/threads"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

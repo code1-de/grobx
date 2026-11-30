@@ -33,6 +33,8 @@ static GLOBAL: grobx::Allocator = grobx::Allocator;
 // test-build-time.3 design-checked -- the shared modules stay where they were, declared here by #[path], not moved into tests/suite/ (not measured)
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../flint/mod.rs"]
+mod flint_bridge;
 #[path = "../large/mod.rs"]
 mod large;
 #[path = "../orders/mod.rs"]
@@ -46,14 +48,16 @@ mod accept;
 mod accept_tuning;
 mod api;
 mod back_substitution_time;
+mod bad_generator;
 mod bivium_gap;
 mod budget;
 mod call_report;
 mod call_report_q;
 mod call_report_tuning;
 mod cancel_check_race;
-mod checker_points_abort;
+mod checker_bounded;
 mod checker_stop_latency;
+mod checker_surface;
 mod cofactor_stop_latency;
 mod cofactors;
 mod column_index_peak;
@@ -72,17 +76,17 @@ mod fglm_edge;
 mod fglm_random;
 mod fglm_replay;
 mod fglm_tuning;
+mod flint_mpoly;
 mod formats;
-mod gf2_input_time;
 mod gf2_reduction_time;
 mod gf2_signature_losses;
 mod gf2_update_time;
 mod handover_time;
+mod hard_memory_ceiling;
 mod helper_copies;
 mod hygiene_notes;
 mod hygiene_scans;
 mod input_redundancy;
-mod instance_grammar;
 mod large_field;
 mod large_primes;
 mod layout;
@@ -109,6 +113,7 @@ mod plain_update_time;
 mod plain_zero_pairs_time;
 mod plain_zero_time;
 mod product_lookup_time;
+mod python_report_temp_dir;
 mod q_api;
 mod q_basis_text_time;
 mod q_crt;

@@ -1,10 +1,12 @@
 //! The replay's guards against a record that is not a learn run's: each tampered record, replayed
 //! on the instance and prime it was learned on, is a misfit, never a panic or a basis.
 
+use crate::id::RowId;
+use crate::report_tests::{Shared, lines};
 use crate::shared_tests::params;
 use crate::systems::dense;
 use crate::trace::{NoTrace, Record};
-use crate::{Error, learn, replay};
+use crate::{Error, MonomialOrder, ReportSink, learn, replay};
 
 /// A tampering of a record, by name.
 type Tamper = (&'static str, fn(&mut Record));
@@ -26,6 +28,16 @@ const TAMPERS: &[Tamper] = &[
         r.steps[0].entered.push(first);
     }),
     ("a step's lead moved", |r| r.steps[0].leads[0] += 1),
+    ("a step's pivot row there twice", |r| {
+        let n = r.variables;
+        let step = &mut r.steps[0];
+        let pivot = (0..step.elements.len())
+            .find(|&j| !step.reductees.contains(&RowId::at(j)))
+            .expect("a step with a pivot row");
+        step.elements.push(step.elements[pivot]);
+        step.multipliers
+            .extend_from_within(pivot * n..(pivot + 1) * n);
+    }),
     ("an input lead past every format", |r| {
         let lead = r
             .inputs
@@ -43,9 +55,8 @@ fn a_tampered_record_misfits() {
     let mut failures = Vec::new();
     for signatures in [false, true] {
         let mut p = params(1);
-        p.signatures = signatures;
+        p.options.signatures = signatures;
         let (_, record) = learn(&text, &p, &mut NoTrace).expect("the learn call");
-        let record = record.expect("a record");
         assert!(
             !record.steps.is_empty() && !record.steps[0].entered.is_empty(),
             "signatures {signatures}: a record with a step"
@@ -74,13 +85,42 @@ fn a_tampered_record_misfits() {
                 tampered.steps.insert(0, unbuilt.clone());
             }
             tampered.steps[want - 1].entered.push(u32::MAX);
-            match replay(&text, &p, &tampered, &mut NoTrace) {
+            let sink = Shared::default();
+            let mut reported = params(1);
+            reported.options.signatures = signatures;
+            reported.options.report = true;
+            reported.options.report_sink = Some(ReportSink::new(sink.clone()));
+            let step_field = want.to_string();
+            match replay(&text, &reported, &tampered, &mut NoTrace) {
                 Err(Error::Misfit { step }) if step as usize == want => {}
                 got @ (Ok(_) | Err(_)) => failures.push(format!(
                     "the misfit's step, an unbuilt step before {before}, signatures {signatures}: {got:?}"
                 )),
             }
+            let ran = [("outcome", "misfit"), ("step", step_field.as_str())];
+            if !lines(&sink.text()).iter().any(|l| l.is("ran", &ran)) {
+                failures.push(format!(
+                    "no ran line of a misfit at step {want}, signatures {signatures}: {report}",
+                    report = sink.text()
+                ));
+            }
         }
+    }
+
+    // fglm-lex.20: a changed record whose grevlex basis is not
+    // zero-dimensional misfits one step past its last.
+    let curve = "x,y,z\n65521\nx*y-1,\nx*z-1\n";
+    let (_, mut changed) = learn(curve, &params(1), &mut NoTrace).expect("the learn call");
+    changed.changed = true;
+    let past = changed.steps.len() + 1;
+    changed.order = MonomialOrder::Lex;
+    let mut lex = params(1);
+    lex.order = MonomialOrder::Lex;
+    match replay(curve, &lex, &changed, &mut NoTrace) {
+        Err(Error::Misfit { step }) if step as usize == past && past > 1 => {}
+        got @ (Ok(_) | Err(_)) => failures.push(format!(
+            "a changed record of a curve, a misfit at step {past}: {got:?}"
+        )),
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }

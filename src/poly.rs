@@ -5,13 +5,14 @@ use std::cell::Cell;
 use std::ops::Range;
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, PROBE, Site};
-use crate::field::Field;
+use crate::field::{Field, monic};
 use crate::halt::Halt;
 use crate::id::{ElementId, MonoId};
 use crate::module::Module;
 use crate::monomial::Format;
-use crate::narrow::{Narrow, Size};
+use crate::narrow::Narrow;
 #[cfg(test)]
 use crate::order::Order;
 use crate::table::{PLACE, Table};
@@ -143,11 +144,7 @@ impl<F: Field, D: Module> Poly<F, D> {
     /// leading coefficient has no inverse: over several lanes, 0 at one
     /// lane.
     pub(crate) fn try_monic(&mut self, field: &F) -> Option<F::Coef> {
-        let s = field.inv(self.coefs[0])?;
-        for c in &mut self.coefs {
-            *c = field.mul(*c, s);
-        }
-        Some(s)
+        monic(field, &mut self.coefs)
     }
 }
 
@@ -202,6 +199,14 @@ impl Exponents {
     /// No exponent.
     pub(crate) fn new() -> Exponents {
         Exponents::with_capacity(0)
+    }
+
+    // hard-memory-ceiling.19 design-checked -- the room of a vector of exponents is the bytes it starts in and the words it widens to where one passes a byte, which the old bytes stand beside, not the bytes alone, whose widening no step that writes the exponents could ask room for (not measured)
+    /// Room for a vector of `cells` exponents made by `with_capacity` and
+    /// written whole, as the bytes it starts in and the words it may widen
+    /// to; a stop where `blocks::room` refuses them.
+    pub(crate) fn room(cells: usize) -> Result<(), Stop> {
+        blocks::room(cells.saturating_mul(size_of::<u8>() + size_of::<u32>()))
     }
 
     /// The exponents held.
@@ -293,12 +298,23 @@ impl Exponents {
         }
     }
 
-    /// Every exponent as `u32`, in order.
+    /// Every exponent as `u32`, in order: what the crate's unit tests read.
+    #[cfg(test)]
     pub(crate) fn values(&self) -> impl Iterator<Item = u32> + '_ {
+        self.values_in(0..self.len())
+    }
+
+    /// The exponents at `range` as `u32`, in order.
+    pub(crate) fn values_in(&self, range: Range<usize>) -> impl Iterator<Item = u32> + '_ {
+        debug_assert!(
+            range.end <= self.len(),
+            "{range:?} of {len}",
+            len = self.len()
+        );
         // One of the two is empty.
         let (bytes, words): (&[u8], &[u32]) = match self {
-            Exponents::Bytes(v) => (v, &[]),
-            Exponents::Words(v) => (&[], v),
+            Exponents::Bytes(v) => (&v[range], &[]),
+            Exponents::Words(v) => (&[], &v[range]),
         };
         bytes
             .iter()
@@ -374,11 +390,19 @@ impl<F: Field, D: Module> Basis<F, D> {
     }
 
     /// Adds a nonzero monic element: its index, or `Size` where the
-    /// element's id passes what a u32 id numbers, nothing added. A redundant
+    /// element's id passes what a u32 id numbers, or a stop where
+    /// `blocks::room` refuses the arrays' growth, nothing added. A redundant
     /// element joins the basis but not `G_min`.
-    pub(crate) fn push(&mut self, poly: Poly<F, D>, redundant: bool) -> Result<ElementId, Size> {
+    pub(crate) fn push(&mut self, poly: Poly<F, D>, redundant: bool) -> Result<ElementId, Halt> {
         debug_assert!(!poly.is_zero());
         let i = ElementId::new(self.elements.len())?;
+        blocks::room_for(&self.lead, 1)?;
+        blocks::room_for(&self.length, 1)?;
+        blocks::room_for(&self.redundant, 1)?;
+        if !redundant {
+            blocks::room_for(&self.min, 1)?;
+        }
+        blocks::room_for(&self.elements, 1)?;
         self.lead.push(poly.lead());
         self.length.push(poly.len().narrow());
         self.redundant.push(redundant);

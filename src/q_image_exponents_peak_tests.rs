@@ -19,10 +19,10 @@ use crate::lift::{Part, append, merge};
 use crate::lift_rest_tests::pair_image;
 use crate::poly::{EXPONENTS_IN_WORDS, Exponents, Sparse};
 use crate::rebuilt_reducer_tests::reported;
-use crate::shared_tests::{L1, W1, W2, learn, lift_params};
+use crate::shared_tests::{L1, W1, W2, learn, lift_params, stop_of};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_sparse};
-use crate::{CheckerMode, MonomialOrder, Outcome, Params, Stop};
+use crate::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop};
 
 /// Two systems over x, y, z whose second element's tail holds an exponent
 /// of 300, past a byte, and 255, the most a byte holds; both compute in
@@ -45,11 +45,16 @@ const TEN: &str = "x1,x2,x3,x4,x5,x6,x7,x8,x9,x10\n0\n\
                    x5*x6-x7+2\n";
 
 /// The call of `text` with every exponent vector in `u32` where `words`.
-fn call(text: &str, params: &Params, words: bool) -> Outcome {
+fn attempt(text: &str, params: &Params, words: bool) -> Result<Outcome, Error> {
     EXPONENTS_IN_WORDS.set(words);
     let outcome = crate::groebner(text, params);
     EXPONENTS_IN_WORDS.set(false);
-    outcome.unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
+    outcome
+}
+
+/// As `attempt`, where the call returns an outcome.
+fn call(text: &str, params: &Params, words: bool) -> Outcome {
+    attempt(text, params, words).unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
 }
 
 /// Asserts that the call of `text` returns with bytes what it returns
@@ -62,9 +67,6 @@ fn pair(name: &str, text: &str, params: &Params) -> Outcome {
         bytes.cofactors, words.cofactors,
         "{name}: the cofactor texts"
     );
-    assert_eq!(bytes.stopped, words.stopped, "{name}: the stops");
-    assert_eq!(bytes.certified, words.certified, "{name}: the verdicts");
-    assert_eq!(bytes.flaw, words.flaw, "{name}: the flaws");
     assert_eq!(bytes.stats, words.stats, "{name}: the stats");
     bytes
 }
@@ -110,10 +112,10 @@ fn every_result_stays() {
     for (system, text) in &texts {
         for signatures in [false, true] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.signatures = signatures;
+            params.options.signatures = signatures;
             let name = format!("{system}, signatures {signatures}");
             let outcome = pair(&name, text, &params);
-            assert!(outcome.basis.is_some(), "{name}: a basis");
+            assert!(!outcome.basis.is_empty(), "{name}: a basis");
         }
     }
     let eliminable = "x,y,z\n0\nx+z,\nz^2+1\n";
@@ -131,18 +133,18 @@ fn every_result_stays() {
         ("wide 0", WIDE[0].to_string()),
     ] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if built(&params).is_err() {
             continue;
         }
         let name = format!("{name} with cofactors");
         let outcome = pair(&name, &text, &params);
+        // An outcome of a call with the checker is certified.
         assert!(outcome.cofactors.is_some(), "{name}: the cofactor text");
-        assert_eq!(outcome.certified, Some(true), "{name}: certified");
     }
     let mut params = reported(MonomialOrder::Grevlex);
-    params.memory = Some(crate::os::resident() + (1 << 30));
+    params.options.memory = Some(crate::blocks::held() + (1 << 30));
     pair(
         "sparse5-1 under a ceiling",
         &random_sparse(5, 0, 1),
@@ -349,19 +351,18 @@ fn a_merge_across_widths() {
 #[test]
 fn a_stop_in_the_lift() {
     for text in [random_sparse(4, 0, 1), WIDE[0].to_string()] {
-        let full = call(&text, &reported(MonomialOrder::Grevlex), false)
-            .basis
-            .unwrap();
+        let full = call(&text, &reported(MonomialOrder::Grevlex), false).basis;
         for words in [false, true] {
             for ms in [0, 1, 2, 4, 8, 16, 32] {
                 let mut params = reported(MonomialOrder::Grevlex);
-                params.deadline = Some(Duration::from_millis(ms));
-                let outcome = call(&text, &params, words);
+                params.options.deadline = Some(Duration::from_millis(ms));
                 let name = format!("{ms} ms, words {words}, on\n{text}");
-                match outcome.stopped {
-                    Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{name}: {outcome:?}"),
-                    None => assert_eq!(outcome.basis.unwrap(), full, "{name}"),
-                    Some(Stop::Cancel | Stop::Memory) => panic!("{name}: {outcome:?}"),
+                match attempt(&text, &params, words) {
+                    Ok(outcome) => assert_eq!(outcome.basis, full, "{name}"),
+                    Err(e) => {
+                        let stop = stop_of(&e).map(|s| s.0);
+                        assert_eq!(stop, Some(Stop::Deadline), "{name}: {e:?}");
+                    }
                 }
             }
         }

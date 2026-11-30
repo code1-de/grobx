@@ -133,8 +133,8 @@ fn the_round_lines_name_the_stages() {
     // round.
     for text in [copies(10, P, 3), random_square(P, 4)] {
         let mut params: Params = params_in("grevlex", 0xa107);
-        params.report = true;
-        params.signatures = false;
+        params.options.report = true;
+        params.options.signatures = false;
         let outcome = grobx::groebner(&text, &params).unwrap();
         let report = outcome.report.unwrap();
         let rounds: Vec<&str> = report.lines().filter(|l| l.contains(" round ")).collect();

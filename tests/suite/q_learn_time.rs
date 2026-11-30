@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use grobx::{CheckerMode, Stop};
+use grobx::{CheckerMode, Error, Stop};
 
 use crate::common::{
     EDGE_GENERATORS, FAR_DEADLINE, bounded_in, dense, params_in, random_square, run,
@@ -44,17 +44,11 @@ fn orders_and_the_checker() {
         ("square-2", random_square(0, 2), "block:2"),
     ] {
         let mut checked = with_cofactors_in(order, 3);
-        checked.checker = Some(CheckerMode::Exact);
-        checked.deadline = Some(FAR_DEADLINE);
+        checked.options.checker = Some(CheckerMode::Exact);
+        checked.options.deadline = Some(FAR_DEADLINE);
+        // Certified inside the call: `run` panics on `Error::Rejected`.
         let outcome = run(&text, &checked);
-        let basis = outcome.basis.as_deref().unwrap();
-        assert_canonical_q(name, &text, basis, order);
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{name} in {order}: {flaw:?}",
-            flaw = outcome.flaw
-        );
+        assert_canonical_q(name, &text, &outcome.basis, order);
     }
     let (l1, l2) = (2_147_483_647_u64, 2_147_483_629_u64);
     for (case, text) in [
@@ -79,8 +73,16 @@ fn orders_and_the_checker() {
 #[test]
 fn a_bound_stops_a_call_over_q() {
     let mut p = params_in("grevlex", 1);
-    p.deadline = Some(Duration::from_millis(1));
-    let outcome = grobx::groebner(&dense(5, 3, 0, 1), &p).unwrap();
-    assert!(outcome.basis.is_none(), "{outcome:?}");
-    assert_eq!(outcome.stopped, Some(Stop::Deadline));
+    p.options.deadline = Some(Duration::from_millis(1));
+    let got = grobx::groebner(&dense(5, 3, 0, 1), &p);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }

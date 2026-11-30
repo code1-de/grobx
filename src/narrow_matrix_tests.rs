@@ -23,6 +23,7 @@
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::Stop;
 use crate::band_tests::{reduce_run, reducer_of};
 use crate::budget::Budget;
 use crate::cofactors::NoCofactors;
@@ -30,18 +31,18 @@ use crate::columns::{self, Columns};
 use crate::cyclic_gap_tests::{Random, long, short};
 use crate::f4;
 use crate::field::{BAND, Gf31};
-use crate::id::{RowId, RowSource};
-use crate::matrix::{
-    self, Buffers, Combine, Matrix, Modes, NARROW_BOUND, Pivot, Reduced, Reduction,
-};
+use crate::id::{Pivot, RowId, RowSource};
+use crate::matrix::{self, Buffers, Combine, Matrix, Modes, NARROW_BOUND, Reduction};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::{Grevlex, Lex, Order};
 use crate::poly::Basis;
 use crate::rebuilt_reducer_tests::{element, same};
 use crate::shared_tests::budget;
+use crate::sweep::Reduced;
 use crate::systems::Rng;
 use crate::table::Table;
+use crate::waves;
 
 /// A made row as the test compares it: the row it was made from, its
 /// columns, and its coefficients.
@@ -62,7 +63,8 @@ fn made(rows: &[Reduced<Gf31>]) -> Vec<Row> {
 
 /// A pivot as the test compares it: 0 for none, 1 and the row for a row
 /// of the matrix, 2 and the index for a made row.
-fn pivot(p: Pivot) -> (u8, usize) {
+/// `blocks_at_once_board_tests.rs` takes it too.
+pub(crate) fn pivot(p: Pivot) -> (u8, usize) {
     match p {
         Pivot::None => (0, 0),
         Pivot::Row(r) => (1, r.index()),
@@ -196,8 +198,10 @@ fn a_narrow_matrix_reduces_as_its_wide_twin() {
                         &mut NoCofactors,
                         &mut budget(),
                         &mut Buffers::new(),
+                        false,
                     )
                     .unwrap()
+                    .made
                 };
                 assert_eq!(
                     made(&inter(&inter_wide)),
@@ -219,7 +223,7 @@ fn a_narrow_vector_widens_in_place() {
         let narrow = Columns::of(true, &entries);
         let mut widened = Columns::of(true, &entries);
         // A chunk of 7 entries, so that the widening crosses chunks.
-        widened.widen(7, |_| Ok::<(), ()>(())).unwrap();
+        widened.widen(7, |_| Ok::<(), Stop>(())).unwrap();
         let wide = Columns::of(false, &entries);
         let read = |c: &Columns| (0..c.len()).map(|i| c.entry(i)).collect::<Vec<usize>>();
         assert_eq!(read(&narrow), entries, "{len} entries narrow");
@@ -277,7 +281,7 @@ fn narrow_builds_in<O: Order<Dense16> + Copy>(order: O, order_name: &str) {
                 let given: Vec<RowSource> = m.matrix.rows[..m.matrix.given].to_vec();
                 let name = format!("{order_name}, {shape_name}, p {p}, seed {seed}");
                 let build = |m: &mut Random, bufs: &mut Buffers<Gf31>| {
-                    matrix::build(
+                    waves::build(
                         &mut m.table,
                         &m.basis,
                         &order,
@@ -395,7 +399,7 @@ fn a_build_widens_at_its_bound() {
         multiplier: one,
     };
     let build = |table: &mut Table<Dense16>, given: RowSource, bufs: &mut Buffers<Gf31>| {
-        matrix::build(table, &basis, &Grevlex, vec![given], bufs, &mut budget()).unwrap()
+        waves::build(table, &basis, &Grevlex, vec![given], bufs, &mut budget()).unwrap()
     };
     let rows = |table: &mut Table<Dense16>| {
         matrix::build_rows(

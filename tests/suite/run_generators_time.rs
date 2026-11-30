@@ -1,28 +1,26 @@
 //! run-generators-time, the item's integration tests: calls whose runs
 //! read the generators once and whose replays take their echelon from the
-//! record return what calls with cofactors return, which take the
-//! generators as read and which the exact checker accepts; and the errors
-//! of a text at their lines
+//! record return what calls with the checker return, which take the
+//! generators as read and which the exact checker certifies; and the errors
+//! of a text in their generators
 //! (`iterations/0087-run-generators-time/plan.md`, _Test code_, 7 to 12).
 
-use grobx::Error;
-use grobx_checker::Mode;
+use grobx::{BadGenerator, Error, Place};
 
-use crate::common::{EDGE_GENERATORS, P, P31, assert_accepted, params, run, with_cofactors};
+use crate::common::{EDGE_GENERATORS, P, P31, checked, params, run, run_certified};
 use crate::input_redundancy::{redundant, text};
 use crate::q::accepted_q;
 
-/// Over GF(p): the call without cofactors returns the basis text of the
-/// call with them, which the exact checker accepts.
+/// Over GF(p): the call without the checker returns the basis text of the
+/// call with the exact checker, which certifies it.
 fn same_over_gfp(case: &str, instance: &str) {
-    let with = run(instance, &with_cofactors(1));
-    assert_accepted(case, instance, &with, Mode::Exact);
+    let with = run_certified(instance, &checked(1));
     let without = run(instance, &params(1));
     assert_eq!(without.basis, with.basis, "{case}\n{instance}");
 }
 
-/// Over ℚ: the call without cofactors returns the basis text of the call
-/// with them, which `accepted_q` checks.
+/// Over ℚ: the call without the checker returns the basis text of the call
+/// with it, which `accepted_q` checks.
 fn same_over_q(case: &str, instance: &str) {
     let with = accepted_q(case, instance, "grevlex");
     let without = run(instance, &params(1));
@@ -75,29 +73,39 @@ fn error(instance: &str) -> Error {
     }
 }
 
-/// Test 10, run-generators-time.3: errors at their lines, the first in
+/// Test 10, run-generators-time.3: errors in their generators, the first in
 /// the text's order.
 #[test]
-fn errors_at_their_lines() {
-    // Over GF(65521) a denominator 65521 at line 5 before a syntax error
-    // at line 7.
+fn errors_in_their_generators() {
+    let no_inverse = |index, generator| Error::NoInverse {
+        at: BadGenerator::new(index, generator),
+    };
+    let syntax = |index, generator| Error::Syntax {
+        place: Place::Generator(BadGenerator::new(index, generator)),
+        expected: "a term",
+    };
+    // Over GF(65521) a denominator 65521 in generator 2 before a syntax
+    // error in 4.
     let instance = format!("x,y\n{P}\nx+y,\nx-y,\n1/65521*x,\ny,\nx+*y\n");
-    assert_eq!(error(&instance), Error::NoInverse { line: 5 });
-    // The syntax error at line 4 before the denominator at line 6.
+    assert_eq!(error(&instance), no_inverse(2, "1/65521*x"));
+    // The syntax error in generator 1 before the denominator in 3.
     let instance = format!("x,y\n{P}\nx+y,\nx+*y,\ny,\n1/65521*x\n");
-    assert!(matches!(error(&instance), Error::Syntax { line: 4, .. }));
+    assert_eq!(error(&instance), syntax(1, "x+*y"));
     // An unknown variable before a denominator 65521 in one term.
     let instance = format!("x,y\n{P}\nx+y,\nq*1/65521*x\n");
-    assert!(matches!(
+    assert_eq!(
         error(&instance),
-        Error::UnknownVariable { line: 4, .. }
-    ));
-    // Over ℚ a denominator 0 at line 4 before a syntax error at line 5.
+        Error::UnknownVariable {
+            at: BadGenerator::new(1, "q*1/65521*x"),
+            name: "q".to_string(),
+        }
+    );
+    // Over ℚ a denominator 0 in generator 1 before a syntax error in 2.
     let instance = "x,y\n0\nx+y,\n1/0*x,\nx+*y\n";
-    assert_eq!(error(instance), Error::NoInverse { line: 4 });
-    // Over ℚ the syntax error at line 4 before the denominator 0 at line 5.
+    assert_eq!(error(instance), no_inverse(1, "1/0*x"));
+    // Over ℚ the syntax error in generator 1 before the denominator 0 in 2.
     let instance = "x,y\n0\nx+y,\nx+*y,\n1/0*x\n";
-    assert!(matches!(error(instance), Error::Syntax { line: 4, .. }));
+    assert_eq!(error(instance), syntax(1, "x+*y"));
 }
 
 /// Test 11, run-generators-time.1: systems with linear redundancy over

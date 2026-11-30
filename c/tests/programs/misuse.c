@@ -18,12 +18,6 @@ static void call(const char *name, const char *text, const grobx_params *p) {
     grobx_result_free(&r);
 }
 
-static void digest(const char *name, const char *text, int out) {
-    char d[65] = "-";
-    int status = grobx_digest(text, out ? d : NULL);
-    printf("%s %d %s\n", name, status, d);
-}
-
 int main(void) {
     grobx_params p = grobx_params_new(GROBX_GREVLEX, 1, 1);
     call("null-text", NULL, &p);
@@ -46,13 +40,16 @@ int main(void) {
     q = p;
     q.checker = 3;
     call("checker-3", TINY, &q);
-    q.checker = GROBX_CHECKER_CHEAP;
-    q.points = 0;
-    call("cheap-0", TINY, &q);
-    digest("digest-null-text", NULL, 1);
-    digest("digest-null-out", "abc", 0);
-    digest("digest-not-utf8", "\xff", 1);
-    digest("digest-abc", "abc", 1);
+    q.checker = GROBX_CHECKER_ON;
+    q.error = 1.0;
+    call("error-1", TINY, &q);
+    q = p;
+    q.flags = GROBX_EXACT_REDUCTION | (UINT64_C(1) << 63);
+    grobx_result f;
+    int flagged = grobx_groebner(TINY, &q, &f);
+    printf("flags-unknown %d %llu %d %s\n", flagged, (unsigned long long)f.flags, f.basis == NULL,
+           f.error ? f.error : "-");
+    grobx_result_free(&f);
 
     grobx_cancel_set(NULL);
     grobx_cancel_free(NULL);
@@ -64,13 +61,13 @@ int main(void) {
     grobx_cancel_free(c);
 
     grobx_params n = grobx_params_new(GROBX_LEX, 7, 11);
-    printf("params %u %d %zu %zu %llu %llu %d %llu %u %u %d\n", n.order, n.blocks == NULL, n.nblocks,
+    printf("params %u %d %zu %zu %llu %llu %d %llu %u %g %llu\n", n.order, n.blocks == NULL, n.nblocks,
            n.threads, (unsigned long long)n.seed, (unsigned long long)n.deadline, n.cancel == NULL,
-           (unsigned long long)n.memory, n.checker, n.points, n.cofactors);
+           (unsigned long long)n.memory, n.checker, n.error, (unsigned long long)n.flags);
     grobx_params d = grobx_params_default();
     grobx_params e = grobx_params_default();
-    printf("default %u %d %zu %zu %d %llu %d %llu %u %u %d\n", d.order, d.blocks == NULL, d.nblocks,
+    printf("default %u %d %zu %zu %d %llu %d %llu %u %g %llu\n", d.order, d.blocks == NULL, d.nblocks,
            d.threads, d.seed != e.seed, (unsigned long long)d.deadline, d.cancel == NULL,
-           (unsigned long long)d.memory, d.checker, d.points, d.cofactors);
+           (unsigned long long)d.memory, d.checker, d.error, (unsigned long long)d.flags);
     return 0;
 }

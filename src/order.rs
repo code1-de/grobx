@@ -160,7 +160,7 @@ impl<M: Format> Order<M> for Block {
     }
 }
 
-// order-family.1 cited-checked:bachmann-1998 §2.1 -- matrix-based descriptions of monomial orderings are very general, but their realization in an actual implementation is usually rather time-consuming
+// order-family.1 cited-checked: bachmann-1998 §2.1 -- matrix-based descriptions of monomial orderings are very general, but their realization in an actual implementation is usually rather time-consuming
 /// An order of the family as a call takes it (`Params::order`), before the
 /// instance's variables are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +168,7 @@ pub enum MonomialOrder {
     /// The graded reverse lexicographic order.
     Grevlex,
     /// The degree lexicographic order. The call runs F4 in deglex, the
-    /// signature run where `Params::signatures` asks for it, as in grevlex.
+    /// signature run where `Options::signatures` asks for it, as in grevlex.
     Deglex,
     /// The lexicographic order. Where the ideal is zero-dimensional and its
     /// degree at most `fglm::MAX_STAIRCASE`, the call computes the grevlex

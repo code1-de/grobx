@@ -1,25 +1,24 @@
 //! gfp-unsolved, sub-item 1: the plain run, the engine with signatures off,
 //! through the public API: the edge cases and random systems against the
 //! signature run, the
-//! checker on its cofactors, one outcome per seed, its record, and the
+//! checker on its result, one outcome per seed, its record, and the
 //! delayed subtraction (plan.md, _Test code_).
 
 use grobx::field::{Field, Gf31};
 use grobx::id::MonoId;
 use grobx::trace::NoTrace;
 use grobx::{Outcome, Params};
-use grobx_checker::Mode;
 
 use crate::common::{
-    GF31_PRIMES, GFP_UNSOLVED_EDGE, P, P31, Rng, assert_accepted, dense, params, plain,
-    random_square, random_system, run, with_cofactors,
+    GF31_PRIMES, GFP_UNSOLVED_EDGE, P, P31, Rng, checked, dense, params, plain, random_square,
+    random_system, run, run_certified,
 };
 use crate::large::over;
 
-/// `plain` with cofactors.
-fn plain_with_cofactors(seed: u64) -> Params {
-    let mut p = with_cofactors(seed);
-    p.signatures = false;
+/// `plain` with the exact checker.
+fn plain_checked(seed: u64) -> Params {
+    let mut p = checked(seed);
+    p.options.signatures = false;
     p
 }
 
@@ -28,7 +27,7 @@ fn the_edge_cases_without_signatures() {
     for &(name, text) in GFP_UNSOLVED_EDGE {
         for p in GF31_PRIMES {
             let text = over(text, p);
-            let outcome = run(&text, &plain_with_cofactors(1));
+            let outcome = run_certified(&text, &plain_checked(1));
             assert_eq!(
                 outcome.basis,
                 run(&text, &params(1)).basis,
@@ -37,9 +36,8 @@ fn the_edge_cases_without_signatures() {
             assert_eq!(
                 outcome.basis,
                 run(&text, &plain(1)).basis,
-                "{name} over {p}: the plain run without cofactors"
+                "{name} over {p}: the plain run without the checker"
             );
-            assert_accepted(&format!("{name}-p{p}"), &text, &outcome, Mode::Exact);
         }
     }
 }
@@ -49,13 +47,12 @@ fn random_systems_without_signatures() {
     for p in [P, P31] {
         for seed in 0..30 {
             let text = random_system(p, seed);
-            let outcome = run(&text, &plain_with_cofactors(seed));
+            let outcome = run_certified(&text, &plain_checked(seed));
             assert_eq!(
                 outcome.basis,
                 run(&text, &params(seed)).basis,
                 "random-p{p}-{seed}: the signature run's basis\n{text}"
             );
-            assert_accepted(&format!("random-p{p}-{seed}"), &text, &outcome, Mode::Exact);
         }
     }
 }
@@ -77,8 +74,8 @@ fn one_seed_one_outcome() {
         let first: Outcome = run(&text, &plain(7));
         assert_eq!(first, run(&text, &plain(7)), "{stem}");
         assert_eq!(first.basis, run(&text, &plain(8)).basis, "{stem}");
-        let with = run(&text, &plain_with_cofactors(7));
-        assert_eq!(with, run(&text, &plain_with_cofactors(7)), "{stem}");
+        let with = run(&text, &plain_checked(7));
+        assert_eq!(with, run(&text, &plain_checked(7)), "{stem}");
     }
 }
 
@@ -88,7 +85,6 @@ fn one_seed_one_outcome() {
 fn a_plain_record_replays() {
     for (stem, text) in systems() {
         let (outcome, record) = grobx::learn(&text, &plain(1), &mut NoTrace).unwrap();
-        let record = record.expect("a record");
         let again = grobx::replay(&text, &plain(2), &record, &mut NoTrace).unwrap();
         assert_eq!(again.basis, outcome.basis, "{stem}");
         let other = over(&text, P31);

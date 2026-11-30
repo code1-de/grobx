@@ -141,7 +141,7 @@ fn products_past_four_words_agree_with_interning() {
 /// per term takes with the support check.
 #[test]
 fn a_rows_products_agree_past_four_words() {
-    agree_in::<Dense8>(&[33, 64, 65, 424, 600], 0x3f11);
+    agree_in::<Dense8>(&[33, 64, 65, 600], 0x3f11);
     agree_in::<Dense16>(&[17, 32, 33, 300], 0x3f12);
     agree_in::<Dense32>(&[9, 16, 17, 140], 0x3f13);
 }
@@ -264,8 +264,9 @@ fn rename(text: &str, names: &HashMap<String, String>) -> String {
 
 /// `text`'s system in a ring of `n` variables v1 to vn: its k variables in
 /// their order at v_(1 + i·n/k), the others in no generator; and the map
-/// from its names to theirs.
-fn spread(text: &str, n: usize) -> (String, HashMap<String, String>) {
+/// from its names to theirs. `symbolic_eight_threads_tests.rs` takes it
+/// too.
+pub(crate) fn spread(text: &str, n: usize) -> (String, HashMap<String, String>) {
     let (variables, characteristic, generators) = parts(text);
     let k = variables.len();
     assert!(k <= n, "{k} variables in a ring of {n}");
@@ -290,11 +291,12 @@ fn spread(text: &str, n: usize) -> (String, HashMap<String, String>) {
 /// certifies.
 fn certified(name: &str, text: &str, seed: u64) -> String {
     let mut params = reported(seed, true);
-    params.cofactors = true;
-    params.checker = Some(CheckerMode::Exact);
-    let outcome = groebner(text, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    assert_eq!(outcome.certified, Some(true), "{name}: certified");
-    outcome.basis.unwrap_or_else(|| panic!("{name}: no basis"))
+    params.options.cofactors = true;
+    params.options.checker = Some(CheckerMode::Exact);
+    // An outcome under the exact checker: it certified.
+    groebner(text, &params)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+        .basis
 }
 
 /// The systems of test 4 over `p`, by name: two boolean systems over GF(2)

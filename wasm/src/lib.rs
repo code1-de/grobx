@@ -6,27 +6,32 @@
 //! returns the length of the answer `grobx_output` points to, UTF-8 too.
 //! A pointer holds until the next call of an export. The memory may grow
 //! while a call runs, so the caller takes a fresh view of it after each.
-//! The module imports nothing.
+//! The module imports one function, `grobx.random_fill(ptr, len)`, which
+//! fills the `len` bytes at `ptr` in its memory from
+//! `crypto.getRandomValues`: the seed of the checker's draws at an error
+//! bound (`checker::random` of grobx).
 //!
-//! The request is three lines and the instance text (`MANUAL.md`,
+//! The request is four lines and the instance text (`MANUAL.md`,
 //! _Instance text_): the order's name (`MonomialOrder::from_str`), the seed
-//! in decimal digits, and `1` or `0` for whether the answer carries the
-//! cofactors. The call takes one thread, no bound, no checker, and no
-//! report: a browser has no clock and gives no resident set
-//! (`Error::Clock`, `Error::Memory`), and the page stops a call by ending
-//! the worker that runs it.
+//! in decimal digits, `1` or `0` for whether the answer carries the
+//! cofactors, and the checker: `-` for none, or an error bound in [0, 1),
+//! 0 for exact (`CheckerMode::from_value`). The call takes one
+//! thread, no bound, and no report: a browser has no clock (`Error::Clock`),
+//! the module's global allocator is not grobx's (`Error::Memory`), and the
+//! page stops a call by ending the worker that runs it.
 //!
 //! The answer is a JSON object. `version` is the crate version. Then either
 //! `basis` and `cofactors` (`MANUAL.md`, _Basis text_ and _Cofactor text_),
 //! the latter null unless asked, and `rounds`, `reduced`, and `zero`
-//! (`Stats`); or `error`, what refused the request or the call, the
-//! variant's name first where the crate refused it.
+//! (`Stats`), the checker having accepted the basis where the request asks
+//! for it; or `error`, what refused the request or the call, the variant's
+//! name first where the crate refused it, `Rejected` among them.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 
-use grobx::{Error, MonomialOrder, Params, Threads};
+use grobx::{CheckerMode, Error, MonomialOrder, Params, Threads};
 
 thread_local! {
     /// The request, as `grobx_input` sized it and the caller wrote it.
@@ -86,7 +91,7 @@ fn answer(request: &[u8]) -> String {
 fn read(request: &[u8]) -> Result<(Params, &str), String> {
     let request =
         std::str::from_utf8(request).map_err(|e| format!("the request is not UTF-8: {e}"))?;
-    let mut lines = request.splitn(4, '\n');
+    let mut lines = request.splitn(5, '\n');
     let mut next = |what: &str| {
         lines
             .next()
@@ -99,10 +104,23 @@ fn read(request: &[u8]) -> Result<(Params, &str), String> {
         "0" => false,
         other => return Err(format!("cofactors {other:?}: 1 or 0")),
     };
+    let checker = checker(next("checker")?)?;
     let text = next("instance")?;
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::MIN), seed);
-    params.cofactors = cofactors;
+    params.options.cofactors = cofactors;
+    params.options.checker = checker;
     Ok((params, text))
+}
+
+/// The checker `line` names: `-` for none, or what `CheckerMode::from_value`
+/// reads, an error bound in [0, 1), 0 for exact.
+fn checker(line: &str) -> Result<Option<CheckerMode>, String> {
+    if line == "-" {
+        return Ok(None);
+    }
+    CheckerMode::from_value(line)
+        .map(Some)
+        .ok_or_else(|| format!("checker {line:?}: - or an error bound in [0, 1), 0 for exact"))
 }
 
 /// The seed `digits` names: decimal digits alone, as the CLI reads a
@@ -119,14 +137,8 @@ fn seed(digits: &str) -> Result<u64, String> {
 /// gave no basis.
 fn call(text: &str, params: &Params) -> Result<String, String> {
     let outcome = grobx::groebner(text, params).map_err(|e| refused(&e))?;
-    if let Some(stop) = outcome.stopped {
-        return Err(format!("the call stopped: {name}", name = stop.name()));
-    }
-    let basis = outcome
-        .basis
-        .ok_or_else(|| "the call gave no basis".to_string())?;
     let mut out = String::from(",\"basis\":");
-    push_json(&mut out, &basis);
+    push_json(&mut out, &outcome.basis);
     out.push_str(",\"cofactors\":");
     match &outcome.cofactors {
         Some(cofactors) => push_json(&mut out, cofactors),
@@ -146,8 +158,8 @@ fn call(text: &str, params: &Params) -> Result<String, String> {
     Ok(out)
 }
 
-/// The crate's error, its variant's name first, as the Python module's
-/// `grobx.Error` gives it.
+/// The crate's error, its variant's name (`Error::name`) first, then its
+/// message.
 fn refused(e: &Error) -> String {
     format!("{name}: {e}", name = e.name())
 }
@@ -191,9 +203,9 @@ mod tests {
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{text:?} is no JSON: {e}"))
     }
 
-    /// The request of `order`, `seed`, `cofactors`, and `text`.
-    fn request(order: &str, seed: &str, cofactors: &str, text: &str) -> Vec<u8> {
-        format!("{order}\n{seed}\n{cofactors}\n{text}").into_bytes()
+    /// The request of `order`, `seed`, `cofactors`, `checker`, and `text`.
+    fn request(order: &str, seed: &str, cofactors: &str, checker: &str, text: &str) -> Vec<u8> {
+        format!("{order}\n{seed}\n{cofactors}\n{checker}\n{text}").into_bytes()
     }
 
     /// The error the answer to `request` gives, or a failure where it gives
@@ -213,39 +225,46 @@ mod tests {
 
     /// The answer carries what `grobx::groebner` returns for the same
     /// parameters, in every order and over GF(p) and Q, with the cofactors
-    /// where asked, and refuses every malformed request with a message.
+    /// where asked and under a checker where one is asked, and refuses
+    /// every malformed request with a message.
     #[test]
     fn answer_carries_the_call_or_why_not() {
         let mut failures = Vec::new();
         let cases = [
-            ("grevlex", "7", "0", GF7),
-            ("grevlex", "7", "1", GF7),
-            ("deglex", "7", "1", GF7),
-            ("lex", "0", "0", GF7),
-            ("block:1", "18446744073709551615", "1", GF7),
+            ("grevlex", "7", "0", "-", GF7),
+            ("grevlex", "7", "1", "-", GF7),
+            ("grevlex", "7", "0", "0.0", GF7),
+            ("grevlex", "7", "1", "0", GF7),
+            ("grevlex", "7", "0", "1e-20", GF7),
+            ("deglex", "7", "1", "-", GF7),
+            ("lex", "0", "0", "1e-20", GF7),
+            ("block:1", "18446744073709551615", "1", "-", GF7),
             (
                 "grevlex",
                 "3",
                 "1",
+                "1e-20",
                 "x,y,z\n0\nx^2+1/3*y*z-1,\n2*x*y-z,\nz^3-x\n",
             ),
             (
                 "lex",
                 "3",
                 "0",
+                "-",
                 "x,y,z\n65521\nx+y+z,\nx*y+y*z+z*x,\nx*y*z-1\n",
             ),
-            ("grevlex", "1", "0", "x\n7\n"),
-            ("grevlex", "1", "1", "x,y\n7\nx,\n1\n"),
+            ("grevlex", "1", "0", "0", "x\n7\n"),
+            ("grevlex", "1", "1", "-", "x,y\n7\nx,\n1\n"),
         ];
-        for (order, seed, cofactors, text) in cases {
-            let answer = parsed(&request(order, seed, cofactors, text));
+        for (order, seed, cofactors, checker, text) in cases {
+            let answer = parsed(&request(order, seed, cofactors, checker, text));
             let mut params = Params::new(
                 order.parse().unwrap(),
                 Threads::Count(NonZeroUsize::MIN),
                 seed.parse().unwrap(),
             );
-            params.cofactors = cofactors == "1";
+            params.options.cofactors = cofactors == "1";
+            params.options.checker = CheckerMode::from_value(checker);
             let want = grobx::groebner(text, &params).unwrap();
             let fields = [
                 ("version", Value::from(grobx::VERSION)),
@@ -267,60 +286,92 @@ mod tests {
                 failures.push(format!("{order} {text:?}: {answer} has an error"));
             }
         }
-        let refusals: [(&[u8], &str); 16] = [
-            (b"", "Order: monomial order \"\""),
-            (b"grevlex", "the request ends before the seed"),
-            (b"grevlex\n1", "the request ends before the cofactors"),
-            (b"grevlex\n1\n0", "the request ends before the instance"),
+        let checker_refused =
+            |line: &str| format!("checker {line:?}: - or an error bound in [0, 1), 0 for exact");
+        let refusals = [
+            (b"".to_vec(), "Order: monomial order \"\"".to_string()),
             (
-                &request("degneglex", "1", "0", GF7),
-                "Order: monomial order \"degneglex\"",
+                b"grevlex".to_vec(),
+                "the request ends before the seed".to_string(),
             ),
             (
-                &request("bl\"o\\ck", "1", "0", GF7),
-                "Order: monomial order \"bl\\\"o\\\\ck\"",
+                b"grevlex\n1".to_vec(),
+                "the request ends before the cofactors".to_string(),
             ),
             (
-                &request("block:5", "1", "0", GF7),
-                "Order: monomial order \"block:5\"",
+                b"grevlex\n1\n0".to_vec(),
+                "the request ends before the checker".to_string(),
             ),
             (
-                &request("grevlex\r", "1", "0", GF7),
-                "Order: monomial order \"grevlex\\r\"",
+                b"grevlex\n1\n0\n-".to_vec(),
+                "the request ends before the instance".to_string(),
             ),
             (
-                &request("grevlex", "", "0", GF7),
-                "seed \"\": decimal digits",
+                request("degneglex", "1", "0", "-", GF7),
+                "Order: monomial order \"degneglex\"".to_string(),
             ),
             (
-                &request("grevlex", "-1", "0", GF7),
-                "seed \"-1\": decimal digits",
+                request("bl\"o\\ck", "1", "0", "-", GF7),
+                "Order: monomial order \"bl\\\"o\\\\ck\"".to_string(),
             ),
             (
-                &request("grevlex", "+1", "0", GF7),
-                "seed \"+1\": decimal digits",
+                request("block:5", "1", "0", "-", GF7),
+                "Order: monomial order \"block:5\"".to_string(),
             ),
             (
-                &request("grevlex", "18446744073709551616", "0", GF7),
-                "seed \"18446744073709551616\"",
+                request("grevlex\r", "1", "0", "-", GF7),
+                "Order: monomial order \"grevlex\\r\"".to_string(),
             ),
             (
-                &request("grevlex", "1", "yes", GF7),
-                "cofactors \"yes\": 1 or 0",
+                request("grevlex", "", "0", "-", GF7),
+                "seed \"\": decimal digits".to_string(),
             ),
             (
-                &request("grevlex", "1", "0", "x,y\n7\nx^2+\n"),
-                "Syntax: line 3",
+                request("grevlex", "-1", "0", "-", GF7),
+                "seed \"-1\": decimal digits".to_string(),
             ),
             (
-                &request("grevlex", "1", "0", "x\u{200b},y\n7\nx\n"),
-                "Syntax: line 1",
+                request("grevlex", "+1", "0", "-", GF7),
+                "seed \"+1\": decimal digits".to_string(),
             ),
-            (b"grevlex\n1\n0\nx\n7\n\xff", "the request is not UTF-8"),
+            (
+                request("grevlex", "18446744073709551616", "0", "-", GF7),
+                "seed \"18446744073709551616\"".to_string(),
+            ),
+            (
+                request("grevlex", "1", "yes", "-", GF7),
+                "cofactors \"yes\": 1 or 0".to_string(),
+            ),
+            (request("grevlex", "1", "0", "", GF7), checker_refused("")),
+            (request("grevlex", "1", "0", "1", GF7), checker_refused("1")),
+            (
+                request("grevlex", "1", "0", "-0.5", GF7),
+                checker_refused("-0.5"),
+            ),
+            (
+                request("grevlex", "1", "0", "NaN", GF7),
+                checker_refused("NaN"),
+            ),
+            (
+                request("grevlex", "1", "0", "exact", GF7),
+                checker_refused("exact"),
+            ),
+            (
+                request("grevlex", "1", "0", "-", "x,y\n7\nx^2+\n"),
+                "Syntax: expected a term in generator 0: x^2+".to_string(),
+            ),
+            (
+                request("grevlex", "1", "0", "-", "x\u{200b},y\n7\nx\n"),
+                "Syntax: line 1".to_string(),
+            ),
+            (
+                b"grevlex\n1\n0\n-\nx\n7\n\xff".to_vec(),
+                "the request is not UTF-8".to_string(),
+            ),
         ];
         for (request, want) in refusals {
-            let got = error(request, &mut failures);
-            if !got.starts_with(want) {
+            let got = error(&request, &mut failures);
+            if !got.starts_with(&want) {
                 failures.push(format!("{request:?}: {got:?}, not {want:?}…"));
             }
         }
@@ -382,7 +433,7 @@ mod tests {
     #[test]
     fn grobx_run_answers_the_request() {
         let mut failures = Vec::new();
-        for request in [request("grevlex", "1", "0", GF7), b"lex".to_vec()] {
+        for request in [request("grevlex", "1", "0", "-", GF7), b"lex".to_vec()] {
             let p = grobx_input(request.len());
             INPUT.with_borrow_mut(|input| input.copy_from_slice(&request));
             assert_eq!(p, INPUT.with_borrow_mut(Vec::as_mut_ptr));

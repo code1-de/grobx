@@ -41,7 +41,7 @@ fn the_report_through_c() {
             .collect();
         let library = [
             ("sizeof grobx_params", size_of::<grobx_params>()),
-            ("grobx_params.report", offset_of!(grobx_params, report)),
+            ("grobx_params.flags", offset_of!(grobx_params, flags)),
             ("sizeof grobx_result", size_of::<grobx_result>()),
             ("grobx_result.report", offset_of!(grobx_result, report)),
         ];
@@ -64,7 +64,7 @@ fn the_report_through_c() {
             Threads::Count(std::num::NonZeroUsize::MIN),
             11,
         );
-        let basis = grobx::groebner(&text, &params).unwrap().basis.unwrap();
+        let basis = grobx::groebner(&text, &params).unwrap().basis;
         assert_eq!(
             lines["on"],
             format!("{ok} 0 0 {bytes}", bytes = basis.len()),

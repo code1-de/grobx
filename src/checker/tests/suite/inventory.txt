@@ -1,0 +1,84 @@
+# The tests of grobx-checker's 21 integration test binaries at master 52de611,
+# each file of grobx/checker/tests/ a binary then, as `<binary> --list` named
+# them (test-build-time.7): 431 tests then, 77 of 6 binaries now. A line
+# holds the binary's name, a tab, and the test's path in it. The suite
+# names each `<binary>::<path>`,
+# and layout.rs checks that the suite lists every line. A test removed on
+# purpose takes its line with it, and one renamed on purpose renames it.
+grammar	basis_spellings
+grammar	canonical
+grammar	cofactor_spellings
+grammar	element_order
+grammar	instance_spellings
+grammar	scaled_element
+grammar	variable_names
+grammar_q	basis_spellings
+grammar_q	canonical
+grammar_q	cofactor_spellings
+grammar_q	instance_spellings
+grammar_q	scaled_generators
+orders_verdicts	a_later_term_of_a_row_past_u32_is_refused
+orders_verdicts	a_matrix_of_the_wrong_size_is_refused
+orders_verdicts	a_negative_first_entry_is_refused
+orders_verdicts	a_reduction_step_past_u32_is_refused
+orders_verdicts	a_row_that_vanishes_on_the_whole_field
+orders_verdicts	a_singular_matrix_is_refused
+orders_verdicts	an_s_polynomial_past_u32_is_refused
+orders_verdicts	check_polled_stops_in_a_matrix_order
+orders_verdicts	matrices_that_fit_are_taken
+orders_verdicts	one_variable
+orders_verdicts	the_leading_coefficient_follows_the_order
+orders_verdicts	the_order_decides_the_verdict
+rows_verdicts	degree_past_u32
+rows_verdicts	degree_reaches_p_gf2
+rows_verdicts	degree_reaches_p_gf7
+rows_verdicts	exponents_past_the_table
+rows_verdicts	false_row_before_a_malformed_one
+rows_verdicts	largest_prime_below_2_64
+rows_verdicts	many_roots_gf7
+rows_verdicts	no_generators
+rows_verdicts	row_spellings
+rows_verdicts	shape
+rows_verdicts	zero_denominators
+rows_verdicts	zero_element
+verdicts	another_ideal
+verdicts	chain_criterion_is_not_circular
+verdicts	composite_characteristic
+verdicts	divisible_tail
+verdicts	equal_leading_terms
+verdicts	generator_outside
+verdicts	largest_prime_below_2_64
+verdicts	no_generators
+verdicts	not_groebner
+verdicts	not_monic
+verdicts	positive_dimensional
+verdicts	shape
+verdicts	unit_ideal_not_reduced
+verdicts	wrong_cofactor
+verdicts	zero_element
+verdicts	zero_ideal_with_zero_element
+verdicts_q	another_ideal
+verdicts_q	chain_criterion_is_not_circular
+verdicts_q	coefficient_off_by_2_128
+verdicts_q	coefficient_off_by_2_64
+verdicts_q	coefficients_past_2_128
+verdicts_q	cofactor_off_by_a_tiny_fraction
+verdicts_q	divisible_tail
+verdicts_q	equal_leading_terms
+verdicts_q	fraction_cofactors
+verdicts_q	fractions_in_the_instance
+verdicts_q	generator_outside
+verdicts_q	groebner_modulo_2_64_only
+verdicts_q	groebner_modulo_a_prime_only
+verdicts_q	large_common_factor
+verdicts_q	no_generators
+verdicts_q	not_groebner
+verdicts_q	not_scaled
+verdicts_q	positive_dimensional
+verdicts_q	shape
+verdicts_q	unit_ideal_from_fractions
+verdicts_q	unit_ideal_not_reduced
+verdicts_q	wrong_cofactor
+verdicts_q	zero_denominator
+verdicts_q	zero_element
+verdicts_q	zero_ideal_with_zero_element

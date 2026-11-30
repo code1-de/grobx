@@ -7,9 +7,10 @@ use std::fmt::Write;
 
 use crate::budget::{CHECKED, CHECKS_FORCED, STOP_FORCED, Site};
 use crate::call_stop_sites_tests::{Case, forced, stops_at};
+use crate::shared_tests::stop_of;
 use crate::systems::{placed, random_system, term};
 use crate::trace::NoTrace;
-use crate::{Stop, learn};
+use crate::{Error, Stop, learn};
 
 /// An instance over GF(65521) on two variables whose ten generators hold 500 terms each, of 25
 /// monomials of degree at most 8 in all, so that its text is long and its basis quick.
@@ -73,10 +74,10 @@ fn every_site_of_the_reading_stops() {
 fn a_stop_inside_the_reading() {
     let case = Case::new(long_instance(), "grevlex", false);
     let (got, sites) = forced(&case, Some(Site::Parse));
-    let got = got.expect("the call stopped in its reading");
-    assert_eq!(got.stopped, Some(Stop::Deadline));
-    assert!(got.basis.is_none(), "a basis after a stop in the reading");
-    assert_eq!(got.stats.rounds, 0, "a round run before the reading's stop");
+    let error = got.expect_err("the call stopped in its reading");
+    let (stop, stats) = stop_of(&error).unwrap_or_else(|| panic!("no stop: {error:?}"));
+    assert_eq!(stop, Stop::Deadline);
+    assert_eq!(stats.rounds, 0, "a round run before the reading's stop");
     assert_eq!(sites.last(), Some(&Site::Parse));
 }
 
@@ -91,13 +92,16 @@ fn a_learn_stops_in_its_trace() {
     let got = learn(&case.text, &case.params, &mut NoTrace);
     CHECKS_FORCED.set(false);
     STOP_FORCED.set(None);
-    let (got, record) = got.expect("the learn");
-    assert_eq!(
-        got.stopped,
-        Some(Stop::Deadline),
-        "a learn stopped in its trace"
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "a learn stopped in its trace: {got:?}"
     );
-    assert!(record.is_none(), "a stopped learn returned a record");
     let sites = CHECKED.with_borrow_mut(std::mem::take);
     assert_eq!(sites.last(), Some(&Site::Trace));
 }

@@ -1,17 +1,17 @@
 //! fglm-lex, the item's test code: the edge cases in lex, hand-computed
 //! bases, signatures, the checker parameter, cofactors, and the bounds
 //! inside the change (plan.md, _Edge cases_). Every basis computed with
-//! cofactors is canonical in lex and accepted by the checker in it.
+//! the checker is canonical in lex and certified by it.
 
 use std::fmt::Write;
-use std::num::NonZeroU32;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use grobx::{Cancel, CheckerMode, Params, Stop};
-use grobx_checker::Mode;
+use grobx::{Cancel, CheckerMode, Error, Params, Stop};
 
-use crate::common::{Rng, dense, params_in, random_square, run};
+use crate::common::{
+    Rng, bounded, checked_in, dense, params_in, random_square, run, run_certified,
+};
 use crate::orders::{accepted_in, lex_as_blocks, names};
 
 /// The edge cases of `OBJECTIVES.md`, _Domain specifics the workflow points
@@ -55,19 +55,19 @@ const EDGE: &[(&str, &str, Option<&str>)] = &[
     ("positive-dimensional", "x,y\n65521\nx*y-1\n", None),
 ];
 
-/// Every edge case in lex, accepted in the exact mode, the text written
+/// Every edge case in lex, certified by the exact checker, the text written
 /// above where there is one, the `block:1,…,1` basis (fglm-lex.1, .3).
 #[test]
 fn the_edge_cases() {
     for &(name, text, want) in EDGE {
-        let outcome = accepted_in(name, text, "lex", Mode::Exact);
-        let basis = outcome.basis.unwrap();
+        let outcome = accepted_in(name, text, "lex");
+        let basis = outcome.basis;
         if let Some(want) = want {
             assert_eq!(basis, want, "{name}");
         }
         let blocks = lex_as_blocks(names(text).len());
         let f4 = run(text, &params_in(&blocks, 1));
-        assert_eq!(Some(basis), f4.basis, "{name}: lex and {blocks}");
+        assert_eq!(basis, f4.basis, "{name}: lex and {blocks}");
     }
 }
 
@@ -91,8 +91,8 @@ fn hand_computed_bases() {
         ),
     ];
     for &(text, want) in cases {
-        let outcome = accepted_in("hand", text, "lex", Mode::Exact);
-        assert_eq!(outcome.basis.unwrap(), want, "{text:?}");
+        let outcome = accepted_in("hand", text, "lex");
+        assert_eq!(outcome.basis, want, "{text:?}");
     }
 }
 
@@ -133,8 +133,8 @@ fn signatures_do_not_change_the_basis() {
         let mut bases = Vec::new();
         for signatures in [true, false] {
             let mut p = params_in("lex", 3);
-            p.signatures = signatures;
-            bases.push(run(&text, &p).basis.unwrap());
+            p.options.signatures = signatures;
+            bases.push(run(&text, &p).basis);
         }
         assert_eq!(bases[0], bases[1], "{name}: signatures on and off");
     }
@@ -144,33 +144,24 @@ fn signatures_do_not_change_the_basis() {
 #[test]
 fn the_checker_parameter() {
     for (name, text) in zero_dimensional().into_iter().take(3) {
-        for mode in [
-            CheckerMode::Exact,
-            CheckerMode::Cheap {
-                points: NonZeroU32::new(6).unwrap(),
-            },
-        ] {
+        for mode in [CheckerMode::Exact, bounded()] {
             let mut p = params_in("lex", 5);
-            p.checker = Some(mode);
-            let outcome = run(&text, &p);
-            assert_eq!(
-                outcome.certified,
-                Some(true),
-                "{name}, {mode:?}: {flaw:?}",
-                flaw = outcome.flaw
-            );
-            assert_eq!(outcome.flaw, None);
-            assert_eq!(outcome.cofactors, None);
+            p.options.checker = Some(mode);
+            let outcome = run_certified(&text, &p);
+            assert_eq!(outcome.cofactors, None, "{name}, {mode:?}");
         }
     }
 }
 
 /// A call with cofactors returns the basis of the call without, and the
-/// checker accepts the cofactors it lifted (fglm-lex.12).
+/// exact checker certifies the call that lifted them (fglm-lex.12). The
+/// cofactor matrix itself is `cofactor_matrix_tests`'.
 #[test]
 fn cofactors_return_the_same_basis() {
     for (name, text) in zero_dimensional() {
-        let with = accepted_in(&name, &text, "lex", Mode::Exact);
+        let mut p = checked_in("lex", 0x0de7);
+        p.options.cofactors = true;
+        let with = run_certified(&text, &p);
         assert!(with.cofactors.is_some(), "{name}");
         assert_eq!(with.basis, run(&text, &params_in("lex", 9)).basis, "{name}");
     }
@@ -205,11 +196,11 @@ fn powers() -> String {
         generators = generators.join(",\n")
     );
     let mut p = params_in("grevlex", 1);
-    p.deadline = Some(Duration::from_millis(100));
-    let outcome = grobx::groebner(&text, &p).unwrap();
+    p.options.deadline = Some(Duration::from_millis(100));
+    let got = grobx::groebner(&text, &p);
     assert!(
-        outcome.basis.is_some(),
-        "the grevlex call takes 100 ms\n{text}"
+        got.is_ok(),
+        "the grevlex call takes 100 ms: {got:?}\n{text}"
     );
     text
 }
@@ -220,12 +211,20 @@ fn a_deadline_stops_the_change() {
     let text = powers();
     let mut p = params_in("lex", 1);
     let deadline = Duration::from_millis(300);
-    p.deadline = Some(deadline);
+    p.options.deadline = Some(deadline);
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).unwrap();
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline), "after {took:?}");
-    assert_eq!(outcome.basis, None);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "after {took:?}: {got:?}"
+    );
     assert!(took < deadline + Duration::from_secs(2), "{took:?}");
 }
 
@@ -236,18 +235,26 @@ fn a_cancel_stops_the_change() {
     let text = powers();
     let cancel = Cancel::new();
     let mut p: Params = params_in("lex", 1);
-    p.cancel = Some(cancel.clone());
+    p.options.cancel = Some(cancel.clone());
     let delay = Duration::from_millis(300);
     let start = Instant::now();
     let stopper = thread::spawn(move || {
         thread::sleep(delay);
         cancel.set();
     });
-    let outcome = grobx::groebner(&text, &p).unwrap();
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
     stopper.join().unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel), "after {took:?}");
-    assert_eq!(outcome.basis, None);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "after {took:?}: {got:?}"
+    );
     assert!(took >= delay, "{took:?}");
     assert!(took < delay + Duration::from_secs(2), "{took:?}");
 }

@@ -7,10 +7,16 @@
 //! (`pairs`), which it also searches from the last place
 //! (gf2-chain-criteria-time.2). A place that leaves is taken out of its
 //! sets, and one that joins put in, between the rebuilds
-//! (pair-index-upkeep-time.1, .4).
+//! (pair-index-upkeep-time.1, .4). A batch of updates keeps one over its
+//! kept pairs, which the call's crew fills (gf2-pair-update-threads.10).
+
+use std::ops::DerefMut;
+use std::sync::Mutex;
 
 use crate::Stop;
-use crate::budget::{Budget, Site};
+use crate::blocks;
+use crate::budget::{Budget, Site, Spend};
+use crate::crew::{Crew, lock};
 use crate::monomial::SUPPORT_BITS;
 use crate::sort::RUN;
 
@@ -44,8 +50,36 @@ impl Bitmap {
         }
     }
 
+    /// Room for `set` at place `k`: a stop where the sets' growth to cover
+    /// it does not fit (`room_to`).
+    #[inline]
+    pub(crate) fn room(&self, k: usize) -> Result<(), Stop> {
+        if k / 64 < self.words {
+            return Ok(());
+        }
+        self.room_to(k / 64 + 1)
+    }
+
+    /// Room for every set to hold `words` words, as `resize` grows it: a
+    /// stop where `blocks::fits` refuses their growth together, none where
+    /// each holds them; else each set's growth is announced on its own, as
+    /// each is a request of its own, which may lie below `ANNOUNCED` where
+    /// their sum does not.
+    fn room_to(&self, words: usize) -> Result<(), Stop> {
+        let growth = |set: &Vec<u64>| blocks::growth(set, words.saturating_sub(set.len()));
+        let bytes = self.sets.iter().map(growth).fold(0, usize::saturating_add);
+        if bytes == 0 {
+            return Ok(());
+        }
+        blocks::fits(bytes)?;
+        for set in &self.sets {
+            blocks::announce(growth(set));
+        }
+        Ok(())
+    }
+
     /// Places k's support `support`: its place joins the set of each of its
-    /// bits. The sets grow to cover k.
+    /// bits. The sets grow to cover k, which `room` made room for.
     pub(crate) fn set(&mut self, k: usize, support: u128) {
         let w = k / 64;
         if w >= self.words {
@@ -61,17 +95,7 @@ impl Bitmap {
     #[inline]
     fn mark(&mut self, k: usize, support: u128) {
         debug_assert!(k / 64 < self.words, "place {k} past the sets");
-        debug_assert!(
-            self.sets.len() == SUPPORT_BITS || support >> self.sets.len() == 0,
-            "a support past the index's {bits} bits",
-            bits = self.sets.len()
-        );
-        let bit = 1 << (k % 64);
-        let mut x = support;
-        while x != 0 {
-            self.sets[x.trailing_zeros() as usize][k / 64] |= bit;
-            x &= x - 1;
-        }
+        mark_word(&mut self.sets, k / 64, 1 << (k % 64), support);
     }
 
     /// Takes place k out of the set of each bit of `support`, at a place
@@ -113,13 +137,14 @@ impl Bitmap {
         }
     }
 
-    // call-stop-latency.45 design-checked -- the index's rebuild, intersection, and union spend on the call's budget as they go, a chunk at a time: the sets' words a unit each, and each place the chunk may mark or visit the caller's units per place, and a unit per set it may mark, an upper bound with no count per place, not their callers' spends before or after them, which the index's own work would pass between two checks on a set of millions of places, nor a count of the places visited and the bits marked, which took sat-r60-256-s1-p2's update and selection to more instructions (log 0138-3)
+    // call-stop-latency.45 design-checked -- the index's rebuild, intersection, and union spend on the call's budget as they go, a chunk at a time: the sets' words a unit each, and each place the chunk may mark or visit the caller's units per place, and a unit per set it may mark, an upper bound with no count per place, not their callers' spends before or after them, which the index's own work would pass between two checks on a set of millions of places, nor a count of the places visited and the bits marked, which took sat-r60-256-s1-p2's update and selection to more instructions (log 0138-3); amended in session 0194-2 by gf2-pair-update-threads.12: the intersection and the unions spend on a `Spend`, the call's budget or a helper's units
     /// The index over the places below `places` afresh, place k's support
     /// `support(k)`, spent at `site` as it goes: each set's words a unit
     /// each, then `per` units a place, the cost of `support`, and a unit per
     /// set it may mark, `RUN` places at a time. A stop where the budget's
     /// check stops the call, the index then part built over sets of their
-    /// full length.
+    /// full length; one where `blocks::room` refuses the sets' growth,
+    /// before anything changes.
     pub(crate) fn rebuild(
         &mut self,
         places: usize,
@@ -128,6 +153,7 @@ impl Bitmap {
         budget: &mut Budget,
         site: Site,
     ) -> Result<(), Stop> {
+        self.room_to(places.div_ceil(64))?;
         self.words = places.div_ceil(64);
         for set in &mut self.sets {
             set.clear();
@@ -145,16 +171,91 @@ impl Bitmap {
         Ok(())
     }
 
+    // gf2-pair-update-threads.10 design-checked -- the index over a batch's kept pairs is built by the crew, each job the words of a range of places for every support bit, not on the call's thread, whose build reads every kept pair's support, nor the kept pairs pushed into the pair set before the B criteria and found by its index, which moves the set's places from the sequential updates' (not measured)
+    /// The index over the places below `places` afresh, place k's support
+    /// `support(k)`, as `rebuild` builds it: the sets' words cut into J
+    /// ranges of whole words, range j's places marked by job j of a task
+    /// over a claim of at most `jobs` − 1 of `crew`'s helpers, J the claim's
+    /// helpers and the calling thread, job 0 on the calling thread, each
+    /// job's words split off every set (crew-tasks-at-once.7); one range on
+    /// the calling thread where `crew` is None, `jobs` is 1, or the claim
+    /// holds no helper. The parts the helpers ran, or a stop where
+    /// `blocks::room` refuses the sets' growth, before anything changes. It
+    /// spends nothing; its caller spends what `rebuild` would.
+    pub(crate) fn fill(
+        &mut self,
+        places: usize,
+        support: impl Fn(usize) -> u128 + Sync,
+        crew: Option<&Crew>,
+        jobs: usize,
+    ) -> Result<usize, Stop> {
+        debug_assert!(
+            crew.map_or(jobs == 1, |crew| (1..=crew.helpers() + 1).contains(&jobs)),
+            "{jobs} jobs for the calling thread and the helpers"
+        );
+        self.room_to(places.div_ceil(64))?;
+        self.words = places.div_ceil(64);
+        for set in &mut self.sets {
+            set.clear();
+            set.resize(self.words, 0);
+        }
+        let claim = crew
+            .filter(|_| jobs > 1)
+            .map(|crew| crew.claim(jobs - 1))
+            .filter(|claim| claim.helpers() > 0);
+        let jobs = claim.as_ref().map_or(1, |claim| claim.helpers() + 1);
+        let span = self.words.div_ceil(jobs);
+        let mut ranges: Vec<Vec<&mut [u64]>> = (0..jobs)
+            .map(|_| Vec::with_capacity(self.sets.len()))
+            .collect();
+        for set in &mut self.sets {
+            let mut rest: &mut [u64] = set;
+            for range in &mut ranges {
+                let n = span.min(rest.len());
+                let (head, tail) = std::mem::take(&mut rest).split_at_mut(n);
+                range.push(head);
+                rest = tail;
+            }
+        }
+        let mark = |j: usize, sets: &mut [&mut [u64]]| {
+            let start = (j * span * 64).min(places);
+            let end = ((j + 1) * span * 64).min(places);
+            for k in start..end {
+                mark_word(sets, k / 64 - j * span, 1 << (k % 64), support(k));
+            }
+        };
+        let (own, theirs) = ranges.split_at_mut(1);
+        let Some(claim) = claim else {
+            mark(0, &mut own[0]);
+            return Ok(0);
+        };
+        let theirs: Vec<Mutex<&mut Vec<&mut [u64]>>> = theirs.iter_mut().map(Mutex::new).collect();
+        let part = |i: usize| mark(i, &mut lock(&theirs[i - 1]));
+        claim.run(&part, || mark(0, &mut own[0]));
+        Ok(jobs - 1)
+    }
+
+    /// The sets' words up to the places the index covers: the test
+    /// profile's view of the index.
+    #[cfg(test)]
+    pub(crate) fn sets(&self) -> Vec<Vec<u64>> {
+        self.sets
+            .iter()
+            .map(|set| set[..self.words].to_vec())
+            .collect()
+    }
+
+    // gf2-pair-update-threads.12 design-checked -- the update's parts, Bitmap's queries, sort_runs, and counting take a Spend, which gains check, the budget's full check with nothing to give back and a tick of a helper's Units, not a copy of each for the jobs nor a budget per job (log 0194-2)
     /// Visits in increasing order every place below `places` whose support
     /// holds each bit of `query`: every place below `places` where `query`
-    /// is 0. The intersection takes its chunks in `buffer`. Spent at `site`
-    /// as it goes, a chunk at a time: a unit per word of a set it reads, and
-    /// `per` units, the cost of `visit`, per place the chunk holds. A stop
-    /// where the budget's check stops the call, the places after it not
+    /// is 0. The intersection takes its chunks in `buffer`. Spent on `spend`
+    /// at `site` as it goes, a chunk at a time: a unit per word of a set it
+    /// reads, and `per` units, the cost of `visit`, per place the chunk
+    /// holds. A stop where the spend stops the call, the places after it not
     /// visited.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the query, the places, and the buffer of the intersection, the units of a visit, the call's budget and its site, and the visit, none of which belongs with another"
+        reason = "the query, the places, and the buffer of the intersection, the units of a visit, the spend and its site, and the visit, none of which belongs with another"
     )]
     pub(crate) fn holding(
         &self,
@@ -162,7 +263,7 @@ impl Bitmap {
         places: usize,
         buffer: &mut Vec<u64>,
         per: usize,
-        budget: &mut Budget,
+        spend: &mut impl Spend,
         site: Site,
         mut visit: impl FnMut(usize),
     ) -> Result<(), Stop> {
@@ -175,7 +276,7 @@ impl Bitmap {
             for start in (0..places).step_by(RUN) {
                 let end = (start + RUN).min(places);
                 (start..end).for_each(&mut visit);
-                budget.spend((end - start) * per, site)?;
+                spend.spend((end - start) * per, site)?;
             }
             return Ok(());
         }
@@ -206,22 +307,22 @@ impl Bitmap {
                     visit_bits(x, (base + j) * 64, &mut visit);
                 }
             }
-            budget.spend(len * (n + 64 * per), site)?;
+            spend.spend(len * (n + 64 * per), site)?;
             base += len;
         }
         Ok(())
     }
 
     /// Visits in increasing order every place whose support shares a bit
-    /// with `query`. Spent at `site` as it goes, `CHUNK` words of the sets
-    /// at a time: a unit per word of a set it reads, and `per` units, the
-    /// cost of `visit`, per place the chunk holds. A stop where the
-    /// budget's check stops the call, the places after it not visited.
+    /// with `query`. Spent on `spend` at `site` as it goes, `CHUNK` words of
+    /// the sets at a time: a unit per word of a set it reads, and `per`
+    /// units, the cost of `visit`, per place the chunk holds. A stop where
+    /// the spend stops the call, the places after it not visited.
     pub(crate) fn meeting(
         &self,
         query: u128,
         per: usize,
-        budget: &mut Budget,
+        spend: &mut impl Spend,
         site: Site,
         mut visit: impl FnMut(usize),
     ) -> Result<(), Stop> {
@@ -234,11 +335,16 @@ impl Bitmap {
         let bits = &bits[..n];
         for base in (0..self.words).step_by(CHUNK) {
             let end = (base + CHUNK).min(self.words);
+            // toolchain-lints.1 design-checked -- the query's sets are ORed a word at a time, word w of each set, the range loop's lint allowed at the loop, not the sets ORed set by set into a buffer of the chunk's words as the forming's visit ORs the sets of `less`, which would change how the pair update reads the sets, whose forms gf2-pair-update-time.1 to .7 chose by measurement (not measured)
+            #[allow(
+                clippy::needless_range_loop,
+                reason = "w indexes the same word of every set the query names, which no iterator over one set yields"
+            )]
             for w in base..end {
                 let x = bits.iter().fold(0, |a, &b| a | self.sets[b][w]);
                 visit_bits(x, w * 64, &mut visit);
             }
-            budget.spend((end - base) * (n + 64 * per), site)?;
+            spend.spend((end - base) * (n + 64 * per), site)?;
         }
         Ok(())
     }
@@ -249,13 +355,13 @@ impl Bitmap {
     /// increasing, whatever its support; a place both name is visited once.
     /// A chunk of `CHUNK` words at a time, the sets of `query`'s bits and of
     /// `less`'s are each joined by an OR, set by set, in a half of `buffer`.
-    /// Spent at `site` as it goes: a unit per word of a set it reads, and
-    /// `per` units, the cost of `visit`, per place the chunk holds. A stop
-    /// where the budget's check stops the call, the places after it not
+    /// Spent on `spend` at `site` as it goes: a unit per word of a set it
+    /// reads, and `per` units, the cost of `visit`, per place the chunk
+    /// holds. A stop where the spend stops the call, the places after it not
     /// visited.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the query, the places it leaves out and adds, the buffer of the sets' chunks, the units of a visit, the call's budget and its site, and the visit, none of which belongs with another"
+        reason = "the query, the places it leaves out and adds, the buffer of the sets' chunks, the units of a visit, the spend and its site, and the visit, none of which belongs with another"
     )]
     pub(crate) fn meeting_less(
         &self,
@@ -264,7 +370,7 @@ impl Bitmap {
         extra: &[usize],
         buffer: &mut Vec<u64>,
         per: usize,
-        budget: &mut Budget,
+        spend: &mut impl Spend,
         site: Site,
         mut visit: impl FnMut(usize),
     ) -> Result<(), Stop> {
@@ -305,7 +411,7 @@ impl Bitmap {
                 }
                 visit_bits(x, w * 64, &mut visit);
             }
-            budget.spend(len * (n + m + 64 * per), site)?;
+            spend.spend(len * (n + m + 64 * per), site)?;
         }
         Ok(())
     }
@@ -314,15 +420,15 @@ impl Bitmap {
     /// The last place whose support shares a bit with `query` and passes
     /// `test`: the words taken from the last, each word's places from its
     /// highest bit, and the search ends at the first place that passes.
-    /// Spent at `site` as it goes, `CHUNK` words of the sets at a time: a
-    /// unit per word of a set it reads, and `per` units, the cost of
+    /// Spent on `spend` at `site` as it goes, `CHUNK` words of the sets at a
+    /// time: a unit per word of a set it reads, and `per` units, the cost of
     /// `test`, per place it tests (gf2-chain-criteria-time.9). A stop where
-    /// the budget's check stops the call, the places before it not tested.
+    /// the spend stops the call, the places before it not tested.
     pub(crate) fn meeting_last(
         &self,
         query: u128,
         per: usize,
-        budget: &mut Budget,
+        spend: &mut impl Spend,
         site: Site,
         mut test: impl FnMut(usize) -> bool,
     ) -> Result<Option<usize>, Stop> {
@@ -352,13 +458,29 @@ impl Bitmap {
                     x ^= 1 << i;
                 }
             }
-            budget.spend(read * n + tested * per, site)?;
+            spend.spend(read * n + tested * per, site)?;
             if found.is_some() {
                 return Ok(found);
             }
             end = base;
         }
         Ok(None)
+    }
+}
+
+/// Sets `bit` in word `w` of the set of each bit of `support`, the sets
+/// the index's or a range of their words.
+#[inline]
+fn mark_word<S: DerefMut<Target = [u64]>>(sets: &mut [S], w: usize, bit: u64, support: u128) {
+    debug_assert!(
+        sets.len() == SUPPORT_BITS || support >> sets.len() == 0,
+        "a support past the index's {bits} bits",
+        bits = sets.len()
+    );
+    let mut x = support;
+    while x != 0 {
+        sets[x.trailing_zeros() as usize][w] |= bit;
+        x &= x - 1;
     }
 }
 

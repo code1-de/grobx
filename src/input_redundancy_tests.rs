@@ -19,7 +19,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::budget::Budget;
 use crate::echelon::{Echelon, echelon};
-use crate::f4::Handover;
+use crate::f4::{EARLY_ZEROS, Handover};
 use crate::field::{Field, Gf31, Gf31Pair, Gf64};
 use crate::halt::Halt;
 use crate::id::MonoId;
@@ -34,7 +34,7 @@ use crate::text::{Header, Unread};
 use crate::{Cancel, Stop};
 
 /// A second prime below 2^31.
-const Q31: u64 = 2_147_483_629;
+pub(crate) const Q31: u64 = 2_147_483_629;
 
 /// A table for the variables `names`.
 pub(crate) fn table(names: &str) -> Table<Dense16> {
@@ -324,7 +324,7 @@ fn redundant(p: u64, seed: u64) -> String {
 /// leads distinct, and no row holds another's lead; the nonzero rows as
 /// many as the generators' rank, and the rank of the rows and the
 /// generators together the same.
-fn check_rows<F: Field>(
+pub(crate) fn check_rows<F: Field>(
     case: &str,
     field: &F,
     p: u64,
@@ -489,7 +489,7 @@ fn a_stop_in_the_echelon() {
     let mut cancelled = params(1);
     let cancel = Cancel::new();
     cancel.set();
-    cancelled.cancel = Some(cancel);
+    cancelled.options.cancel = Some(cancel);
     let mut b = Budget::new(Instant::now(), &cancelled).unwrap();
     assert_eq!(
         echelon(&field, &mut t, &Grevlex, g.clone(), &mut b).err(),
@@ -511,31 +511,31 @@ fn an_early_round_without_a_zero() {
         Ok(0)
     };
     assert!(
-        Handover::new(false)
+        Handover::new(false, EARLY_ZEROS)
             .after_round(true, false, 100, 0, count)
             .unwrap()
     );
     assert_eq!(calls.get(), 0, "the zero test hands over before the count");
     assert!(
-        !Handover::new(false)
+        !Handover::new(false, EARLY_ZEROS)
             .after_round(true, false, 99, 0, || Ok(0))
             .unwrap()
     );
     // minrank-ks10r3k15-p65521's early round in echelon form.
     assert!(
-        Handover::new(false)
+        Handover::new(false, EARLY_ZEROS)
             .after_round(true, false, 4165, 0, || Ok(0))
             .unwrap()
     );
     // An early round that is the gap round hands over.
     assert!(
-        Handover::new(false)
+        Handover::new(false, EARLY_ZEROS)
             .after_round(true, true, 100, 0, || Ok(0))
             .unwrap()
     );
     // A round that is no early round: the outgrown test alone.
     assert!(
-        !Handover::new(false)
+        !Handover::new(false, EARLY_ZEROS)
             .after_round(false, false, 100, 0, || Ok(0))
             .unwrap()
     );

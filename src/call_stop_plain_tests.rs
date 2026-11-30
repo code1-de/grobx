@@ -16,7 +16,7 @@ use crate::f4::COMPACT_BOUND;
 use crate::field::{Field, Gf31};
 use crate::halt::Halt;
 use crate::id::RowSource;
-use crate::matrix::{self, Buffers};
+use crate::matrix::Buffers;
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
@@ -26,6 +26,7 @@ use crate::shared_tests::{below, rng};
 use crate::sort::RUN;
 use crate::systems::{boolean, random_system};
 use crate::table::{Limit, Table};
+use crate::waves;
 
 /// The plain run's sites, each with a call that reaches it: boolean systems over GF(2), random
 /// systems over GF(65521) in grevlex and in `block:1`, which keeps the plain run in an order without
@@ -160,7 +161,8 @@ fn an_update_spends_as_it_scans() {
                 | Halt::Size
                 | Halt::Misfit(_)
                 | Halt::Handover
-                | Halt::Outworked),
+                | Halt::Outworked
+                | Halt::Threads),
             ) => panic!("the update: {halt:?}"),
         }
     };
@@ -216,7 +218,7 @@ fn divisor_free(budget: &mut Budget) -> Result<usize, Halt> {
             multiplier,
         }));
     }
-    let m = matrix::build(
+    let m = waves::build(
         &mut table,
         &basis,
         &Grevlex,
@@ -243,7 +245,8 @@ fn a_divisor_search_spends() {
                 | Halt::Size
                 | Halt::Misfit(_)
                 | Halt::Handover
-                | Halt::Outworked),
+                | Halt::Outworked
+                | Halt::Threads),
             ) => panic!("the build: {halt:?}"),
         }
     };

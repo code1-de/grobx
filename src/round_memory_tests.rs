@@ -16,17 +16,17 @@ use crate::budget::Budget;
 use crate::cofactors::NoCofactors;
 use crate::columns::Columns;
 use crate::field::{Field, Gf31};
-use crate::id::{ElementId, MonoId, RowId, RowSource};
-use crate::matrix::{
-    self, Buffers, Combine, Matrix, Pivot, RESERVATION, RESERVE_PAST, Reduced, Reduction,
-};
+use crate::id::{ElementId, MonoId, Pivot, RowId, RowSource};
+use crate::matrix::{self, Buffers, Combine, Matrix, RESERVATION, RESERVE_PAST, Reduction};
 use crate::module::Rank1;
 use crate::monomial::{Dense8, Dense16, Format};
 use crate::narrow_matrix_tests::wide;
 use crate::order::Grevlex;
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::budget;
+use crate::sweep::Reduced;
 use crate::table::Table;
+use crate::waves;
 
 /// A random system over GF(p) on four variables: a basis of `elements`
 /// random monic polynomials, and the rows of the random S-pairs of its
@@ -105,7 +105,7 @@ impl System {
     /// that hold that vector alone.
     fn matrix(&mut self, cols: Columns) -> Matrix {
         let rows = self.rows.clone();
-        matrix::build(
+        waves::build(
             &mut self.table,
             &self.basis,
             &Grevlex,
@@ -131,7 +131,7 @@ impl System {
                 multiplier: one,
             })
             .collect();
-        matrix::build(
+        waves::build(
             &mut self.table,
             &self.basis,
             &Grevlex,
@@ -250,8 +250,10 @@ fn the_rows_a_reduction_makes_hold_their_entries_at_their_length() {
                 &mut NoCofactors,
                 &mut budget(),
                 &mut bufs,
+                false,
             )
-            .unwrap();
+            .unwrap()
+            .made;
             at_length(&reduced, &format!("p {p}, seed {seed}, inter_reduce"));
             rows += reduced.len();
         }

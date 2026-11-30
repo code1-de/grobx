@@ -1,10 +1,10 @@
 //! fglm-lex, the item's test code: random square systems and random systems
-//! over every prime of `PRIMES` in lex, each computed with cofactors and a
-//! deadline of 1 s, canonical in lex, and accepted by the checker in the
-//! exact mode. Each is the `block:1,…,1` basis where that call finishes
-//! within a deadline of 200 ms (fglm-lex.24, .26).
+//! over every prime of `PRIMES` in lex, each computed with the exact
+//! checker and a deadline of 1 s, canonical in lex, and certified. Each is
+//! the `block:1,…,1` basis where that call finishes within a deadline of
+//! 200 ms (fglm-lex.24, .26).
 
-use grobx_checker::Mode;
+use grobx::Error;
 
 use crate::common::{
     BLOCKS_DEADLINE, LEX_DEADLINE, LEX_SEEDS, PRIMES, params_in, random_square, random_system,
@@ -22,21 +22,17 @@ fn in_lex(kind: &str, draw: fn(u64, u64) -> String) -> (u64, u64) {
             cases += 1;
             let text = draw(p, seed);
             let name = format!("fglm-{kind}-p{p}-{seed}");
-            let Some(outcome) = finished_in(&name, &text, "lex", Mode::Exact, LEX_DEADLINE) else {
+            let Some(outcome) = finished_in(&name, &text, "lex", LEX_DEADLINE) else {
                 continue;
             };
             finished += 1;
             let blocks = lex_as_blocks(names(&text).len());
             let mut p = params_in(&blocks, 1);
-            p.deadline = Some(BLOCKS_DEADLINE);
-            let f4 = grobx::groebner(&text, &p)
-                .unwrap_or_else(|e| panic!("{name} in {blocks}: {e:?}\n{text}"));
-            if let Some(f4) = f4.basis {
-                assert_eq!(
-                    outcome.basis.unwrap(),
-                    f4,
-                    "{name}: lex and {blocks}\n{text}"
-                );
+            p.options.deadline = Some(BLOCKS_DEADLINE);
+            match grobx::groebner(&text, &p) {
+                Ok(f4) => assert_eq!(outcome.basis, f4.basis, "{name}: lex and {blocks}\n{text}"),
+                Err(Error::Stopped { .. }) => {}
+                Err(e) => panic!("{name} in {blocks}: {e:?}\n{text}"),
             }
         }
     }

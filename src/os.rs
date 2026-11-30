@@ -63,8 +63,7 @@ pub(crate) fn page_size() -> Option<u64> {
 // port.4 design-checked -- on Windows the resident set is the working set GetProcessMemoryInfo reads, not mimalloc's mi_process_info, which reads it by the same call (not measured)
 /// The process's resident set: on Linux read from `/proc/self/statm`, on
 /// macOS by `proc_pidinfo`, and on Windows the working set. The one reader
-/// of it, for the memory ceiling and for the call report's start figure
-/// (report-peak-inherited.2).
+/// of it, for the call report's start figure (report-peak-inherited.2).
 pub(crate) struct Resident {
     #[cfg(target_os = "linux")]
     file: File,

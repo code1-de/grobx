@@ -6,22 +6,22 @@ use crate::{MonomialOrder, Params, Threads, groebner};
 fn default() {
     let mut failures = Vec::new();
     let params = Params::default();
-    let expected = Params::new(MonomialOrder::Grevlex, Threads::All, params.seed);
+    let expected = Params::new(MonomialOrder::Grevlex, Threads::All, params.options.seed);
     if format!("{params:?}") != format!("{expected:?}") {
         failures.push(format!("default {params:?}, expected {expected:?}"));
     }
     // A collision of two 64-bit draws would fail this once in 2^64 runs.
     let other = Params::default();
-    if other.seed == params.seed {
+    if other.options.seed == params.options.seed {
         failures.push(format!(
             "two defaults share the seed {seed}",
-            seed = params.seed
+            seed = params.options.seed
         ));
     }
     let text = "x,y\n0\nx^2+y,\nx*y+1";
     match groebner(text, &params) {
         Ok(outcome) => {
-            let basis = outcome.basis.unwrap_or_default();
+            let basis = outcome.basis;
             if basis != "[y^2-x,\nx*y+1,\nx^2+y]:\n" {
                 failures.push(format!("x^2+y, x*y+1 over Q under the defaults: {basis:?}"));
             }

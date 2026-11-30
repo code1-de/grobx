@@ -4,12 +4,12 @@
 //! a term, at primes below 2^31 among wide ones, and on the edge cases
 //! (plan.md, _Test code_).
 
-use grobx_checker::Order;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::call::built;
 use crate::chain_tests::{EDGE, assert_accepted, both_reports as both, generated};
+use crate::checker::Order;
 use crate::lehmer::MARGIN;
 use crate::mqrr_tests::of_bits;
 use crate::shared_tests::{
@@ -112,11 +112,14 @@ fn images_that_lack_a_term() {
         if built(&params).is_err() {
             continue;
         }
-        let case = format!("cofactors {cofactors}", cofactors = params.cofactors);
+        let case = format!(
+            "cofactors {cofactors}",
+            cofactors = params.options.cofactors
+        );
         let (outcome, chain, _) = both(&case, &text, &params, &forced);
         assert_eq!(basis(&outcome), format!("[y+{c}*z+{e}*w]:\n"), "{case}");
         assert_eq!(chain.combined[..2], ws[..2], "{case}: {chain:?}");
-        if params.cofactors {
+        if params.options.cofactors {
             assert_accepted(&case, &text, &outcome, &Order::Grevlex);
         }
     }

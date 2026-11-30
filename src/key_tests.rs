@@ -201,7 +201,7 @@ fn sorts<M: Format, O: Order<M>>(order: &O, n: usize, seed: u64) {
     sets.push(all[..2].to_vec());
     for set in &sets {
         let mut got = set.clone();
-        sort_decreasing(&t, order, &mut got, &mut budget(), Site::Columns).unwrap();
+        sort_decreasing(&t, order, &mut got, None, &mut budget(), Site::Columns).unwrap();
         let mut want = set.clone();
         want.sort_by(|&a, &b| t.cmp(order, b, a));
         assert_eq!(

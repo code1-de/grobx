@@ -8,8 +8,9 @@
 use std::cell::Cell;
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, INVERSE, PROBE, Site};
-use crate::field::Field;
+use crate::field::{Field, monic};
 use crate::halt::Halt;
 use crate::id::{MonoId, RowId};
 use crate::module::Module;
@@ -31,11 +32,29 @@ thread_local! {
 /// its echelon's rows (`squares_out`): always, or in the test profile what
 /// `SQUARES_OUT` holds.
 pub(crate) fn squares_out_on() -> bool {
+    #[cfg(not(test))]
+    let on = true;
     #[cfg(test)]
-    if !SQUARES_OUT.get() {
-        return false;
-    }
-    true
+    let on = SQUARES_OUT.get();
+    on
+}
+
+#[cfg(test)]
+thread_local! {
+    // echelon-full-rank.5 design-checked -- in the test profile a thread-local, true by default, turns the full-rank shortcuts off, so that test code compares an echelon and a replay with and without them, as SQUARES_OUT does the squares' rule (not measured)
+    /// The test profile's switch of the full-rank shortcuts on this thread
+    /// (`full_rank`, `follow`): false reduces every row.
+    pub(crate) static FULL_RANK: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Whether the echelon and the replay take their full-rank shortcuts:
+/// always, or in the test profile what `FULL_RANK` holds.
+pub(crate) fn full_rank_on() -> bool {
+    #[cfg(not(test))]
+    let on = true;
+    #[cfg(test)]
+    let on = FULL_RANK.get();
+    on
 }
 
 /// The generators of a run in reduced row echelon form (`echelon`).
@@ -137,7 +156,7 @@ fn columns_and_rows<F: Field, M: Format, O: Order<M>, D: Module>(
         monomials.extend_from_slice(&g.monomials);
         budget.spend(g.len(), Site::Echelon)?;
     }
-    sort::sort_decreasing(table, order, &mut monomials, budget, Site::Echelon)?;
+    sort::sort_decreasing(table, order, &mut monomials, None, budget, Site::Echelon)?;
     // A sort brings equal ids together: the order is total on monomials.
     let mut kept = 0;
     for start in (0..monomials.len()).step_by(RUN) {
@@ -182,9 +201,10 @@ fn columns_and_rows<F: Field, M: Format, O: Order<M>, D: Module>(
 /// generator. Each row stands at its generator's position, and a generator
 /// that depends on those whose rows won columns before it is zero. The
 /// rows are monic, their leading monomials distinct, and no row holds
-/// another's leading monomial. The matrix spends what `columns_and_rows`
-/// spends, and each row operation the entries it subtracts
-/// (`Budget::spend_subtracted`).
+/// another's leading monomial. Where a prefix of many rows spans every
+/// column, `full_rank` writes the rows without the rest reduced. The matrix
+/// spends what `columns_and_rows` spends, and each row operation the
+/// entries it subtracts (`Budget::spend_subtracted`).
 /// `Halt::Misfit(0)` where a pivot's leading coefficient has no inverse:
 /// over several lanes, 0 at one lane. A stop where the budget's check stops
 /// the call, and `Halt::Size` where the generators are more than a u32 id
@@ -199,9 +219,85 @@ pub(crate) fn echelon<F: Field, M: Format, O: Order<M>, D: Module>(
     let mut matrix = columns_and_rows(table, order, generators, budget)?;
     let mut pivot = vec![RowId::NONE; matrix.monomials.len()];
     budget.spend(pivot.len(), Site::Echelon)?;
-    forward(field, &mut matrix.rows, &mut pivot, budget)?;
-    back(field, &mut matrix.rows, &pivot, budget)?;
+    if !full_rank(field, &mut matrix.rows, &mut pivot, budget)? {
+        forward(field, &mut matrix.rows, &mut pivot, budget)?;
+        back(field, &mut matrix.rows, &pivot, budget)?;
+    }
     Ok(matrix.into_echelon(budget)?)
+}
+
+// echelon-full-rank.2 design-checked -- the shortcut is tried where the rows number at least FULL_RANK_ROWS times the columns, its prefix FULL_RANK_PREFIX times them, which bounds a prefix that fails to a quarter of the rows, not tried on every matrix (not measured)
+/// The rows a matrix needs per column before `echelon` tries `full_rank`.
+const FULL_RANK_ROWS: usize = 8;
+/// The rows per column of the prefix `full_rank` reduces.
+pub(crate) const FULL_RANK_PREFIX: usize = 2;
+
+// echelon-full-rank.1 design-checked -- where a prefix of the rows spans every column, the reduced row echelon form is the identity, each of the prefix's pivot rows its column's monomial alone and every other row zero, written without the rest reduced, not every row reduced to zero column by column (not measured)
+// echelon-full-rank.3 design-checked -- a misfit in the prefix leaves the rows to the forward pass, not raised, since the pass may choose other pivots (not measured)
+/// Where `rows` number at least `FULL_RANK_ROWS` times the columns and the
+/// first `FULL_RANK_PREFIX` times the columns of them span every column,
+/// the rows in reduced row echelon form without the rest reduced: each of
+/// the prefix's pivot rows, chosen as `forward` chooses them, its column's
+/// monomial alone, monic, every other row zero, and `pivot` the prefix's
+/// pivots. Whether it wrote them; where it did not, `rows` and `pivot`
+/// stand as they were. It spends at `Site::Echelon` the prefix's copy a
+/// unit an entry, its pivots' array a unit a column, `forward`'s spends on
+/// it, and a unit a row where it writes the rows. A stop where the budget's
+/// check stops the call.
+fn full_rank<F: Field>(
+    field: &F,
+    rows: &mut [Row<F>],
+    pivot: &mut [RowId],
+    budget: &mut Budget,
+) -> Result<bool, Halt> {
+    let columns = pivot.len();
+    if !full_rank_on() || columns == 0 || rows.len() / FULL_RANK_ROWS < columns {
+        return Ok(false);
+    }
+    let mut prefix: Vec<Row<F>> = rows[..FULL_RANK_PREFIX * columns]
+        .iter()
+        .map(|r| Row {
+            cols: r.cols.clone(),
+            coefs: r.coefs.clone(),
+        })
+        .collect();
+    budget.spend(
+        prefix.iter().map(|r| r.cols.len()).sum::<usize>() + columns,
+        Site::Echelon,
+    )?;
+    let mut found = vec![RowId::NONE; columns];
+    match forward(field, &mut prefix, &mut found, budget) {
+        Ok(()) => {}
+        Err(Halt::Misfit(_)) => return Ok(false),
+        Err(
+            halt @ (Halt::Overflow
+            | Halt::Size
+            | Halt::Stop(_)
+            | Halt::Handover
+            | Halt::Outworked
+            | Halt::Threads),
+        ) => return Err(halt),
+    }
+    if found.contains(&RowId::NONE) {
+        return Ok(false);
+    }
+    let one = field.coef(1);
+    let mut pivoted = vec![false; rows.len()];
+    for (c, &w) in found.iter().enumerate() {
+        pivoted[w.index()] = true;
+        rows[w.index()] = Row {
+            cols: vec![MonoId::at(c)],
+            coefs: vec![one],
+        };
+    }
+    for (row, &kept) in rows.iter_mut().zip(&pivoted) {
+        if !kept {
+            *row = Row::default();
+        }
+    }
+    budget.spend(rows.len(), Site::Echelon)?;
+    pivot.copy_from_slice(&found);
+    Ok(true)
 }
 
 // bivium-rest-gap.1 cited-checked: bardet-2004 §1.5.2, Proposition 1.5.2 -- where the field equations lie in the ideal, the reductions to zero that come from the relations f^2 = f are removed, their rows linear combinations of the rows before them; design: over GF(2) a generator that is the square of a linear generator less the field equations of its tail's variables, x_v^2 + L = (x_v + L)^2 + Σ (x_j^2 + x_j), found among the echelon's rows and left out before the run, not entered and reduced to zero at its own signature in the signature run's first round, its S-pairs with every other input formed and eliminated first (log 0181-1)
@@ -296,8 +392,9 @@ pub(crate) fn squares_out<F: Field, M: Format, D: Module>(
 /// its row was zero. Each generator with a recorded leading monomial is
 /// the pivot row of its column, and every other reduces to zero
 /// (`follow`); the back pass is `echelon`'s. Where `echelon` here gives
-/// the recorded leading monomials, the replay gives its rows and spends
-/// what it spends. `Halt::Misfit(0)` where the record does not fit:
+/// the recorded leading monomials, the replay gives its rows. It spends as
+/// `columns_and_rows`, `recorded`, `follow`, `back`, and
+/// `Matrix::into_echelon` spend. `Halt::Misfit(0)` where the record does not fit:
 /// another count of generators or of variables, a recorded leading
 /// monomial that no generator holds or that two generators share, and
 /// where `follow` misfits. A stop where the budget's check stops the call,
@@ -325,9 +422,10 @@ pub(crate) fn replay<F: Field, M: Format, O: Order<M>, D: Module>(
 /// generator whose recorded leading monomial the column's is,
 /// `RowId::NONE` for none. `Halt::Misfit(0)` where a recorded leading
 /// monomial has another count of variables, is no column's, or is two
-/// generators'. Each recorded leading monomial spends its interning
-/// (`monomial_units`) and its column's read, `PROBE`, and the pivots' array
-/// a unit a column once made, at `Site::Echelon`. A stop where the
+/// generators'. Each generator spends a unit, each recorded leading
+/// monomial its interning (`monomial_units`) and its column's read,
+/// `PROBE`, and the pivots' array a unit a column once made, at
+/// `Site::Echelon`. A stop where the
 /// budget's check stops the call.
 fn recorded<M: Format>(
     table: &mut Table<M>,
@@ -374,8 +472,9 @@ fn recorded<M: Format>(
 /// column, `sort::RUN` at a time, and at a column with a pivot the rows
 /// that lead there a unit each, the winner's inversion `INVERSE` and its
 /// scaling a unit an entry, and each reduced row's copy a unit an entry
-/// beside the entries its subtraction subtracts. A stop where the budget's
-/// check stops the call.
+/// beside the entries its subtraction subtracts. `Halt::Misfit(0)` where a
+/// pivot's leading entry has no inverse (`monic`), and a stop where
+/// `blocks::room` refuses the buckets or the budget's check stops the call.
 fn forward<F: Field>(
     field: &F,
     rows: &mut [Row<F>],
@@ -383,6 +482,7 @@ fn forward<F: Field>(
     budget: &mut Budget,
 ) -> Result<(), Halt> {
     // Per column, the rows that lead there.
+    blocks::room_of::<Vec<RowId>>(pivot.len())?;
     let mut bucket: Vec<Vec<RowId>> = Vec::with_capacity(pivot.len());
     while bucket.len() < pivot.len() {
         let more = RUN.min(pivot.len() - bucket.len());
@@ -407,11 +507,8 @@ fn forward<F: Field>(
             };
             let winner = &mut rows[w.index()];
             budget.spend(leading.len() + INVERSE + winner.cols.len(), Site::Echelon)?;
-            let Some(s) = field.inv(winner.coefs[0]) else {
+            if monic(field, &mut winner.coefs).is_none() {
                 return Err(Halt::Misfit(0));
-            };
-            for v in &mut winner.coefs {
-                *v = field.mul(*v, s);
             }
             pivot[c] = w;
             for &j in leading.iter().filter(|&&j| j != w) {
@@ -550,7 +647,8 @@ fn back<F: Field>(
 /// The replay's forward pass: the rows of `forward` where its pivots are
 /// `pivot`'s. The pivot rows by increasing column, each reduced once in a
 /// dense row of the field by the pivot rows of the columns before its own
-/// and made monic; then every other row reduced in full by the pivot rows.
+/// and made monic; then every other row reduced in full by the pivot rows,
+/// or, where every column has a pivot row, written zero at a unit a row.
 /// The rows are `forward`'s: a pivot row's is the one row of the span of
 /// the pivot rows up to its column that is zero before the column and 1
 /// at it. Each subtraction spends what `forward`'s spends.
@@ -589,11 +687,8 @@ fn follow<F: Field>(
             budget.spend(INVERSE + 2 * row.cols.len(), Site::Echelon)?;
             // run-generators-time.11 cited-checked: monagan-2015 §2.2 -- rows whose leading term is a new pivot are inserted directly into the pivots array, bypassing the buffer; heisinger-2025 §6.1, independently -- a row whose first column has no pivot yet is not reduced, only normalized so that its pivot is 1
             if row.cols.first() == Some(&MonoId::at(c)) {
-                let Some(s) = field.inv(row.coefs[0]) else {
+                if monic(field, &mut row.coefs).is_none() {
                     return Err(Halt::Misfit(0));
-                };
-                for v in &mut row.coefs {
-                    *v = field.mul(*v, s);
                 }
                 held.keep(p.index(), &row.cols[1..]);
                 continue;
@@ -624,6 +719,16 @@ fn follow<F: Field>(
             rows[p.index()] = out;
         }
         budget.spend(chunk.len(), Site::Echelon)?;
+    }
+    // echelon-full-rank.4 design-checked -- where the record pivots every column, each other row lies in the pivot rows' span and is written zero, not reduced to zero, which can meet no misfit with a pivot at every column (not measured)
+    if full_rank_on() && !pivot.contains(&RowId::NONE) {
+        for (row, &is_pivot) in rows.iter_mut().zip(&pivoted) {
+            if !is_pivot {
+                *row = Row::default();
+            }
+        }
+        budget.spend(rows.len(), Site::Echelon)?;
+        return Ok(());
     }
     for (j, &is_pivot) in pivoted.iter().enumerate() {
         budget.spend(1, Site::Echelon)?;

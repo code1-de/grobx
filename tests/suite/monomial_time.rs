@@ -6,8 +6,6 @@
 
 use std::fmt::Write;
 
-use grobx_checker::Mode;
-
 use crate::common::{P, Rng, dense, params_in, random_square, run};
 use crate::orders::accepted_in;
 
@@ -48,20 +46,15 @@ fn spread(n: usize, seed: u64) -> String {
 }
 
 /// Random instances on 7, 8, 9, 15, 16, and 17 variables, the lane borders
-/// of 8-bit lanes, in grevlex, lex, and `block:2`, with cofactors: the
-/// checker accepts each in the exact mode.
+/// of 8-bit lanes, in grevlex, lex, and `block:2`, with the exact checker:
+/// the call certifies each.
 #[test]
 fn the_checker_certifies_at_the_lane_borders() {
     for n in [7, 8, 9, 15, 16, 17] {
         for seed in 0..10 {
             let text = spread(n, seed);
             for order in ["grevlex", "lex", "block:2"] {
-                accepted_in(
-                    &format!("{n} variables, seed {seed}"),
-                    &text,
-                    order,
-                    Mode::Exact,
-                );
+                accepted_in(&format!("{n} variables, seed {seed}"), &text, order);
             }
         }
     }
@@ -101,8 +94,8 @@ fn degrees_past_127_and_32767() {
         ),
     ];
     for (text, order, want) in cases {
-        let got = accepted_in("past a bound", text, order, Mode::Exact);
-        assert_eq!(got.basis.as_deref(), Some(want), "{text:?} in {order}");
+        let got = accepted_in("past a bound", text, order);
+        assert_eq!(got.basis, want, "{text:?} in {order}");
     }
 }
 
@@ -144,27 +137,23 @@ fn the_edge_cases_at_a_lane_border() {
                 "{variables}\n65521\n{generators}\n",
                 variables = names.join(",")
             );
-            let got = accepted_in(case, &text, "grevlex", Mode::Exact);
-            assert_eq!(
-                got.basis.as_deref(),
-                Some(want.as_str()),
-                "{case}, {n} variables"
-            );
+            let got = accepted_in(case, &text, "grevlex");
+            assert_eq!(got.basis, want, "{case}, {n} variables");
         }
     }
 }
 
 /// Dense and random square instances in lex, whose change of order sorts
-/// its staircase in lex: the call without cofactors returns the basis of
-/// the call with cofactors, which is canonical in lex and accepted by the
-/// checker in it.
+/// its staircase in lex: the call without the checker returns the basis of
+/// the call with it, which is canonical in lex and certified by the
+/// checker.
 #[test]
 fn lex_on_generated_systems() {
     let mut texts: Vec<String> = (2..=3).map(|m| dense(m, 3, P, 1)).collect();
     texts.extend((0..2).map(|seed| random_square(P, seed)));
     for text in texts {
         let ours = run(&text, &params_in("lex", 0x7a11)).basis;
-        let checked = accepted_in("lex", &text, "lex", Mode::Exact);
+        let checked = accepted_in("lex", &text, "lex");
         assert_eq!(ours, checked.basis, "{text}");
     }
 }

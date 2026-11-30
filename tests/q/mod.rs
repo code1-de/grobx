@@ -1,16 +1,15 @@
 //! Test code for the call over Q (`q-lift`): a basis text over Q read into
 //! its terms, the canonical form over Q in an order, random systems over Q,
-//! their generators with the denominators cleared, and a call with cofactors that the checker accepts. Nothing
-//! here leans on the engine's arithmetic.
+//! their generators with the denominators cleared, and a call that the
+//! call's checker certifies. Nothing here leans on the engine's arithmetic.
 
 use std::cmp::Ordering;
 use std::fmt::Write;
 use std::time::Duration;
 
-use grobx::{Outcome, Stop};
-use grobx_checker::Mode;
+use grobx::{Error, Outcome, Stop};
 
-use crate::common::{Rng, assert_accepted_in, run, sha256, terms_text, with_cofactors_in};
+use crate::common::{Rng, checked_in, run_certified};
 use crate::orders::{Family, names};
 
 /// A polynomial of a basis text over Q: its terms as written, each its
@@ -106,71 +105,32 @@ pub fn assert_canonical_q(case: &str, instance: &str, text: &str, name: &str) {
     }
 }
 
-/// The outcome of a call over Q in the order `name` with cofactors, its
-/// basis text canonical in the order and accepted by the checker in it,
-/// in the exact mode.
+/// The outcome of a call over Q in the order `name` with the exact
+/// checker, its basis text canonical in the order and certified.
 pub fn accepted_q(case: &str, instance: &str, name: &str) -> Outcome {
-    let outcome = run(instance, &with_cofactors_in(name, 0x0de7));
-    check_q(case, instance, name, &outcome);
+    let outcome = run_certified(instance, &checked_in(name, 0x0de7));
+    assert_canonical_q(case, instance, &outcome.basis, name);
     outcome
 }
 
 /// As `accepted_q`, with a deadline: None where the deadline stopped the
 /// call (order-family.19).
 pub fn finished_q(case: &str, instance: &str, name: &str, deadline: Duration) -> Option<Outcome> {
-    let mut params = with_cofactors_in(name, 0x0de7);
-    params.deadline = Some(deadline);
-    let outcome = grobx::groebner(instance, &params)
-        .unwrap_or_else(|e| panic!("{case} in {name}: {e:?}\n{instance}"));
-    if outcome.basis.is_none() {
-        assert_eq!(outcome.stopped, Some(Stop::Deadline), "{case} in {name}");
-        eprintln!("{case} in {name}: stopped by the deadline");
-        return None;
-    }
-    check_q(case, instance, name, &outcome);
+    let mut params = checked_in(name, 0x0de7);
+    params.options.deadline = Some(deadline);
+    let outcome = match grobx::groebner(instance, &params) {
+        Ok(outcome) => outcome,
+        Err(Error::Stopped {
+            stop: Stop::Deadline,
+            ..
+        }) => {
+            eprintln!("{case} in {name}: stopped by the deadline");
+            return None;
+        }
+        Err(e) => panic!("{case} in {name}: {e:?}\n{instance}"),
+    };
+    assert_canonical_q(case, instance, &outcome.basis, name);
     Some(outcome)
-}
-
-fn check_q(case: &str, instance: &str, name: &str, outcome: &Outcome) {
-    let basis = outcome.basis.as_deref().unwrap();
-    assert_canonical_q(case, instance, basis, name);
-    let order = Family::named(name).checker(names(instance).len());
-    assert_accepted_in(case, instance, outcome, &order, Mode::Exact);
-}
-
-/// A basis text over Q as the text a digest is taken of: each polynomial's
-/// terms in decreasing order in `family` and its sign taken so that its
-/// leading coefficient is positive, the polynomials sorted.
-pub fn sorted_q_text(text: &str, names: &[String], family: &Family) -> String {
-    let mut polys: Vec<TermsQ> = read_basis_q(text, names)
-        .into_iter()
-        .map(|mut poly| {
-            poly.sort_by(|a, b| family.cmp(&b.0, &a.0));
-            if poly[0].1.starts_with('-') {
-                for (_, c) in &mut poly {
-                    *c = match c.strip_prefix('-') {
-                        Some(abs) => abs.to_string(),
-                        None => format!("-{c}"),
-                    };
-                }
-            }
-            poly
-        })
-        .collect();
-    polys.sort();
-    terms_text(&polys)
-}
-
-/// Our basis text over Q and another program's are the same set of
-/// polynomials, each polynomial's terms read in any order and its sign
-/// taken so that its leading coefficient in `family` is positive: `theirs`
-/// is the digest of their `sorted_q_text`.
-pub fn same_set_q(case: &str, ours: &str, theirs: &str, names: &[String], family: &Family) {
-    assert_eq!(
-        sha256(&sorted_q_text(ours, names, family)),
-        theirs,
-        "{case}: the bases differ\nours:\n{ours}"
-    );
 }
 
 // q-lift.39 design-checked -- the random systems over Q have random_system's shapes, coefficients up to 10^6 with a random sign, one term in three with a denominator up to 1000, and each monomial once in a generator (not measured)
@@ -227,75 +187,6 @@ pub fn random_q_system(seed: u64) -> String {
     format!(
         "{variables}\n0\n{generators}\n",
         variables = names[..n].join(","),
-        generators = generators.join(",\n")
-    )
-}
-
-fn gcd(a: i128, b: i128) -> i128 {
-    if b == 0 { a.abs() } else { gcd(b, a % b) }
-}
-
-/// The instance with each generator multiplied by the lcm of its
-/// denominators, which generates the same ideal over Q: for Groebner.jl,
-/// which reads no fraction (log 0016-1, _Step 2_). Each term is an
-/// optional sign, an optional coefficient `n` or `n/d` of at most 19
-/// digits each, and variables joined by `*`.
-pub fn cleared(text: &str) -> String {
-    let mut lines = text.splitn(3, '\n');
-    let (variables, characteristic) = (lines.next().unwrap(), lines.next().unwrap());
-    let generators: Vec<String> = lines
-        .next()
-        .unwrap_or("")
-        .split(',')
-        .map(|g| g.chars().filter(|c| !c.is_whitespace()).collect::<String>())
-        .filter(|g| !g.is_empty())
-        .map(|g| {
-            // Each term: its numerator, denominator, and monomial as written.
-            let mut terms: Vec<(i128, i128, String)> = Vec::new();
-            let bytes = g.as_bytes();
-            let mut start = 0;
-            for i in 1..=bytes.len() {
-                if i < bytes.len() && bytes[i] != b'+' && bytes[i] != b'-' {
-                    continue;
-                }
-                let term = &g[start..i];
-                start = i;
-                let (negative, body) = match term.as_bytes()[0] {
-                    b'-' => (true, &term[1..]),
-                    b'+' => (false, &term[1..]),
-                    _ => (false, term),
-                };
-                let (mut num, mut den) = (1i128, 1i128);
-                let mut monomial = Vec::new();
-                for factor in body.split('*') {
-                    if factor.starts_with(|c: char| c.is_ascii_digit()) {
-                        let (n, d) = factor.split_once('/').unwrap_or((factor, "1"));
-                        num *= n.parse::<i128>().unwrap();
-                        den *= d.parse::<i128>().unwrap();
-                    } else {
-                        monomial.push(factor);
-                    }
-                }
-                terms.push((if negative { -num } else { num }, den, monomial.join("*")));
-            }
-            let l = terms.iter().fold(1i128, |l, t| l / gcd(l, t.1) * t.1);
-            let mut out = String::new();
-            for (num, den, monomial) in terms {
-                let c = num * (l / den);
-                if c >= 0 && !out.is_empty() {
-                    out.push('+');
-                }
-                out.push_str(&c.to_string());
-                if !monomial.is_empty() {
-                    out.push('*');
-                    out.push_str(&monomial);
-                }
-            }
-            out
-        })
-        .collect();
-    format!(
-        "{variables}\n{characteristic}\n{generators}\n",
         generators = generators.join(",\n")
     )
 }

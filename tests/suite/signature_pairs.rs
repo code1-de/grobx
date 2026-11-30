@@ -12,7 +12,7 @@ const SEED: u64 = 0x5197;
 /// A measured call's parameters with a deadline of 120 s.
 fn bounded(seed: u64) -> Params {
     let mut p = params(seed);
-    p.deadline = Some(Duration::from_secs(120));
+    p.options.deadline = Some(Duration::from_secs(120));
     p
 }
 
@@ -75,14 +75,14 @@ const SAME: &[(&str, &str)] = &[
 #[test]
 fn the_edge_cases_keep_their_bases() {
     for (name, text, want) in EDGE {
-        let basis = run(text, &bounded(SEED)).basis.unwrap();
+        let basis = run(text, &bounded(SEED)).basis;
         assert_eq!(basis, *want, "{name}");
     }
     for (name, text) in SAME {
-        let on = run(text, &bounded(SEED)).basis.unwrap();
+        let on = run(text, &bounded(SEED)).basis;
         let mut plain = bounded(SEED);
-        plain.signatures = false;
-        let off = run(text, &plain).basis.unwrap();
+        plain.options.signatures = false;
+        let off = run(text, &plain).basis;
         assert_eq!(on, off, "{name}");
     }
 }
@@ -90,13 +90,8 @@ fn the_edge_cases_keep_their_bases() {
 #[test]
 fn a_call_with_cofactors_is_certified() {
     let mut p = bounded(SEED);
-    p.cofactors = true;
-    p.checker = Some(CheckerMode::Exact);
-    let outcome = run(&dense(3, 3, P, 1), &p);
-    assert_eq!(
-        outcome.certified,
-        Some(true),
-        "cubic-3: {flaw:?}",
-        flaw = outcome.flaw
-    );
+    p.options.cofactors = true;
+    p.options.checker = Some(CheckerMode::Exact);
+    let got = grobx::groebner(&dense(3, 3, P, 1), &p);
+    assert!(got.is_ok(), "cubic-3: {got:?}");
 }

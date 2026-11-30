@@ -72,7 +72,7 @@ fn the_limb_step_combines_by_chinese_remainders() {
             for (x, images) in xs.iter().zip(&mut images) {
                 images.push((x % BigUint::from(p)).to_u64().unwrap());
             }
-            crt.push(step);
+            crt.push(step).expect("no ceiling refuses a test's room");
             let m = crt.modulus().clone();
             for (x, images) in xs.iter().zip(&images) {
                 let r = converted(&crt, images);

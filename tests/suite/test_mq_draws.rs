@@ -5,11 +5,9 @@
 //! degree 2 (`iterations/0084-test-mq-systems/plan.md`, _Test code_, 3 to
 //! 6).
 
-use grobx_checker::Mode;
-
 use crate::common::{
-    P, P31, assert_accepted, dense, dense_quadric_calls, max_degree, params, random_square, run,
-    sha256, with_cofactors,
+    P, P31, checked, dense, dense_quadric_calls, max_degree, params, random_square, run,
+    run_certified, sha256,
 };
 use crate::large::LARGE;
 
@@ -158,8 +156,8 @@ fn staircase(leads: &[Vec<u32>], e: &mut [u32], i: usize) -> u64 {
 
 /// Test 5: dense cubic systems on m variables, m from 2 to 5 over 65521 and
 /// from 2 to 3 over ℚ, seeds 1 to 3, are zero-dimensional of degree 3^m, the
-/// size test-mq-systems.4 takes them by, and the checker accepts them with
-/// their cofactors in the exact mode, m up to 4 over 65521. The dense
+/// size test-mq-systems.4 takes them by, and the call's exact checker
+/// certifies them, m up to 4 over 65521. The dense
 /// quartic system of test-mq-systems.8 is of degree 4^5.
 #[test]
 fn dense_cubics_have_the_bezout_degree() {
@@ -173,7 +171,7 @@ fn dense_cubics_have_the_bezout_degree() {
         let text = dense(m, d, p, seed);
         let name = format!("dense({m}, {d}, {p}, {seed})");
         let names: Vec<&str> = text.lines().next().unwrap().split(',').collect();
-        let basis = run(&text, &params(seed)).basis.unwrap();
+        let basis = run(&text, &params(seed)).basis;
         let degree = staircase(&leads(&basis, &names), &mut vec![0; m], 0);
         assert_eq!(
             degree,
@@ -181,9 +179,8 @@ fn dense_cubics_have_the_bezout_degree() {
             "{name}"
         );
         if d == 3 && (p == 0 || m <= 4) {
-            let outcome = run(&text, &with_cofactors(seed));
-            assert_accepted(&name, &text, &outcome, Mode::Exact);
-            assert_eq!(outcome.basis.as_deref(), Some(basis.as_str()), "{name}");
+            let outcome = run_certified(&text, &checked(seed));
+            assert_eq!(outcome.basis, basis, "{name}");
         }
     }
 }

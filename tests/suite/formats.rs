@@ -1,7 +1,7 @@
 //! monomial-formats: the three monomial formats at their bounds, and calls
 //! whose degrees pass a format's bound, through the public API (plan.md,
-//! _Test code_). Past degree 65535 the oracle is the checker in the exact
-//! mode, with the bases written here (monomial-formats.16).
+//! _Test code_). Past degree 65535 the oracle is the call's exact checker,
+//! with the bases written here (monomial-formats.16).
 
 // monomial-formats.16 design-checked -- past degree 65535 the test code's oracle is the checker in the exact mode, with bases written by hand, not msolve's basis (not measured)
 use std::cmp::Ordering;
@@ -9,7 +9,6 @@ use std::cmp::Ordering;
 use grobx::monomial::{Dense8, Dense16, Dense32, Format, Overflow};
 use grobx::order::{Block, Grevlex, Lex, Order};
 use grobx::{Error, Params};
-use grobx_checker::Mode;
 
 use crate::common::{Rng, params, params_in, run};
 use crate::orders::accepted_in;
@@ -252,8 +251,8 @@ fn the_input_picks_a_wider_format() {
         ),
     ];
     for (text, basis, generators) in cases {
-        let outcome = accepted_in("input", text, "grevlex", Mode::Exact);
-        assert_eq!(outcome.basis.as_deref(), Some(basis), "{text:?}");
+        let outcome = accepted_in("input", text, "grevlex");
+        assert_eq!(outcome.basis, basis, "{text:?}");
         assert_eq!(
             grobx::text::generators(text).unwrap(),
             generators,
@@ -262,24 +261,24 @@ fn the_input_picks_a_wider_format() {
     }
 }
 
-/// Past 2^31 − 1 in the input, the line; in the run, none.
+/// Past 2^31 − 1 in the input, the generator; in the run, none.
 #[test]
 fn past_the_widest_format() {
     let input = [
-        ("x\n7\nx^2147483648\n", 3),
-        ("x,y\n7\nx,\nx^1073741824*y^1073741824\n", 4),
-        ("x,y\n7\nx^1073741824*y*x^1073741824\n", 3),
-        ("x\n7\nx^99999999999999999999999\n", 3),
+        ("x\n7\nx^2147483648\n", 0),
+        ("x,y\n7\nx,\nx^1073741824*y^1073741824\n", 1),
+        ("x,y\n7\nx^1073741824*y*x^1073741824\n", 0),
+        ("x\n7\nx^99999999999999999999999\n", 0),
     ];
-    for (text, line) in input {
+    for (text, generator) in input {
         let got = grobx::groebner(text, &params(1));
         assert!(
-            matches!(got, Err(Error::Overflow { line: Some(l) }) if l == line),
+            matches!(&got, Err(Error::Overflow { at: Some(at) }) if at.index == generator),
             "{text:?}: {got:?}"
         );
         let read = grobx::text::generators(text);
         assert!(
-            matches!(read, Err(Error::Overflow { line: Some(l) }) if l == line),
+            matches!(&read, Err(Error::Overflow { at: Some(at) }) if at.index == generator),
             "{text:?}: {read:?}"
         );
     }
@@ -289,27 +288,27 @@ fn past_the_widest_format() {
         .map(|o| params_in(o, 1))
         .collect();
     let mut off = params(1);
-    off.signatures = false;
+    off.options.signatures = false;
     calls.push(off);
     let mut cof = params(1);
-    cof.cofactors = true;
+    cof.options.cofactors = true;
     calls.push(cof);
     for p in calls {
         let got = grobx::groebner(text, &p);
         assert!(
-            matches!(got, Err(Error::Overflow { line: None })),
+            matches!(got, Err(Error::Overflow { at: None })),
             "{order} signatures {signatures} cofactors {cofactors}: {got:?}",
             order = p.order,
-            signatures = p.signatures,
-            cofactors = p.cofactors
+            signatures = p.options.signatures,
+            cofactors = p.options.cofactors
         );
     }
 }
 
 /// The pair's lcm has degree 200, past `Dense8`'s 127, and 40000, past
 /// `Dense16`'s 32767, where each input fits: each call goes on and returns
-/// the basis written here, signatures on and off, accepted with its
-/// cofactors.
+/// the basis written here, signatures on and off, certified by the exact
+/// checker.
 #[test]
 fn a_run_goes_on_past_127_and_32767() {
     let cases = [
@@ -325,11 +324,11 @@ fn a_run_goes_on_past_127_and_32767() {
     for (text, want) in cases {
         for signatures in [true, false] {
             let mut p = params(1);
-            p.signatures = signatures;
-            assert_eq!(run(text, &p).basis.as_deref(), Some(want), "{text:?}");
+            p.options.signatures = signatures;
+            assert_eq!(run(text, &p).basis, want, "{text:?}");
         }
-        let outcome = accepted_in("past", text, "grevlex", Mode::Exact);
-        assert_eq!(outcome.basis.as_deref(), Some(want), "{text:?}");
+        let outcome = accepted_in("past", text, "grevlex");
+        assert_eq!(outcome.basis, want, "{text:?}");
     }
 }
 
@@ -341,22 +340,21 @@ fn a_run_goes_on_past_127_and_32767() {
 fn lex_goes_on_past_65535() {
     let text = "x,y\n65521\nx^300-y,\ny^300-x\n";
     for order in ["lex", "block:1"] {
-        let outcome = accepted_in("x300", text, order, Mode::Exact);
+        let outcome = accepted_in("x300", text, order);
         assert_eq!(
-            outcome.basis.as_deref(),
-            Some("[y^90000+65520*y,\nx+65520*y^300]:\n"),
+            outcome.basis, "[y^90000+65520*y,\nx+65520*y^300]:\n",
             "{order}"
         );
     }
     assert_eq!(
-        run(text, &params_in("grevlex", 1)).basis.unwrap(),
+        run(text, &params_in("grevlex", 1)).basis,
         "[y^300+65520*x,\nx^300+65520*y]:\n"
     );
 }
 
 /// D = 127 fits `Dense8`, and D = 128 does not: each lex call returns the
-/// basis written here, accepted in the exact mode, whether or not the call
-/// starts over.
+/// basis written here, certified by the exact checker, whether or not the
+/// call starts over.
 #[test]
 fn lex_on_a_staircase_of_127_and_of_128() {
     let cases = [
@@ -367,8 +365,8 @@ fn lex_on_a_staircase_of_127_and_of_128() {
         ),
     ];
     for (text, want) in cases {
-        let outcome = accepted_in("staircase", text, "lex", Mode::Exact);
-        assert_eq!(outcome.basis.as_deref(), Some(want), "{text:?}");
+        let outcome = accepted_in("staircase", text, "lex");
+        assert_eq!(outcome.basis, want, "{text:?}");
     }
 }
 
@@ -378,12 +376,11 @@ fn lex_on_a_staircase_of_127_and_of_128() {
 fn a_replay_goes_on_too() {
     let text = "x,y\n65521\nx^100*y-1,\nx*y^100-1\n";
     let (learned, record) = grobx::learn(text, &params(1), &mut grobx::trace::NoTrace).unwrap();
-    let record = record.expect("a basis has a record");
     let other = text.replace("65521", "2147483647");
     let replayed = grobx::replay(&other, &params(2), &record, &mut grobx::trace::NoTrace).unwrap();
     assert_eq!(replayed.basis, run(&other, &params(2)).basis);
     assert_eq!(
-        learned.basis.as_deref(),
-        Some("[x^99+65520*y^99,\nx*y^100+65520,\ny^199+65520*x^98]:\n")
+        learned.basis,
+        "[x^99+65520*y^99,\nx*y^100+65520,\ny^199+65520*x^98]:\n"
     );
 }

@@ -1,17 +1,16 @@
 //! Test code for the order family (`order-family`, `deglex-order`): the
 //! family as the test code compares it on exponent vectors, a basis text
-//! read into its terms, the canonical form in an order, the checker's order
-//! for a name, and a run with cofactors that the checker accepts in its
-//! order. Nothing here leans on the engine's comparisons.
+//! read into its terms, the canonical form in an order, and a run that the
+//! call's checker certifies. Nothing here leans on the engine's
+//! comparisons.
 
 use std::cmp::Ordering;
 use std::time::Duration;
 
 use grobx::trace::{NoTrace, Record};
-use grobx::{Outcome, Stop};
-use grobx_checker::{Mode, Order};
+use grobx::{Error, Outcome, Stop};
 
-use crate::common::{assert_accepted_in, params_in, run, with_cofactors_in};
+use crate::common::{checked_in, params_in, run_certified};
 
 /// An order of the family, compared on exponent vectors in the instance's
 /// variable order.
@@ -86,42 +85,6 @@ impl Family {
             }
         }
         Ordering::Equal
-    }
-
-    /// The checker's name for the order on n variables: grevlex and lex by
-    /// name, deglex by its matrix, a row of ones and then the unit rows of
-    /// the first n − 1 variables, and a block order by its matrix,
-    /// grevlex's rows as monagan-2007 §2.1 writes them in each block's
-    /// columns.
-    pub fn checker(&self, n: usize) -> Order {
-        match self {
-            Family::Grevlex => Order::Grevlex,
-            Family::Lex => Order::Lex,
-            Family::Deglex => {
-                let mut rows = vec![vec![1; n]];
-                for i in 0..n - 1 {
-                    let mut row = vec![0; n];
-                    row[i] = 1;
-                    rows.push(row);
-                }
-                Order::Matrix(rows)
-            }
-            Family::Block(_) => {
-                let mut rows = Vec::new();
-                for (s, e) in self.blocks(n) {
-                    let b = e - s;
-                    let mut ones = vec![0; n];
-                    ones[s..e].fill(1);
-                    rows.push(ones);
-                    for i in 1..b {
-                        let mut row = vec![0; n];
-                        row[e - i] = -1;
-                        rows.push(row);
-                    }
-                }
-                Order::Matrix(rows)
-            }
-        }
     }
 }
 
@@ -253,50 +216,38 @@ pub fn assert_ordered(case: &str, instance: &str, text: &str, name: &str) {
     }
 }
 
-/// The outcome of a run of `instance` in the order `name` with cofactors,
-/// its basis text canonical in the order and accepted by the checker in it.
-pub fn accepted_in(case: &str, instance: &str, name: &str, mode: Mode) -> Outcome {
-    let outcome = run(instance, &with_cofactors_in(name, 0x0de7));
-    check_in(case, instance, name, mode, &outcome);
+/// The outcome of a run of `instance` in the order `name` with the exact
+/// checker, its basis text canonical in the order and certified.
+pub fn accepted_in(case: &str, instance: &str, name: &str) -> Outcome {
+    let outcome = run_certified(instance, &checked_in(name, 0x0de7));
+    assert_canonical(case, instance, &outcome.basis, name);
     outcome
 }
 
 // order-family.19 design-checked -- the test code's random cases in an order that is not graded run with a deadline, and a run the deadline stops passes, not every case asserted to finish (log 0011-1)
 /// As `accepted_in`, with a deadline: None where the deadline stopped the
 /// run (order-family.19).
-pub fn finished_in(
-    case: &str,
-    instance: &str,
-    name: &str,
-    mode: Mode,
-    deadline: Duration,
-) -> Option<Outcome> {
-    let mut params = with_cofactors_in(name, 0x0de7);
-    params.deadline = Some(deadline);
-    let outcome = grobx::groebner(instance, &params)
-        .unwrap_or_else(|e| panic!("{case} in {name}: {e:?}\n{instance}"));
-    if outcome.basis.is_none() {
-        assert_eq!(outcome.stopped, Some(Stop::Deadline), "{case} in {name}");
-        eprintln!("{case} in {name}: stopped by the deadline");
-        return None;
-    }
-    check_in(case, instance, name, mode, &outcome);
+pub fn finished_in(case: &str, instance: &str, name: &str, deadline: Duration) -> Option<Outcome> {
+    let mut params = checked_in(name, 0x0de7);
+    params.options.deadline = Some(deadline);
+    let outcome = match grobx::groebner(instance, &params) {
+        Ok(outcome) => outcome,
+        Err(Error::Stopped {
+            stop: Stop::Deadline,
+            ..
+        }) => {
+            eprintln!("{case} in {name}: stopped by the deadline");
+            return None;
+        }
+        Err(e) => panic!("{case} in {name}: {e:?}\n{instance}"),
+    };
+    assert_canonical(case, instance, &outcome.basis, name);
     Some(outcome)
-}
-
-/// The outcome's basis text is canonical in the order `name`, and the
-/// checker accepts it in that order.
-fn check_in(case: &str, instance: &str, name: &str, mode: Mode, outcome: &Outcome) {
-    let basis = outcome.basis.as_deref().unwrap();
-    assert_canonical(case, instance, basis, name);
-    let order = Family::named(name).checker(names(instance).len());
-    assert_accepted_in(case, instance, outcome, &order, mode);
 }
 
 /// The record a learn of `text` in `order` returns, its run finished.
 pub fn learn(name: &str, text: &str, order: &str) -> Record {
-    let (outcome, record) = grobx::learn(text, &params_in(order, 1), &mut NoTrace)
-        .unwrap_or_else(|e| panic!("{name}: learn failed in {order}: {e:?}"));
-    assert!(outcome.basis.is_some(), "{name}: the learn run stopped");
-    record.unwrap_or_else(|| panic!("{name}: no record"))
+    let (_, record) = grobx::learn(text, &params_in(order, 1), &mut NoTrace)
+        .unwrap_or_else(|e| panic!("{name}: learn failed or stopped in {order}: {e:?}"));
+    record
 }

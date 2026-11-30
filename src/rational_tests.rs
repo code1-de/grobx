@@ -53,7 +53,7 @@ fn combines_by_chinese_remainders() {
             for (x, images) in xs.iter().zip(&mut images) {
                 images.push((x % BigUint::from(p)).to_u64().unwrap());
             }
-            crt.push(step);
+            crt.push(step).expect("no ceiling refuses a test's room");
             let m = crt.modulus().clone();
             assert_eq!(crt.primes(), &used[..]);
             assert_eq!(
@@ -303,10 +303,17 @@ fn scales_to_primitive_integers() {
 fn writes_over_q() {
     let xy = ["x", "y"];
     let poly = |exponents: &[u32], coefs: &[BigInt]| {
-        let mut out = String::new();
-        write_poly_q(&mut out, &xy, exponents, coefs, &mut Budget::unbounded())
-            .expect("a budget without bounds never stops");
-        out
+        let mut out = Vec::new();
+        write_poly_q(
+            &mut out,
+            &xy,
+            exponents,
+            coefs,
+            false,
+            &mut Budget::unbounded(),
+        )
+        .expect("a budget without bounds never stops");
+        String::from_utf8(out).expect("the text is ASCII")
     };
     assert_eq!(poly(&[1, 0, 0, 0], &[int(1), int(-1)]), "x-1");
     assert_eq!(

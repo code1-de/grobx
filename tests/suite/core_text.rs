@@ -2,8 +2,8 @@
 //! which writes the generators back monic in the canonical spelling. The
 //! grammar is checker-gfp.3's (f4-gfp.43).
 
-use grobx::Error;
 use grobx::text::generators;
+use grobx::{Error, Place};
 
 use crate::common::{P, P31, dense, random_square, random_system};
 
@@ -59,6 +59,7 @@ fn zero_generators_vanish() {
     assert_eq!(read("x,y\n65521\n0\n"), "[]:\n");
     assert_eq!(read("x,y\n65521\n0,\n0\n"), "[]:\n");
     assert_eq!(read("x,y\n65521\n"), "[]:\n");
+    assert_eq!(read("x,y\n65521"), "[]:\n");
     assert_eq!(read("x,y\n65521\nx*y-x*y,\n0,\ny\n"), "[y]:\n");
 }
 
@@ -80,43 +81,51 @@ fn fractions_and_long_integers() {
     assert_eq!(read(&format!("x\n{P31}\n{big}*x-1\n")), want);
 }
 
+/// An error of a generator names its index, one of a line before them the
+/// line.
 #[test]
-fn errors_name_their_line() {
+fn errors_name_their_place() {
     let err = |text: &str| generators(text).expect_err(text);
-    assert!(matches!(err("x\n7\nx+\n"), Error::Syntax { line: 3, .. }));
-    assert!(matches!(
-        err("x\n7\nx,\nx+\n"),
-        Error::Syntax { line: 4, .. }
-    ));
-    assert!(matches!(err("x\n7\nx,,x\n"), Error::Syntax { line: 3, .. }));
-    assert!(matches!(err("x\n7\nx^\n"), Error::Syntax { line: 3, .. }));
-    assert!(matches!(err("x,\n7\nx\n"), Error::Syntax { line: 1, .. }));
-    assert!(matches!(
-        err("x\nseven\nx\n"),
-        Error::Syntax { line: 2, .. }
-    ));
+    let at = |text: &str| {
+        let mut e = err(text);
+        e.generator_mut().map(|g| g.index)
+    };
+    for (text, generator) in [
+        ("x\n7\nx+\n", 0),
+        ("x\n7\nx,\nx+\n", 1),
+        ("x\n7\nx,,x\n", 1),
+        ("x\n7\nx^\n", 0),
+        ("x\n7\nx)\n", 0),
+    ] {
+        assert!(matches!(err(text), Error::Syntax { .. }), "{text:?}");
+        assert_eq!(at(text), Some(generator), "{text:?}");
+    }
+    for (text, line) in [("x\n7 1\nx\n", 2), ("x,\n7\nx\n", 1), ("x\nseven\nx\n", 2)] {
+        assert!(
+            matches!(err(text), Error::Syntax { place: Place::Line(l), .. } if l == line),
+            "{text:?}"
+        );
+    }
     assert!(matches!(
         err("x\n7\nx+y\n"),
-        Error::UnknownVariable { line: 3, ref name } if name == "y"
+        Error::UnknownVariable { ref at, ref name } if at.index == 0 && name == "y"
     ));
     assert!(matches!(
         err("x,y,x\n7\nx\n"),
         Error::RepeatedVariable { ref name } if name == "x"
     ));
-    assert!(matches!(err("x\n7\nx+1/7\n"), Error::NoInverse { line: 3 }));
-    assert!(matches!(err("x\n7\nx+1/0\n"), Error::NoInverse { line: 3 }));
-    assert!(matches!(
-        err("x\n7\nx^2147483648\n"),
-        Error::Overflow { line: Some(3) }
-    ));
-    assert!(matches!(
-        err("x,y\n7\nx,\nx^1073741824*y^1073741824\n"),
-        Error::Overflow { line: Some(4) }
-    ));
-    assert!(matches!(
-        err("x,y\n7\nx^1073741824*y*x^1073741824\n"),
-        Error::Overflow { line: Some(3) }
-    ));
+    for text in ["x\n7\nx+1/7\n", "x\n7\nx+1/0\n"] {
+        assert!(matches!(err(text), Error::NoInverse { .. }), "{text:?}");
+        assert_eq!(at(text), Some(0), "{text:?}");
+    }
+    for (text, generator) in [
+        ("x\n7\nx^2147483648\n", 0),
+        ("x,y\n7\nx,\nx^1073741824*y^1073741824\n", 1),
+        ("x,y\n7\nx^1073741824*y*x^1073741824\n", 0),
+    ] {
+        assert!(matches!(err(text), Error::Overflow { .. }), "{text:?}");
+        assert_eq!(at(text), Some(generator), "{text:?}");
+    }
 }
 
 /// The reader takes the primes below 2^64 (f4-gfp.9, f4-gfp.10,

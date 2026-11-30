@@ -6,11 +6,9 @@
 //! (`iterations/0080-pair-work-ratio/plan.md`, _Test code_, 3 to 5).
 
 use grobx::Outcome;
-use grobx_checker::Mode;
 
 use crate::common::{
-    EDGE_BASES, P, P31, assert_accepted, params, reported, run, systems::random_binomials,
-    with_cofactors,
+    EDGE_BASES, P, P31, checked, params, reported, run, run_certified, systems::random_binomials,
 };
 use crate::orders::assert_canonical;
 use crate::pair_work_handover::{binomials, handed_by_pair_work, unsigned};
@@ -70,8 +68,8 @@ fn handed_below_withdrawn(case: &str, outcome: &Outcome) -> bool {
 
 /// Test 3, pair-work-ratio.1 and .2: the systems over 65521 and
 /// 2^31 − 1 in grevlex. Each basis with signatures is the one without,
-/// canonical, and the one with cofactors, which the checker accepts in
-/// the exact mode. At least 5 calls at each prime hand over by the
+/// canonical, and the one with the exact checker, which certifies it. At
+/// least 5 calls at each prime hand over by the
 /// pair-work test at a round whose S-pairs reach the entries subtracted
 /// and fall short of 4 times them.
 #[test]
@@ -81,13 +79,12 @@ fn binomials_hand_over_below_four_times() {
         for (case, text, seed) in systems(p) {
             let outcome = run(&text, &reported(params(seed)));
             handed += usize::from(handed_below_withdrawn(&case, &outcome));
-            let basis = outcome.basis.unwrap();
+            let basis = outcome.basis;
             let off = run(&text, &unsigned(params(seed)));
-            assert_eq!(off.basis.as_deref(), Some(basis.as_str()), "{case}");
+            assert_eq!(off.basis, basis, "{case}");
             assert_canonical(&case, &text, &basis, "grevlex");
-            let with = run(&text, &with_cofactors(seed));
-            assert_eq!(with.basis.as_deref(), Some(basis.as_str()), "{case}");
-            assert_accepted(&case, &text, &with, Mode::Exact);
+            let with = run_certified(&text, &checked(seed));
+            assert_eq!(with.basis, basis, "{case}");
         }
         assert!(
             handed >= 5,
@@ -97,8 +94,8 @@ fn binomials_hand_over_below_four_times() {
 }
 
 /// Test 4, pair-work-ratio.1: the binomial systems over ℚ. Each basis
-/// with signatures is the one without, canonical, and the one with
-/// cofactors, which the checker accepts. At least 5 learns hand over by
+/// with signatures is the one without, canonical, and the one the exact
+/// checker certifies. At least 5 learns hand over by
 /// the pair-work test below 4 times the entries subtracted.
 #[test]
 fn binomials_over_q_hand_over_below_four_times() {
@@ -106,12 +103,12 @@ fn binomials_over_q_hand_over_below_four_times() {
     for (case, text, seed) in systems(0) {
         let outcome = run(&text, &reported(params(seed)));
         handed += usize::from(handed_below_withdrawn(&case, &outcome));
-        let basis = outcome.basis.unwrap();
+        let basis = outcome.basis;
         let off = run(&text, &unsigned(params(seed)));
-        assert_eq!(off.basis.as_deref(), Some(basis.as_str()), "{case}");
+        assert_eq!(off.basis, basis, "{case}");
         assert_canonical_q(&case, &text, &basis, "grevlex");
         let with = accepted_q(&case, &text, "grevlex");
-        assert_eq!(with.basis.as_deref(), Some(basis.as_str()), "{case}");
+        assert_eq!(with.basis, basis, "{case}");
     }
     assert!(
         handed >= 5,

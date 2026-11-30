@@ -1,37 +1,34 @@
 //! row-traffic-time, the item's test code: the edge cases of
 //! `OBJECTIVES.md`; the checker on generated systems; a deadline; and one
-//! basis over 2^31 − 1 with signatures on and off and with cofactors
+//! basis over 2^31 − 1 with signatures on and off and with the checker
 //! (`iterations/0044-row-traffic-time/plan.md`, _Test code_, 5 and 8, and
 //! `iterations/0060-row-traffic-time/plan.md`, _Test code_, 11 and 12).
 
-use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
-use grobx::{CheckerMode, Stop};
-use grobx_checker::Mode;
+use grobx::{Error, Stop};
 
 use crate::common::{
-    EDGE_BASES, P, P31, assert_accepted, dense, params, random_square, run, with_cofactors,
+    EDGE_BASES, P, P31, bounded, checked, dense, params, random_square, run, run_certified,
 };
 use crate::large::over;
 use crate::orders::assert_canonical;
 use crate::q::accepted_q;
 
 /// Test 5: the edge cases over 65521 and ℚ in grevlex, signatures on and
-/// off: each basis canonical and accepted in the exact mode, and over
+/// off: each basis canonical and certified by the exact checker, and over
 /// 65521 as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
         let text = format!("x,y,z\n{P}\n{generators}\n");
         for signatures in [true, false] {
-            let mut params = with_cofactors(0x7a1e);
-            params.signatures = signatures;
-            let outcome = run(&text, &params);
-            let basis = outcome.basis.as_deref().unwrap();
+            let mut params = checked(0x7a1e);
+            params.options.signatures = signatures;
+            let outcome = run_certified(&text, &params);
+            let basis = outcome.basis.as_str();
             let name = format!("{case} over {P}, signatures {signatures}");
             assert_canonical(&name, &text, basis, "grevlex");
-            assert_accepted(&name, &text, &outcome, Mode::Exact);
             assert_eq!(basis, want, "{name}");
         }
         let text = format!("x,y,z\n0\n{generators}\n");
@@ -48,21 +45,13 @@ fn systems() -> [(&'static str, String); 2] {
 }
 
 /// Test 8: the oracle. Generated systems over GF(65521) with the checker
-/// in the cheap mode at two points: certified.
+/// at an error bound: certified.
 #[test]
 fn the_checker_certifies_them() {
-    for (stem, text) in systems() {
+    for (_, text) in systems() {
         let mut p = params(0x7a22);
-        p.checker = Some(CheckerMode::Cheap {
-            points: NonZeroU32::new(2).unwrap(),
-        });
-        let outcome = run(&text, &p);
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{stem}: {flaw:?}",
-            flaw = outcome.flaw
-        );
+        p.options.checker = Some(bounded());
+        run_certified(&text, &p);
     }
 }
 
@@ -76,12 +65,20 @@ fn a_deadline_stops_a_long_call() {
     let stem = "cubic-8-p65521";
     let text = dense(8, 3, P, 1);
     let mut p = params(1);
-    p.deadline = Some(DEADLINE);
+    p.options.deadline = Some(DEADLINE);
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).expect("the call runs");
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline), "{stem}");
-    assert_eq!(outcome.basis, None, "{stem}");
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{stem}: {got:?}"
+    );
     assert!(
         took < DEADLINE + Duration::from_secs(1),
         "{stem}: returned {late:?} past the deadline",
@@ -91,26 +88,21 @@ fn a_deadline_stops_a_long_call() {
 
 /// Test 12: generated systems with their
 /// characteristic set to 2^31 − 1, in grevlex under seeds 1 and 2: the
-/// basis with signatures on and no cofactors is the basis with signatures
-/// on and cofactors, and the basis with signatures off. The checker in the
-/// exact mode accepts the second with its cofactors.
+/// basis with signatures on and no checker is the basis with signatures
+/// on and the exact checker, and the basis with signatures off. The call's
+/// exact checker certifies the second.
 #[test]
 fn cofactors_and_signatures_keep_the_basis_over_2_31() {
     for (stem, text) in systems() {
         let text = over(&text, P31);
         for seed in [1, 2] {
             let name = format!("{stem} over {P31}, seed {seed}");
-            let banded = run(&text, &params(seed)).basis.unwrap();
-            let tracked = run(&text, &with_cofactors(seed));
-            assert_accepted(&name, &text, &tracked, Mode::Exact);
+            let banded = run(&text, &params(seed)).basis;
+            let tracked = run_certified(&text, &checked(seed));
             let mut p = params(seed);
-            p.signatures = false;
-            let plain = run(&text, &p).basis.unwrap();
-            assert_eq!(
-                Some(&banded),
-                tracked.basis.as_ref(),
-                "{name}: with cofactors"
-            );
+            p.options.signatures = false;
+            let plain = run(&text, &p).basis;
+            assert_eq!(banded, tracked.basis, "{name}: with the checker");
             assert_eq!(banded, plain, "{name}: signatures off");
         }
     }

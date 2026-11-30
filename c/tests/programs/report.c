@@ -1,10 +1,11 @@
 /* call-report's test code through the C interface: the header's sizes and
- * the offsets of the fields `report`, a line each as `<name> <value>`;
+ * the offsets of grobx_params.flags and grobx_result.report, a line each as
+ * `<name> <value>`;
  * then calls on the instance in the file argv[1], and the error call on a
  * text whose exponent overflows, each a line on standard output, the report
  * text written to the file argv[2].
  *
- *   default <report>               grobx_params_new's report field
+ *   default <report>               grobx_params_new's GROBX_REPORT bit
  *   off <status> <report null>     a call without the report
  *   on <status> <basis null> <report null> <basis bytes>
  *   freed <basis null> <report null>
@@ -48,7 +49,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     SHOW("sizeof grobx_params", sizeof(grobx_params));
-    SHOW("grobx_params.report", offsetof(grobx_params, report));
+    SHOW("grobx_params.flags", offsetof(grobx_params, flags));
     SHOW("sizeof grobx_result", sizeof(grobx_result));
     SHOW("grobx_result.report", offsetof(grobx_result, report));
 
@@ -58,14 +59,14 @@ int main(int argc, char **argv) {
         return 2;
     }
     grobx_params p = grobx_params_new(GROBX_GREVLEX, 1, 11);
-    printf("default %d\n", p.report ? 1 : 0);
+    printf("default %d\n", (p.flags & GROBX_REPORT) ? 1 : 0);
 
     grobx_result r;
     int status = grobx_groebner(text, &p, &r);
     printf("off %d %d\n", status, r.report == NULL);
     grobx_result_free(&r);
 
-    p.report = true;
+    p.flags |= GROBX_REPORT;
     status = grobx_groebner(text, &p, &r);
     printf("on %d %d %d %zu\n", status, r.basis == NULL, r.report == NULL,
            r.basis ? strlen(r.basis) : (size_t)0);

@@ -17,7 +17,8 @@ doctest = false
 grobx = { path = "..", default-features = false }
 
 # The core's features, passed on: a build without one leaves it out of the
-# core (`../Cargo.toml`, `[features]`).
+# core (`../Cargo.toml`, `[features]`). The core's threads is not among
+# them, as the module runs on one thread.
 [features]
 default = ["cofactors", "checker"]
 cofactors = ["grobx/cofactors"]

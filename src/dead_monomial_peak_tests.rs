@@ -22,12 +22,12 @@ use crate::id::MonoId;
 use crate::monomial::{Dense16, Format};
 use crate::rebuilt_reducer_tests::{TIMES, reported, systems};
 use crate::report_tests::Line;
-use crate::shared_tests::{FIELDS, report};
+use crate::shared_tests::{FIELDS, report, stop_of};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_sparse};
 use crate::table::{Live, Table};
 use crate::trace::NoTrace;
-use crate::{CheckerMode, MonomialOrder, Outcome, Params, Stop};
+use crate::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop};
 
 /// The bound of a call that compacts at every round's end.
 const EVERY: Option<usize> = Some(0);
@@ -36,11 +36,16 @@ const EVERY: Option<usize> = Some(0);
 const NEVER: Option<usize> = Some(usize::MAX);
 
 /// The call of `text` under the compaction bound `bound`.
-fn call(text: &str, params: &Params, bound: Option<usize>) -> Outcome {
+fn attempt(text: &str, params: &Params, bound: Option<usize>) -> Result<Outcome, Error> {
     COMPACT_BOUND.set(bound);
     let outcome = crate::groebner(text, params);
     COMPACT_BOUND.set(None);
-    outcome.unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
+    outcome
+}
+
+/// As `attempt`, where the call returns an outcome.
+fn call(text: &str, params: &Params, bound: Option<usize>) -> Outcome {
+    attempt(text, params, bound).unwrap_or_else(|e| panic!("{e:?} on\n{text}"))
 }
 
 /// The kinds of the report's lines, in order, the `compact` lines left out.
@@ -78,9 +83,6 @@ fn pair(name: &str, text: &str, params: &Params) -> Outcome {
         every.cofactors, never.cofactors,
         "{name}: the cofactor texts"
     );
-    assert_eq!(every.stopped, never.stopped, "{name}: the stops");
-    assert_eq!(every.certified, never.certified, "{name}: the verdicts");
-    assert_eq!(every.flaw, never.flaw, "{name}: the flaws");
     assert_eq!(every.stats, never.stats, "{name}: the stats");
     let (e, n) = (report(&every), report(&never));
     assert_eq!(kinds(&e), kinds(&n), "{name}: the report's lines");
@@ -106,10 +108,10 @@ fn every_result_stays() {
         for (system, text) in &texts {
             for signatures in [false, true] {
                 let mut params = reported(MonomialOrder::Grevlex);
-                params.signatures = signatures;
+                params.options.signatures = signatures;
                 let name = format!("{system} over {p}, signatures {signatures}");
                 let outcome = pair(&name, text, &params);
-                assert!(outcome.basis.is_some(), "{name}: a basis");
+                assert!(!outcome.basis.is_empty(), "{name}: a basis");
             }
         }
     }
@@ -144,18 +146,18 @@ fn every_result_stays() {
     );
     for p in [65521, 0] {
         let mut params = reported(MonomialOrder::Grevlex);
-        params.cofactors = true;
-        params.checker = Some(CheckerMode::Exact);
+        params.options.cofactors = true;
+        params.options.checker = Some(CheckerMode::Exact);
         if built(&params).is_err() {
             continue;
         }
         let name = format!("sparse4-p{p}-1 with cofactors");
         let outcome = pair(&name, &random_sparse(4, p, 1), &params);
+        // An outcome of a call with the checker is certified.
         assert!(outcome.cofactors.is_some(), "{name}: the cofactor text");
-        assert_eq!(outcome.certified, Some(true), "{name}: certified");
     }
     let mut params = reported(MonomialOrder::Grevlex);
-    params.memory = Some(crate::os::resident() + (1 << 30));
+    params.options.memory = Some(crate::blocks::held() + (1 << 30));
     pair(
         "sparse5-p65521-1 under a ceiling",
         &random_sparse(5, 65521, 1),
@@ -375,7 +377,6 @@ fn the_record_stays() {
         };
         let (never, never_record) = learn(NEVER);
         let (every, every_record) = learn(EVERY);
-        assert!(never_record.is_some(), "{name}: a record");
         assert_eq!(every_record, never_record, "{name}: the records");
         assert_eq!(every.basis, never.basis, "{name}: the bases");
         assert_eq!(every.stats, never.stats, "{name}: the stats");
@@ -393,18 +394,17 @@ fn a_stop_after_a_compaction() {
         } else {
             random_sparse(5, p, 1)
         };
-        let full = call(&text, &reported(MonomialOrder::Grevlex), EVERY)
-            .basis
-            .unwrap();
+        let full = call(&text, &reported(MonomialOrder::Grevlex), EVERY).basis;
         for ms in [0, 1, 2, 4, 8, 16, 32] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.deadline = Some(Duration::from_millis(ms));
-            let outcome = call(&text, &params, EVERY);
+            params.options.deadline = Some(Duration::from_millis(ms));
             let name = format!("{ms} ms over {p}");
-            match outcome.stopped {
-                Some(Stop::Deadline) => assert!(outcome.basis.is_none(), "{name}: {outcome:?}"),
-                None => assert_eq!(outcome.basis.unwrap(), full, "{name}"),
-                Some(Stop::Cancel | Stop::Memory) => panic!("{name}: {outcome:?}"),
+            match attempt(&text, &params, EVERY) {
+                Ok(outcome) => assert_eq!(outcome.basis, full, "{name}"),
+                Err(e) => {
+                    let stop = stop_of(&e).map(|s| s.0);
+                    assert_eq!(stop, Some(Stop::Deadline), "{name}: {e:?}");
+                }
             }
         }
     }

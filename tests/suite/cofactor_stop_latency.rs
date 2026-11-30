@@ -3,16 +3,14 @@
 //! cancel; generous bounds change no result; and the edge cases of
 //! `OBJECTIVES.md` hold (plan.md, _Test code_, 6 to 9).
 
-use std::num::NonZeroU32;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use grobx::{Cancel, Stop};
-use grobx_checker::{Mode, Order};
+use grobx::{Cancel, Error, Stop};
 
 use crate::common::{
-    EDGE_GENERATORS, P, P31, assert_accepted_in, degree_bound, dense, generous, long, points,
-    random_square, run, with_cofactors, with_cofactors_in,
+    EDGE_GENERATORS, P, P31, bounded_checked_in, dense, generous, long, params_in, random_square,
+    run, run_certified, with_cofactors, with_cofactors_in,
 };
 use crate::orders::accepted_in;
 use crate::q::accepted_q;
@@ -26,15 +24,19 @@ fn calls_with_cofactors_stop_soon_past_the_deadline() {
         for ms in [100, 200, 300] {
             let deadline = Duration::from_millis(ms);
             let mut p = with_cofactors(1);
-            p.deadline = Some(deadline);
+            p.options.deadline = Some(deadline);
             let start = Instant::now();
-            let outcome = grobx::groebner(&text, &p).expect("the call runs");
+            let got = grobx::groebner(&text, &p);
             let ended = start.elapsed();
-            assert_eq!(outcome.stopped, Some(Stop::Deadline), "{name} at {ms} ms");
-            assert_eq!(
-                (outcome.basis, outcome.cofactors),
-                (None, None),
-                "{name} at {ms} ms"
+            assert!(
+                matches!(
+                    got,
+                    Err(Error::Stopped {
+                        stop: Stop::Deadline,
+                        ..
+                    })
+                ),
+                "{name} at {ms} ms: {got:?}"
             );
             assert!(
                 ended < deadline + Duration::from_millis(500),
@@ -58,31 +60,31 @@ fn systems() -> [(&'static str, String, &'static str); 4] {
 /// Test 7, .1 to .8: with a deadline of an hour, a cancel flag never
 /// raised, and a memory ceiling of 2^40 bytes, under seeds 1 and 2, each
 /// call with cofactors returns the basis and the cofactor text of the same
-/// call without bounds. Over GF(65521) the cheap checker accepts each.
+/// call without bounds. Over GF(65521) the call's checker at an error bound
+/// certifies each.
 #[test]
 fn generous_bounds_change_no_result() {
     for (stem, text, order) in systems() {
         for seed in [1, 2] {
-            let bounded = run(&text, &generous(with_cofactors_in(order, seed)));
+            let checked = !stem.ends_with("-p0");
+            let mut tracked = if checked {
+                bounded_checked_in(order, seed)
+            } else {
+                params_in(order, seed)
+            };
+            tracked.options.cofactors = true;
+            let tracked = generous(tracked);
+            let bounded = if checked {
+                run_certified(&text, &tracked)
+            } else {
+                run(&text, &tracked)
+            };
             let free = run(&text, &with_cofactors_in(order, seed));
             assert_eq!(bounded.basis, free.basis, "{stem} in {order}, seed {seed}");
             assert_eq!(
                 bounded.cofactors, free.cofactors,
                 "{stem} in {order}, seed {seed}"
             );
-            if !stem.ends_with("-p0") {
-                let k = points(P, degree_bound(&text, &bounded));
-                let mode = Mode::Cheap {
-                    points: NonZeroU32::new(k).unwrap(),
-                    seed: 0x6373 ^ seed,
-                };
-                let checked = if order == "lex" {
-                    Order::Lex
-                } else {
-                    Order::Grevlex
-                };
-                assert_accepted_in(stem, &text, &bounded, &checked, mode);
-            }
         }
     }
 }
@@ -96,16 +98,25 @@ fn a_cancel_stops_a_call_with_cofactors_soon() {
     let at = Duration::from_millis(100);
     let cancel = Cancel::new();
     let mut p = with_cofactors(1);
-    p.cancel = Some(cancel.clone());
+    p.options.cancel = Some(cancel.clone());
     let stopper = thread::spawn(move || {
         thread::sleep(at);
         cancel.set();
         Instant::now()
     });
-    let outcome = grobx::groebner(&text, &p).expect("the call runs");
+    let got = grobx::groebner(&text, &p);
     let ended = Instant::now();
     let raised = stopper.join().unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel), "{stem}");
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "{stem}: {got:?}"
+    );
     assert!(
         ended.saturating_duration_since(raised) < Duration::from_millis(500),
         "{took:?} after the raise",
@@ -115,9 +126,9 @@ fn a_cancel_stops_a_call_with_cofactors_soon() {
 
 /// Test 9, .1: the edge cases over GF(65521), GF(2^31 − 1), and ℚ, in
 /// grevlex, lex, and `block:1`, with cofactors. With generous bounds each
-/// basis and cofactor text is the one without bounds, and the exact
-/// checker accepts the result; with a deadline of zero each call stops
-/// with `Deadline`.
+/// basis and cofactor text is the one without bounds, and the basis is the
+/// one the exact checker certifies; with a deadline of zero each call
+/// stops with `Deadline`.
 #[test]
 fn the_edge_cases() {
     for (case, generators) in EDGE_GENERATORS {
@@ -125,20 +136,30 @@ fn the_edge_cases() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for order in ["grevlex", "lex", "block:1"] {
                 let name = format!("{case} over {p} in {order}");
-                let free = if p == 0 {
+                let certified = if p == 0 {
                     accepted_q(&name, &text, order)
                 } else {
-                    accepted_in(&name, &text, order, Mode::Exact)
+                    accepted_in(&name, &text, order)
                 };
+                let free = run(&text, &with_cofactors_in(order, 0x0de7));
                 let bounded = run(&text, &generous(with_cofactors_in(order, 0x0de7)));
+                assert_eq!(free.basis, certified.basis, "{name}");
                 assert_eq!(bounded.basis, free.basis, "{name}");
                 assert_eq!(bounded.cofactors, free.cofactors, "{name}");
 
                 let mut zero = with_cofactors_in(order, 0x0de7);
-                zero.deadline = Some(Duration::ZERO);
-                let outcome = grobx::groebner(&text, &zero).expect("the call runs");
-                assert_eq!(outcome.stopped, Some(Stop::Deadline), "{name}");
-                assert_eq!((outcome.basis, outcome.cofactors), (None, None), "{name}");
+                zero.options.deadline = Some(Duration::ZERO);
+                let got = grobx::groebner(&text, &zero);
+                assert!(
+                    matches!(
+                        got,
+                        Err(Error::Stopped {
+                            stop: Stop::Deadline,
+                            ..
+                        })
+                    ),
+                    "{name}: {got:?}"
+                );
             }
         }
     }

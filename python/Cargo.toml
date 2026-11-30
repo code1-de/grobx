@@ -1,6 +1,6 @@
 [package]
 name = "grobx-python"
-version = "0.155.1"
+version.workspace = true
 description.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,17 +24,15 @@ doc = false
 # f4-gfp.53 design-checked -- pyo3's extension-module feature leaves libpython unlinked in every build, not the environment variable PYO3_BUILD_EXTENSION_MODULE that each build would have to set (not measured)
 [dependencies]
 grobx_core = { package = "grobx", path = "..", default-features = false }
-pyo3 = { version = "0.29", features = ["abi3-py312", "extension-module"] }
+pyo3 ={ version = "0.29", features = ["abi3-py312", "extension-module"] }
 
 # The core's features, passed on: a build without one leaves it out of the
 # core (`../Cargo.toml`, `[features]`).
 [features]
-default = ["cofactors", "checker"]
+default = ["cofactors", "checker", "threads"]
 cofactors = ["grobx_core/cofactors"]
 checker = ["cofactors", "grobx_core/checker"]
-
-[dev-dependencies]
-grobx-checker = { path = "../checker" }
+threads = ["grobx_core/threads"]
 
 [build-dependencies]
 pyo3-build-config = "0.29"

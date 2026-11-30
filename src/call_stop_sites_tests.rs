@@ -36,7 +36,7 @@ impl Case {
     pub(crate) fn new(text: impl Into<String>, order: &str, cofactors: bool) -> Case {
         let order: MonomialOrder = order.parse().expect("a name of the family");
         let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), 1);
-        params.cofactors = cofactors;
+        params.options.cofactors = cofactors;
         Case {
             text: text.into(),
             params,
@@ -56,16 +56,10 @@ pub(crate) fn forced(case: &Case, stop: Option<Site>) -> (Result<Outcome, Error>
     (got, CHECKED.with_borrow_mut(std::mem::take))
 }
 
-/// What a call returned, the parts the forcing must leave alone.
-pub(crate) fn returned(
-    o: &Outcome,
-) -> (
-    &Option<String>,
-    &Option<Stop>,
-    &Option<String>,
-    &Option<bool>,
-) {
-    (&o.basis, &o.stopped, &o.cofactors, &o.certified)
+/// What a call returned, the parts the forcing must leave alone; an outcome is not stopped and,
+/// where the checker was asked for, accepted.
+pub(crate) fn returned(o: &Outcome) -> (&String, &Option<String>) {
+    (&o.basis, &o.cofactors)
 }
 
 /// Whether `case`'s call, with every spend checking, makes a full check at `site` and returns
@@ -77,10 +71,7 @@ pub(crate) fn stops_at(site: Site, case: &Case) -> Result<(), String> {
         return Ok(());
     }
     let plain = groebner(&case.text, &case.params)
-        .map_err(|e| format!("{site:?}: the call without the forcing failed: {e}"))?;
-    if plain.stopped.is_some() {
-        return Err(format!("{site:?}: the call without the forcing stopped"));
-    }
+        .map_err(|e| format!("{site:?}: the call without the forcing failed or stopped: {e}"))?;
     let (got, sites) = forced(case, None);
     let got =
         got.map_err(|e| format!("{site:?}: the call with every spend checking failed: {e}"))?;
@@ -100,14 +91,17 @@ pub(crate) fn stops_at(site: Site, case: &Case) -> Result<(), String> {
         ));
     }
     let (stopped, sites) = forced(case, Some(site));
-    let stopped = stopped.map_err(|e| format!("{site:?}: the call stopped there failed: {e}"))?;
-    match (stopped.stopped, stopped.basis.is_some()) {
-        (Some(Stop::Deadline), false) => {}
-        (stop @ (Some(Stop::Deadline | Stop::Cancel | Stop::Memory) | None), basis) => {
+    match stopped {
+        Err(Error::Stopped {
+            stop: Stop::Deadline,
+            ..
+        }) => {}
+        Ok(o) => {
             return Err(format!(
-                "{site:?}: a stop forced there returned {stop:?} and a basis {basis}"
+                "{site:?}: a stop forced there returned a basis: {o:?}"
             ));
         }
+        Err(e) => return Err(format!("{site:?}: the call stopped there failed: {e:?}")),
     }
     if sites.last() != Some(&site) {
         let last = sites.last();
@@ -415,6 +409,7 @@ fn keyed_sorts_by_pieces() {
             &t,
             &Grevlex,
             &mut got,
+            None,
             &mut Budget::unbounded(),
             Site::Columns,
         )
@@ -427,7 +422,7 @@ fn keyed_sorts_by_pieces() {
     }
     let sort_all = |b: &mut Budget| -> Result<(), Stop> {
         let mut got = drawn.clone();
-        sort_decreasing(&t, &Grevlex, &mut got, b, Site::Columns)
+        sort_decreasing(&t, &Grevlex, &mut got, None, b, Site::Columns)
     };
     if let Err(e) = spends_as_it_goes(Site::Columns, 1 << 12, 8, sort_all) {
         failures.push(e);
@@ -493,6 +488,7 @@ fn long_ties_spend() {
         &t,
         &Grevlex,
         &mut got,
+        None,
         &mut Budget::unbounded(),
         Site::Columns,
     )
@@ -504,7 +500,7 @@ fn long_ties_spend() {
     }
     let sort_run = |b: &mut Budget| -> Result<(), Stop> {
         let mut got = longest.clone();
-        sort_decreasing(&t, &Grevlex, &mut got, b, Site::Columns)
+        sort_decreasing(&t, &Grevlex, &mut got, None, b, Site::Columns)
     };
     if let Err(e) = spends_as_it_goes(Site::Columns, 1 << 12, 4, sort_run) {
         failures.push(e);

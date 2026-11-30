@@ -3,11 +3,10 @@
 //! both fields, the checker inside the call, and the memory ceiling
 //! (plan.md, _Test code_, 6 to 9).
 
-use grobx::{CheckerMode, Stop};
-use grobx_checker::Mode;
+use grobx::{CheckerMode, Error, Stop};
 
 use crate::common::{
-    EDGE_GENERATORS, FAR_DEADLINE, P, dense, params, params_in, random_square, run,
+    EDGE_GENERATORS, FAR_DEADLINE, P, dense, params, params_in, random_square, run, run_certified,
     with_cofactors_in,
 };
 use crate::orders::accepted_in;
@@ -26,7 +25,7 @@ fn three_seeds() {
         let bases: Vec<_> = (1..=3)
             .map(|seed| {
                 let mut p = params(seed);
-                p.deadline = Some(FAR_DEADLINE);
+                p.options.deadline = Some(FAR_DEADLINE);
                 run(&text, &p).basis
             })
             .collect();
@@ -37,8 +36,8 @@ fn three_seeds() {
 
 /// Test 7, small-block-time.1: the edge cases over GF(65521), over
 /// GF(2^31 − 1), and over ℚ, in grevlex, lex, and `block:1`: each basis
-/// canonical and accepted by the checker in the exact mode, with
-/// cofactors, and the call without cofactors returns the same basis.
+/// canonical and certified by the exact checker, and the call without it
+/// returns the same basis.
 #[test]
 fn the_edge_cases() {
     for (case, generators) in EDGE_GENERATORS {
@@ -48,10 +47,10 @@ fn the_edge_cases() {
                 let checked = if characteristic == "0" {
                     accepted_q(case, &text, order)
                 } else {
-                    accepted_in(case, &text, order, Mode::Exact)
+                    accepted_in(case, &text, order)
                 };
                 let mut p = params_in(order, 1);
-                p.deadline = Some(FAR_DEADLINE);
+                p.options.deadline = Some(FAR_DEADLINE);
                 let plain = run(&text, &p);
                 assert_eq!(
                     plain.basis, checked.basis,
@@ -74,15 +73,9 @@ fn the_checker_inside_the_call() {
         random_square(0, 2),
     ] {
         let mut p = with_cofactors_in("grevlex", 5);
-        p.checker = Some(CheckerMode::Exact);
-        p.deadline = Some(FAR_DEADLINE);
-        let outcome = run(&text, &p);
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{flaw:?}\n{text}",
-            flaw = outcome.flaw
-        );
+        p.options.checker = Some(CheckerMode::Exact);
+        p.options.deadline = Some(FAR_DEADLINE);
+        run_certified(&text, &p);
     }
 }
 
@@ -96,12 +89,20 @@ fn the_memory_ceiling() {
         ("ℚ", dense(5, 3, 0, 1), dense(3, 3, 0, 1)),
     ] {
         let mut tight = params(1);
-        tight.memory = Some(1);
-        let outcome = grobx::groebner(&long, &tight).unwrap();
-        assert!(outcome.basis.is_none(), "{field}: {outcome:?}");
-        assert_eq!(outcome.stopped, Some(Stop::Memory), "{field}");
+        tight.options.memory = Some(1);
+        let got = grobx::groebner(&long, &tight);
+        assert!(
+            matches!(
+                got,
+                Err(Error::Stopped {
+                    stop: Stop::Memory,
+                    ..
+                })
+            ),
+            "{field}: {got:?}"
+        );
         let mut loose = params(1);
-        loose.memory = Some(1 << 40);
+        loose.options.memory = Some(1 << 40);
         assert_eq!(run(&short, &loose), run(&short, &params(1)), "{field}");
     }
 }

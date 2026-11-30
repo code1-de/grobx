@@ -5,19 +5,21 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::io;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::blocks::{Allocator, REPORTED, watch};
+use crate::blocks::{ANNOUNCED, Allocator, REPORTED, Watched, room, watch};
 use crate::budget::Site;
 use crate::call::{built, report_error};
 use crate::child_tests::measures_here;
-use crate::f4::Handover;
+use crate::f4::{EARLY_ZEROS, Handover};
 use crate::report::{Report, Stage, field_value};
 use crate::shared_tests::{budget, report};
-use crate::{CheckerMode, Error, MonomialOrder, Params, ReportSink, Threads, groebner};
+use crate::{
+    BadGenerator, CheckerMode, Error, MonomialOrder, Params, ReportSink, Threads, VERSION, groebner,
+};
 
 /// One line of a report: its time, its kind, and its fields.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,20 +156,169 @@ fn a_report_alone() {
     );
 }
 
-/// The `call` line's `cpu`: a value the line's grammar takes, and on
-/// x86-64 always present, since every x86-64 part has the brand leaves.
+/// Whether the target is one whose processor `cpu` and `cpu-id` name from
+/// what Linux shows; a machine may show neither.
+const AARCH64_LINUX: bool = cfg!(all(target_arch = "aarch64", target_os = "linux"));
+
+/// The `call` line's `cpu`: a value the line's grammar takes, on x86-64
+/// always present, since every x86-64 part has the brand leaves.
 #[test]
 fn the_cpu_brand() {
     let brand = crate::report::cpu();
     if cfg!(target_arch = "x86_64") {
-        let brand = brand.expect("x86-64 has a brand string");
+        assert!(brand.is_some(), "x86-64 has a brand string");
+    } else if !AARCH64_LINUX {
+        assert_eq!(brand, None);
+    }
+    if let Some(brand) = brand {
         assert!(!brand.is_empty(), "{brand:?}");
         assert!(
             !brand.contains(char::is_whitespace) && !brand.contains('=') && !brand.contains('\0'),
             "{brand:?}"
         );
+    }
+}
+
+/// The identification of an aarch64 core from `MIDR_EL1` as sysfs writes it.
+#[test]
+fn a_midr() {
+    let mut failed = Vec::new();
+    for (register, want) in [
+        // A Cortex-A76 r4p1, a Raspberry Pi 5's, and a Cortex-A72 r0p3.
+        ("0x00000000414fd0b1\n", Some("0x41-0xd0b.4.1")),
+        ("0x410fd083", Some("0x41-0xd08.0.3")),
+        ("0x0", Some("0x00-0x000.0.0")),
+        ("0x1414fd0b100000000", None),
+        ("414fd0b1", None),
+        ("0xgg", None),
+        ("", None),
+    ] {
+        let got = crate::report::midr_id(register);
+        if got.as_deref() != want {
+            failed.push(format!("{register:?} gave {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The family, model, and stepping of a signature, against what
+/// `/proc/cpuinfo` gives for the part.
+#[test]
+fn a_signature() {
+    let mut failed = Vec::new();
+    for (part, eax, want) in [
+        (
+            "Ryzen 7 PRO 7840U, family 0xF widened",
+            0x00A7_0F41,
+            [25, 116, 1],
+        ),
+        ("i7-14700K, family 6 widened", 0x000B_0671, [6, 183, 1]),
+        ("family 5, extended model ignored", 0x000F_0543, [5, 4, 3]),
+        (
+            "Pentium 4, family 0xF, no extension",
+            0x0000_0F29,
+            [15, 2, 9],
+        ),
+        ("high bits ignored", 0xF000_0671, [6, 7, 1]),
+    ] {
+        let got = crate::report::signature(eax);
+        if got != want {
+            failed.push(format!("{part}: {eax:#010x} gave {got:?}, want {want:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The name and, on RISC-V, the identification that `/proc/cpuinfo` holds.
+#[test]
+fn a_cpuinfo() {
+    let riscv = "processor\t: 0\nuarch\t\t: sifive,u74-mc\nmvendorid\t: 0x489\n\
+                 marchid\t\t: 0x8000000000000007\nmimpid\t\t: 0x4210427\n";
+    let mut failed = Vec::new();
+    for (text, name, id) in [
+        (
+            riscv,
+            Some("sifive,u74-mc"),
+            Some("0x489-0x8000000000000007.0x4210427"),
+        ),
+        (
+            "cpu\t\t: POWER9, altivec supported\n",
+            Some("POWER9,_altivec_supported"),
+            None,
+        ),
+        (
+            "cpu family\t: 6\nmodel name\t:\ncpu model\t: Loongson-3\n",
+            Some("Loongson-3"),
+            None,
+        ),
+        ("processor\t: 0\n", None, None),
+        ("", None, None),
+    ] {
+        let got = (
+            crate::report::cpuinfo_name(text),
+            crate::report::riscv_cpuinfo_id(text),
+        );
+        if (got.0.as_deref(), got.1.as_deref()) != (name, id) {
+            failed.push(format!("{text:?} gave {got:?}, want {name:?} and {id:?}"));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// The `call` line's `cpu-id`: on x86-64 always present, and
+/// `<vendor>-<family>.<model>.<stepping>`.
+#[test]
+fn the_cpu_id() {
+    let id = crate::report::cpu_id();
+    if AARCH64_LINUX {
+        if let Some(id) = id {
+            assert!(id.starts_with("0x") && id.contains("-0x"), "{id:?}");
+        }
+    } else if cfg!(target_arch = "x86_64") {
+        let id = id.expect("x86-64 has a vendor");
+        let (vendor, numbers) = id.rsplit_once('-').unwrap_or_else(|| panic!("{id:?}"));
+        assert!(!vendor.is_empty(), "{id:?}");
+        assert!(
+            !id.contains(char::is_whitespace) && !id.contains('=') && !id.contains('\0'),
+            "{id:?}"
+        );
+        let numbers: Vec<&str> = numbers.split('.').collect();
+        assert_eq!(numbers.len(), 3, "{id:?}");
+        for n in numbers {
+            n.parse::<u32>().unwrap_or_else(|e| panic!("{id:?}: {e}"));
+        }
     } else {
-        assert_eq!(brand, None);
+        assert_eq!(id, None);
+    }
+}
+
+/// The `call` line's `simd`: names joined by `,`, each one of `std`'s, none
+/// twice; None off x86-64 and aarch64.
+#[test]
+fn the_simd() {
+    let offered = crate::report::offered_names(&[("a", true), ("b", false), ("c", true)]);
+    assert_eq!(offered.as_deref(), Some("a,c"));
+    assert_eq!(crate::report::offered_names(&[("a", false)]), None);
+    assert_eq!(crate::report::os(), Some(std::env::consts::OS));
+    let simd = crate::report::simd();
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert_eq!(simd, None);
+        return;
+    }
+    let Some(simd) = simd else { return };
+    let names: Vec<&str> = simd.split(',').collect();
+    let mut unique = names.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(), names.len(), "{simd:?}");
+    for name in names {
+        assert!(
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.'),
+            "{simd:?}"
+        );
     }
 }
 
@@ -188,11 +339,12 @@ fn a_field_value() {
 }
 
 /// A writer whose bytes the test reads back.
+/// `record_guard_tests.rs` takes it too.
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Shared(Arc<Mutex<Vec<u8>>>);
 
 impl Shared {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
     }
 }
@@ -218,16 +370,22 @@ fn the_error_line() {
     for report in [true, false] {
         let sink = Shared::default();
         let mut params = Params::new(MonomialOrder::Grevlex, Threads::Count(NonZeroUsize::MIN), 1);
-        params.report = report;
-        params.report_sink = Some(ReportSink::new(sink.clone()));
+        params.options.report = report;
+        params.options.report_sink = Some(ReportSink::new(sink.clone()));
         let got = crate::groebner(overflow, &params);
-        assert_eq!(got, Err(Error::Overflow { line: Some(3) }));
+        let at = Some(BadGenerator::new(0, "x^2147483648"));
+        assert_eq!(got, Err(Error::Overflow { at }));
         if !report {
             assert_eq!(sink.text(), "", "the report off");
             continue;
         }
         let l = lines(&sink.text());
         assert_eq!(l.first().map(|l| l.kind.as_str()), Some("call"), "{l:?}");
+        assert_eq!(
+            l.first().and_then(|l| l.get("version")),
+            Some(VERSION),
+            "{l:?}"
+        );
         let last = l.last().expect("a line");
         assert!(
             last.is(
@@ -236,7 +394,7 @@ fn the_error_line() {
                     ("error", "Overflow"),
                     (
                         "message",
-                        "line_3:_a_degree_past_the_widest_monomial_format"
+                        "a_degree_past_the_widest_monomial_format_in_generator_0:_x^2147483648"
                     )
                 ]
             ),
@@ -245,8 +403,8 @@ fn the_error_line() {
     }
     let sink = Shared::default();
     let mut params = Params::new(MonomialOrder::Grevlex, Threads::Count(NonZeroUsize::MIN), 1);
-    params.report = true;
-    params.report_sink = Some(ReportSink::new(sink.clone()));
+    params.options.report = true;
+    params.options.report_sink = Some(ReportSink::new(sink.clone()));
     report_error(None, &params, Some(Instant::now()), &Error::Memory);
     let l = lines(&sink.text());
     assert_eq!(l.len(), 1, "{l:?}");
@@ -257,7 +415,7 @@ fn the_error_line() {
                 ("error", "Memory"),
                 (
                     "message",
-                    "a_memory_ceiling_where_the_resident_set_cannot_be_read"
+                    "a_memory_ceiling_where_the_global_allocator_is_not_grobx::Allocator"
                 )
             ]
         ),
@@ -269,8 +427,10 @@ fn the_error_line() {
 /// or more, served by `alloc`, `alloc_zeroed`, or `realloc`, and a refused
 /// one are `alloc` lines on its sink, each with its stack on Linux; a
 /// request below `REPORTED` is none, and no request is one before the watch
-/// or after it. The blocks of `REPORTED` bytes are never written, so they
-/// take no memory.
+/// or after it. hard-memory-ceiling.6: under a limit, a request or a growth
+/// of `ANNOUNCED` bytes that `room` did not announce is a line with
+/// `announced=no`, and one it announced, or one below `ANNOUNCED`, none.
+/// The blocks of `REPORTED` bytes are never written, so they take no memory.
 #[test]
 fn the_alloc_lines() {
     let sink = Shared::default();
@@ -286,7 +446,11 @@ fn the_alloc_lines() {
         assert_eq!(sink.text(), before, "a request heard without a watch");
     };
     unwatched(&sink);
-    let watch = watch(Instant::now(), ReportSink::new(sink.clone()));
+    let start = Instant::now();
+    let watch = watch(Watched {
+        report: Some((start, ReportSink::new(sink.clone()))),
+        ..Watched::default()
+    });
     // SAFETY: each block is freed at the layout it was served or last
     // resized at.
     unsafe {
@@ -311,9 +475,37 @@ fn the_alloc_lines() {
     }
     drop(watch);
     unwatched(&sink);
+    let limited = crate::blocks::watch(Watched {
+        report: Some((start, ReportSink::new(sink.clone()))),
+        limit: Some(usize::MAX),
+        ..Watched::default()
+    });
+    let small = Layout::from_size_align(ANNOUNCED - 1, 8).unwrap();
+    let announce = Layout::from_size_align(ANNOUNCED, 8).unwrap();
+    // SAFETY: each block is freed at the layout it was served or last
+    // resized at.
+    unsafe {
+        let p = std::hint::black_box(Allocator.alloc(small));
+        assert!(!p.is_null());
+        Allocator.dealloc(p, small);
+        let p = std::hint::black_box(Allocator.alloc(announce));
+        assert!(!p.is_null());
+        let grown = std::hint::black_box(Allocator.realloc(p, announce, 2 * ANNOUNCED));
+        assert!(!grown.is_null());
+        Allocator.dealloc(grown, Layout::from_size_align(2 * ANNOUNCED, 8).unwrap());
+        assert!(
+            room(ANNOUNCED).is_ok(),
+            "no room under a limit of usize::MAX"
+        );
+        let p = std::hint::black_box(Allocator.alloc(announce));
+        assert!(!p.is_null());
+        Allocator.dealloc(p, announce);
+    }
+    drop(limited);
     let l = lines(&sink.text());
     let large = REPORTED.to_string();
-    let expected: [&[(&str, &str)]; 4] = [
+    let announced = ANNOUNCED.to_string();
+    let expected: [&[(&str, &str)]; 6] = [
         &[("kind", "alloc"), ("bytes", &large), ("result", "served")],
         &[
             ("kind", "realloc"),
@@ -326,6 +518,19 @@ fn the_alloc_lines() {
             ("kind", "alloc"),
             ("bytes", &(1_u64 << 62).to_string()),
             ("result", "refused"),
+        ],
+        &[
+            ("kind", "alloc"),
+            ("bytes", &announced),
+            ("result", "served"),
+            ("announced", "no"),
+        ],
+        &[
+            ("kind", "realloc"),
+            ("bytes", &(2 * ANNOUNCED).to_string()),
+            ("from", &announced),
+            ("result", "served"),
+            ("announced", "no"),
         ],
     ];
     assert_eq!(l.len(), expected.len(), "{l:?}");
@@ -416,7 +621,7 @@ fn read(
 }
 
 /// Test 4, call-report.12: what `Handover::after_round` records of the
-/// tests that read a round, by early-handover-time.5 and handover-time.2
+/// tests that read a round, by handover-eight-threads.1 and handover-time.2
 /// to .5 and .7: the early test
 /// reads the early round, the gap
 /// test the gap round where the early test stayed, the outgrown test
@@ -426,7 +631,7 @@ fn read(
 #[test]
 fn the_handover_records_its_tests() {
     // No test reads a round that made no element.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, false, false, (0, 0, 0)),
         (false, None, None, None, None)
@@ -434,7 +639,12 @@ fn the_handover_records_its_tests() {
     // The outgrown test reads a small round that is neither early nor a
     // gap round: 99 in 99 hand over.
     assert_eq!(
-        read(&mut Handover::new(false), false, false, (99, 1, 99)),
+        read(
+            &mut Handover::new(false, EARLY_ZEROS),
+            false,
+            false,
+            (99, 1, 99)
+        ),
         (true, None, None, Some(true), Some(99))
     );
     // A round of 100 elements: 79 in 100 stay, 80 hand over.
@@ -447,31 +657,31 @@ fn the_handover_records_its_tests() {
         (true, None, None, Some(true), Some(80))
     );
     // The early round: too few zeros hand over before the count.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, true, false, (100, 24, 100)),
         (true, Some(true), None, None, None)
     );
     // The early round stays, and the outgrown test reads the same count.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
-        read(&mut h, true, false, (100, 25, 60)),
+        read(&mut h, true, false, (100, 34, 60)),
         (false, Some(false), None, Some(false), Some(60))
     );
     // A second early round: the early test reads no more.
     assert_eq!(
-        read(&mut h, true, false, (100, 25, 61)),
+        read(&mut h, true, false, (100, 34, 61)),
         (false, None, None, Some(false), Some(61))
     );
     // The gap round: fewer zeros than half the elements hand over.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, false, true, (100, 49, 0)),
         (true, None, Some(true), None, None)
     );
     // Half of them stay unless more than 6 in 10 are divisible, and the
     // outgrown test reads the same count.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, false, true, (99, 50, 59)),
         (false, None, Some(false), Some(false), Some(59))
@@ -482,30 +692,28 @@ fn the_handover_records_its_tests() {
         read(&mut h, false, true, (99, 0, 99)),
         (true, None, None, Some(true), Some(99))
     );
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, false, true, (99, 50, 60)),
         (true, None, Some(true), None, Some(60))
     );
     // One round both early and the gap round: the early test first, then
     // the gap test, then the outgrown test, on one count.
-    let mut h = Handover::new(false);
+    let mut h = Handover::new(false, EARLY_ZEROS);
     assert_eq!(
         read(&mut h, true, true, (100, 50, 60)),
         (false, Some(false), Some(false), Some(false), Some(60))
     );
 }
 
-/// A call on every thread with the cheap checker: its `call` line says `threads=all` and
-/// `checker=cheap`, and its `check` line `mode=cheap` with the points.
+/// A call on every thread with the checker at an error bound: its `call` line says `threads=all`
+/// and `checker=bounded`, and its `check` line `mode=bounded` with the bound.
 #[test]
-fn the_report_names_all_threads_and_the_cheap_checker() {
+fn the_report_names_all_threads_and_the_bounded_checker() {
     let mut params = Params::new(MonomialOrder::Grevlex, Threads::All, 1);
-    params.cofactors = true;
-    params.checker = Some(CheckerMode::Cheap {
-        points: NonZeroU32::new(3).unwrap(),
-    });
-    params.report = true;
+    params.options.cofactors = true;
+    params.options.checker = Some(CheckerMode::from_error(1e-20).unwrap());
+    params.options.report = true;
     if built(&params).is_err() {
         return;
     }
@@ -516,11 +724,12 @@ fn the_report_names_all_threads_and_the_cheap_checker() {
         .find(|l| l.kind == "call")
         .expect("a call line");
     assert_eq!(call.get("threads"), Some("all"), "{lines:?}");
-    assert_eq!(call.get("checker"), Some("cheap"), "{lines:?}");
+    assert_eq!(call.get("checker"), Some("bounded"), "{lines:?}");
+    assert_eq!(call.get("error"), Some("1e-20"), "{lines:?}");
     let check = lines
         .iter()
         .find(|l| l.kind == "check")
         .expect("a check line");
-    assert_eq!(check.get("mode"), Some("cheap"), "{lines:?}");
-    assert_eq!(check.get("points"), Some("3"), "{lines:?}");
+    assert_eq!(check.get("mode"), Some("bounded"), "{lines:?}");
+    assert_eq!(check.get("error"), Some("1e-20"), "{lines:?}");
 }

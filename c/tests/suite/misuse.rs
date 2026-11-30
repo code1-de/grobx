@@ -33,7 +33,7 @@ fn status(lines: &HashMap<String, String>, case: &str) -> (i32, String) {
 
 /// NULL for `text` or `params`, an order out of range, a block order whose
 /// `blocks` is NULL while `nblocks` is not 0, a text that is not UTF-8, a
-/// checker mode out of range, and the cheap mode with 0 points are
+/// checker mode out of range, and an error bound of 1 are
 /// `GROBX_ARGUMENT` with a message; a NULL result is `GROBX_ARGUMENT`
 /// alone. The empty text, and a block order with no sizes or a size 0,
 /// reach the crate, which refuses them.
@@ -47,7 +47,7 @@ fn what_the_interface_refuses() {
         "null-blocks",
         "text-not-utf8",
         "checker-3",
-        "cheap-0",
+        "error-1",
     ] {
         let (code, message) = status(&lines, case);
         assert_eq!(code, GROBX_ARGUMENT, "{case}: {message}");
@@ -65,23 +65,6 @@ fn what_the_interface_refuses() {
     }
 }
 
-/// `grobx_digest` refuses NULL and a text that is not UTF-8, and writes
-/// SHA-256 of `abc`.
-#[test]
-fn the_digest() {
-    let lines = lines();
-    for case in ["digest-null-text", "digest-null-out", "digest-not-utf8"] {
-        assert_eq!(status(&lines, case).0, GROBX_ARGUMENT, "{case}");
-    }
-    assert_eq!(
-        status(&lines, "digest-abc"),
-        (
-            GROBX_OK,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string()
-        )
-    );
-}
-
 /// NULL is never raised, and a new flag is raised once set.
 #[test]
 fn the_cancel_flag() {
@@ -93,6 +76,20 @@ fn the_cancel_flag() {
 /// `grobx_params_new(GROBX_LEX, 7, 11)` keeps the order, the threads, and
 /// the seed, and sets no blocks, every bound absent, no checker, and no
 /// cofactors.
+/// A bit of `flags` the library does not know is `GROBX_FLAGS`: no basis,
+/// a message that names the bit, and `result.flags` the known bits.
+#[test]
+fn an_unknown_flag_is_refused() {
+    let lines = lines();
+    let (code, rest) = status(&lines, "flags-unknown");
+    assert_eq!(code, GROBX_FLAGS, "{rest}");
+    let (known, rest) = rest.split_once(' ').unwrap();
+    assert_eq!(known, GROBX_KNOWN_FLAGS.to_string());
+    let (no_basis, message) = rest.split_once(' ').unwrap();
+    assert_eq!(no_basis, "1");
+    assert!(message.contains("0x8000000000000000"), "{message}");
+}
+
 #[test]
 fn params_new_fills_the_defaults() {
     let lines = lines();
@@ -117,7 +114,7 @@ fn params_default_draws_the_seed() {
 /// `grobx_version()` is the crate version.
 #[test]
 fn the_version_is_the_crates() {
-    let (_, _, version) = drive(
+    let (_, version) = drive(
         &scratch("version"),
         &dense(2, 3, 65521, 1),
         &Args::new(MonomialOrder::Grevlex, 1),

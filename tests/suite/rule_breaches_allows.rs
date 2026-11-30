@@ -64,7 +64,7 @@ fn the_c_interface_names_no_unused_dev_dependency() {
 /// (rule-breaches.3 to .5).
 #[test]
 fn production_code_and_the_unit_tests_follow_the_rules() {
-    let sources = rust_sources(&["src", "cli/src", "c/src", "python/src", "checker/src"]);
+    let sources = rust_sources(&["src", "cli/src", "c/src", "python/src"]);
     let formats = positional_formats(&sources);
     assert!(formats.is_empty(), "{formats:#?}");
     let uses = misplaced_uses(&sources);

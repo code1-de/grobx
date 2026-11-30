@@ -1,37 +1,33 @@
 //! back-substitution-time, the item's integration tests: calls whose
 //! back-substitutions and final inter-reductions take bands, and calls
-//! that take none, return the bases of the calls with cofactors, which
-//! reduce one row at a time; and a deadline stops a long call
-//! (`iterations/0091-back-substitution-time/plan.md`, _Test code_, 5 to 8).
+//! that take none, return the bases of the calls with the checker, which
+//! track their derivations and reduce one row at a time; and a deadline
+//! stops a long call (`iterations/0091-back-substitution-time/plan.md`,
+//! _Test code_, 5 to 8).
 
 use std::time::{Duration, Instant};
 
-use grobx::Stop;
-use grobx_checker::Mode;
+use grobx::{Error, Stop};
 
 use crate::common::{
-    EDGE_GENERATORS, P, P31, assert_accepted_in, dense, params, params_in, random_system, run,
-    with_cofactors_in,
+    EDGE_GENERATORS, P, P31, checked_in, dense, params, params_in, random_system, run,
+    run_certified,
 };
 use crate::large::LEAST;
-use crate::orders::{Family, assert_canonical, names};
+use crate::orders::assert_canonical;
 use crate::q::accepted_q;
 
-/// Over GF(p): the call in the order `order` without cofactors, signatures
-/// as `signatures` says, returns the basis text of the call with them,
-/// which is canonical in the order and which the exact checker accepts in
-/// it.
+/// Over GF(p): the call in the order `order` without the checker,
+/// signatures as `signatures` says, returns the basis text of the call
+/// with the exact checker, which is canonical in the order and certified.
 fn same_in(case: &str, instance: &str, order: &str, signatures: bool) {
     let name = format!("{case} in {order}, signatures {signatures}");
-    let mut tracked = with_cofactors_in(order, 0x0b5b);
-    tracked.signatures = signatures;
-    let with = run(instance, &tracked);
-    let basis = with.basis.as_deref().unwrap();
-    assert_canonical(&name, instance, basis, order);
-    let checker_order = Family::named(order).checker(names(instance).len());
-    assert_accepted_in(&name, instance, &with, &checker_order, Mode::Exact);
+    let mut tracked = checked_in(order, 0x0b5b);
+    tracked.options.signatures = signatures;
+    let with = run_certified(instance, &tracked);
+    assert_canonical(&name, instance, &with.basis, order);
     let mut plain = params_in(order, 0x0b5b);
-    plain.signatures = signatures;
+    plain.options.signatures = signatures;
     let without = run(instance, &plain);
     assert_eq!(without.basis, with.basis, "{name}\n{instance}");
 }
@@ -55,7 +51,7 @@ fn the_edge_cases() {
         let accepted = accepted_q(&format!("{case} over ℚ"), &text, "grevlex");
         for signatures in [false, true] {
             let mut plain = params(0x0b5c);
-            plain.signatures = signatures;
+            plain.options.signatures = signatures;
             assert_eq!(
                 run(&text, &plain).basis,
                 accepted.basis,
@@ -130,13 +126,21 @@ fn a_deadline_stops_a_long_call() {
     const DEADLINE: Duration = Duration::from_millis(50);
     let text = dense(8, 3, P, 2);
     let mut p = params(2);
-    p.signatures = false;
-    p.deadline = Some(DEADLINE);
+    p.options.signatures = false;
+    p.options.deadline = Some(DEADLINE);
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).expect("the call runs");
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline), "cubic-8");
-    assert_eq!(outcome.basis, None, "cubic-8");
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "cubic-8: {got:?}"
+    );
     assert!(
         took < Duration::from_millis(500),
         "cubic-8: returned after {took:?}"

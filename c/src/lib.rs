@@ -1,20 +1,24 @@
 //! The C interface of grobx: the library `libgrobxc.so`, whose functions
 //! `grobx.h` declares. `grobx_groebner` takes what `grobx.groebner` takes,
 //! calls the crate's `groebner`, and hands back what the Python result
-//! carries but its digest and its seed, which `params.seed` holds
+//! carries but its sink's error and its seed, which `params.seed` holds
 //! (`OBJECTIVES.md`, _Language and build_).
 //!
 //! The types and constants carry the header's names, so that the test code
 //! and a reader match them by name.
 
 use std::any::Any;
-use std::ffi::{CStr, CString, c_char, c_int};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 use std::time::Duration;
 
+use grobx::bridge::flint::{
+    self, Bridge, Contents, Fmpq, Nmod, Refusal, grobx_fmpq_mpoly_fns, grobx_nmod_mpoly_fns,
+};
+use grobx::terms::{Basis, Cofactors};
 use grobx::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop, Threads};
 
 // small-block-time.4 design-checked -- the C library sets the crate's allocator as its global allocator, not the crate setting it for every program that links it (not measured)
@@ -52,6 +56,28 @@ pub const GROBX_SIZE: c_int = 12;
 pub const GROBX_DROPS: c_int = 13;
 /// `Error::NotBuilt`.
 pub const GROBX_NOT_BUILT: c_int = 14;
+/// `Error::Threads`.
+pub const GROBX_THREADS: c_int = 15;
+/// `Error::Unsupported`.
+pub const GROBX_UNSUPPORTED: c_int = 16;
+/// `grobx_params.flags` holds a bit not in `GROBX_KNOWN_FLAGS`.
+pub const GROBX_FLAGS: c_int = 17;
+// c-interface.7 design-checked -- a call a bound stopped is the status GROBX_STOPPED with the bound in stopped, and one whose result the checker rejected GROBX_REJECTED with the flaw, not GROBX_OK with the bound or the verdict in a field (not measured)
+/// A bound stopped the call: the result's `stopped` names it.
+pub const GROBX_STOPPED: c_int = 18;
+/// The checker rejected the result: the result's `flaw` says why.
+pub const GROBX_REJECTED: c_int = 19;
+
+// c-interface.23 practice-checked: bit flags -- the switches of a call are bits of one uint64_t, all 0 by default, so that a new switch is a new bit and the struct keeps its layout, and a bit the library does not know fails the call with GROBX_FLAGS and the known bits in result->flags, not a bool field per switch, nor an unknown bit ignored, which would run a call other than the one asked for (not measured)
+/// `grobx_params.flags`: the result holds the cofactor text.
+pub const GROBX_COFACTORS: u64 = 1 << 0;
+/// `grobx_params.flags`: the result holds the call report.
+pub const GROBX_REPORT: u64 = 1 << 1;
+/// `grobx_params.flags`: `Options::exact_reduction`.
+pub const GROBX_EXACT_REDUCTION: u64 = 1 << 2;
+/// The bits of `grobx_params.flags` this library knows, which every
+/// result's `flags` holds.
+pub const GROBX_KNOWN_FLAGS: u64 = GROBX_COFACTORS | GROBX_REPORT | GROBX_EXACT_REDUCTION;
 
 /// `grobx_params.deadline` and `grobx_params.memory`: no bound.
 pub const GROBX_NONE: u64 = u64::MAX;
@@ -65,15 +91,13 @@ pub const GROBX_BLOCK: u32 = 2;
 /// `grobx_params.order`: `MonomialOrder::Deglex`.
 pub const GROBX_DEGLEX: u32 = 3;
 
-// c-interface.3 design-checked -- the checker is a mode and the cheap mode's points, two fields, not one integer with a value set aside for the exact mode (not measured)
+// c-interface.3 design-checked -- the checker is whether it runs and its error bound, two fields, 0 for exact, read by `CheckerMode::from_error`, not one double with a value set aside for no checker (not measured)
 /// `grobx_params.checker`: no checker.
 pub const GROBX_CHECKER_OFF: u32 = 0;
-/// `grobx_params.checker`: `CheckerMode::Exact`.
-pub const GROBX_CHECKER_EXACT: u32 = 1;
-/// `grobx_params.checker`: `CheckerMode::Cheap` at `grobx_params.points`.
-pub const GROBX_CHECKER_CHEAP: u32 = 2;
+/// `grobx_params.checker`: the checker at `grobx_params.error`.
+pub const GROBX_CHECKER_ON: u32 = 1;
 
-/// `grobx_result.stopped`: no bound stopped the call.
+/// `grobx_result.stopped`: the status is not `GROBX_STOPPED`.
 pub const GROBX_STOP_NONE: c_int = 0;
 /// `grobx_result.stopped`: `Stop::Deadline`.
 pub const GROBX_STOP_DEADLINE: c_int = 1;
@@ -81,14 +105,6 @@ pub const GROBX_STOP_DEADLINE: c_int = 1;
 pub const GROBX_STOP_CANCEL: c_int = 2;
 /// `grobx_result.stopped`: `Stop::Memory`.
 pub const GROBX_STOP_MEMORY: c_int = 3;
-
-/// `grobx_result.certified`: the checker did not rule: the call did not ask
-/// for it, a bound stopped the call, or the call failed.
-pub const GROBX_UNCHECKED: c_int = -1;
-/// `grobx_result.certified`: the checker rejected the result.
-pub const GROBX_REJECTED: c_int = 0;
-/// `grobx_result.certified`: the checker certified the result.
-pub const GROBX_CERTIFIED: c_int = 1;
 
 // c-interface.11 practice-checked: opaque handle -- the cancel flag is a handle the library allocates and frees, not a C11 atomic_bool of the caller's that the call reads
 /// A flag another thread raises to stop a call: the crate's `Cancel`,
@@ -114,16 +130,15 @@ pub struct grobx_params {
     pub deadline: u64,
     /// NULL: none.
     pub cancel: *mut grobx_cancel,
-    /// Bytes of resident set; `GROBX_NONE`: none.
+    /// Bytes grobx allocates at most; `GROBX_NONE`: none.
     pub memory: u64,
-    /// `GROBX_CHECKER_OFF`, `_EXACT`, or `_CHEAP`.
+    /// `GROBX_CHECKER_OFF` or `GROBX_CHECKER_ON`.
     pub checker: u32,
-    /// The cheap mode's points, at least 1.
-    pub points: u32,
-    pub cofactors: bool,
-    // call-report.17 design-checked -- bool report is appended to grobx_params and char *report to grobx_result, freed by grobx_result_free, not a function of its own that returns the report nor a callback per line (not measured)
-    /// Whether the result holds the call report.
-    pub report: bool,
+    /// `GROBX_CHECKER_ON`: the error bound in [0, 1), 0 for exact.
+    pub error: f64,
+    /// `GROBX_COFACTORS`, `GROBX_REPORT`, and `GROBX_EXACT_REDUCTION`,
+    /// or'ed; 0 for none.
+    pub flags: u64,
 }
 
 // c-interface.5 design-checked -- the result is a struct the caller provides, which the call fills and grobx_result_free frees, not a pointer to a result the library allocates or an opaque result read by a function per field (not measured)
@@ -133,25 +148,28 @@ pub struct grobx_params {
 #[repr(C)]
 #[derive(Debug)]
 pub struct grobx_result {
-    /// The basis text; NULL where a bound stopped the call or the status
-    /// is not `GROBX_OK`.
+    /// The basis text; NULL where the status is not `GROBX_OK`, so that a
+    /// basis the checker rejected never leaves the call.
     pub basis: *mut c_char,
-    /// The cofactor text, where asked for and computed.
+    /// The cofactor text, where asked for and the status is `GROBX_OK`.
     pub cofactors: *mut c_char,
-    /// `GROBX_STOP_NONE`, or the bound that stopped the call.
+    /// The bound that stopped the call where the status is
+    /// `GROBX_STOPPED`, else `GROBX_STOP_NONE`.
     pub stopped: c_int,
-    /// `GROBX_UNCHECKED`, `GROBX_REJECTED`, or `GROBX_CERTIFIED`.
-    pub certified: c_int,
-    /// Why the checker rejected the result.
+    /// Why the checker rejected the result, where the status is
+    /// `GROBX_REJECTED`.
     pub flaw: *mut c_char,
     /// The error's message where the status is not `GROBX_OK`.
     pub error: *mut c_char,
-    /// The call report, where asked for and the status is `GROBX_OK`.
+    /// The call report, where asked for and the status is `GROBX_OK`,
+    /// `GROBX_STOPPED`, or `GROBX_REJECTED`.
     pub report: *mut c_char,
+    /// `GROBX_KNOWN_FLAGS`.
+    pub flags: u64,
 }
 
 /// The parameters with the order, threads, and seed given, no blocks, every
-/// bound absent, no checker, no cofactors, and no report. `order` is read by
+/// bound absent, no checker, and no flags. `order` is read by
 /// `grobx_groebner`, not here.
 #[unsafe(no_mangle)]
 pub extern "C" fn grobx_params_new(order: u32, threads: usize, seed: u64) -> grobx_params {
@@ -165,9 +183,8 @@ pub extern "C" fn grobx_params_new(order: u32, threads: usize, seed: u64) -> gro
         cancel: ptr::null_mut(),
         memory: GROBX_NONE,
         checker: GROBX_CHECKER_OFF,
-        points: 0,
-        cofactors: false,
-        report: false,
+        error: 0.0,
+        flags: 0,
     }
 }
 
@@ -180,9 +197,11 @@ pub extern "C" fn grobx_params_default() -> grobx_params {
 }
 
 /// The reduced Gröbner basis of the instance `text` under `params`, written
-/// to `*result`, and the status: `GROBX_OK`, or the error's, whose message
-/// `result.error` holds. A NULL `result` is `GROBX_ARGUMENT`, and nothing
-/// is written.
+/// to `*result`, and the status: `GROBX_OK`; `GROBX_STOPPED` where a bound
+/// stopped the call and `GROBX_REJECTED` where the checker rejected its
+/// result, each with the call report where asked for; or the error's. The
+/// message of every status but `GROBX_OK` is `result.error`. A NULL
+/// `result` is `GROBX_ARGUMENT`, and nothing is written.
 ///
 /// # Safety
 ///
@@ -206,8 +225,7 @@ pub unsafe extern "C" fn grobx_groebner(
     // condition.
     let (status, filled) =
         match panic::catch_unwind(AssertUnwindSafe(|| unsafe { call(text, params) })) {
-            // c-interface.7 design-checked -- GROBX_OK where the call returns a result, a call a bound stopped among them, not a status of its own for each bound (not measured)
-            Ok(Ok(outcome)) => (GROBX_OK, outcome),
+            Ok(Ok(ended)) => ended,
             Ok(Err((status, message))) => (status, failed(message)),
             Err(payload) => (GROBX_PANIC, failed(panicked(&*payload))),
         };
@@ -220,8 +238,8 @@ pub unsafe extern "C" fn grobx_groebner(
 }
 
 /// The call: the arguments read into `Params`, the crate's `groebner`, and
-/// its outcome as the C result; or the status and message of what the
-/// interface or the crate refuses.
+/// its status and C result (`ended`); or the status and message of what
+/// the interface or the crate refuses.
 ///
 /// # Safety
 ///
@@ -229,7 +247,7 @@ pub unsafe extern "C" fn grobx_groebner(
 unsafe fn call(
     text: *const c_char,
     params: *const grobx_params,
-) -> Result<grobx_result, (c_int, String)> {
+) -> Result<(c_int, grobx_result), (c_int, String)> {
     // SAFETY: `text` is NULL or a NUL-terminated text that outlives the call,
     // this function's condition.
     let text = unsafe { read(text, "text") }?;
@@ -237,36 +255,72 @@ unsafe fn call(
     let Some(given) = (unsafe { params.as_ref() }) else {
         return Err(argument("params is NULL".to_string()));
     };
+    // SAFETY: `given`'s `cancel` and `blocks` are as `params_of` and
+    // `order_of` take them, this function's condition.
+    let params = unsafe { params_of(given, || order_of(given)) }?;
+    ended(grobx::groebner(text, &params), &params)
+}
+
+/// The order of `given`, or `GROBX_ARGUMENT` for one the interface cannot
+/// take.
+///
+/// # Safety
+///
+/// `given.blocks` is NULL or points to `given.nblocks` sizes.
+unsafe fn order_of(given: &grobx_params) -> Result<MonomialOrder, (c_int, String)> {
+    match given.order {
+        GROBX_GREVLEX => Ok(MonomialOrder::Grevlex),
+        GROBX_DEGLEX => Ok(MonomialOrder::Deglex),
+        GROBX_LEX => Ok(MonomialOrder::Lex),
+        // SAFETY: `given.blocks` is NULL or points to `given.nblocks` sizes,
+        // this function's condition.
+        GROBX_BLOCK => Ok(MonomialOrder::Block(unsafe { blocks(given) }?)),
+        other => Err(argument(format!(
+            "params->order {other}: GROBX_GREVLEX, GROBX_DEGLEX, GROBX_LEX, or GROBX_BLOCK"
+        ))),
+    }
+}
+
+/// The parameters of `given` in the order `order` returns, or the status
+/// and message of a field the interface cannot take: the flags are checked
+/// first, `GROBX_FLAGS` for a bit not in `GROBX_KNOWN_FLAGS`, then the
+/// checker's mode, then `order` is called.
+///
+/// # Safety
+///
+/// `given.cancel` is NULL or a flag of `grobx_cancel_new` not yet freed.
+unsafe fn params_of(
+    given: &grobx_params,
+    order: impl FnOnce() -> Result<MonomialOrder, (c_int, String)>,
+) -> Result<Params, (c_int, String)> {
+    let unknown = given.flags & !GROBX_KNOWN_FLAGS;
+    if unknown != 0 {
+        return Err((
+            GROBX_FLAGS,
+            format!(
+                "params->flags {flags:#x}: the bits {unknown:#x} are unknown; this library knows {GROBX_KNOWN_FLAGS:#x}",
+                flags = given.flags
+            ),
+        ));
+    }
     // c-interface.4 design-checked -- a field that holds one of a few values is an integer the library checks, not a Rust enum with repr(C), whose value outside its variants is undefined behaviour (not measured)
     let checker = match given.checker {
         GROBX_CHECKER_OFF => None,
-        GROBX_CHECKER_EXACT => Some(CheckerMode::Exact),
-        GROBX_CHECKER_CHEAP => {
-            let points = NonZeroU32::new(given.points).ok_or_else(|| {
-                argument("params->points 0: the cheap mode takes at least 1 point".to_string())
-            })?;
-            Some(CheckerMode::Cheap { points })
+        GROBX_CHECKER_ON => {
+            let error = given.error;
+            Some(CheckerMode::from_error(error).ok_or_else(|| {
+                argument(format!(
+                    "params->error {error}: an error bound in [0, 1), 0 for exact"
+                ))
+            })?)
         }
         other => {
             return Err(argument(format!(
-                "params->checker {other}: GROBX_CHECKER_OFF, GROBX_CHECKER_EXACT, or \
-                 GROBX_CHECKER_CHEAP"
+                "params->checker {other}: GROBX_CHECKER_OFF or GROBX_CHECKER_ON"
             )));
         }
     };
-    let order = match given.order {
-        GROBX_GREVLEX => MonomialOrder::Grevlex,
-        GROBX_DEGLEX => MonomialOrder::Deglex,
-        GROBX_LEX => MonomialOrder::Lex,
-        // SAFETY: `given.blocks` is NULL or points to `given.nblocks` sizes,
-        // this function's condition.
-        GROBX_BLOCK => MonomialOrder::Block(unsafe { blocks(given) }?),
-        other => {
-            return Err(argument(format!(
-                "params->order {other}: GROBX_GREVLEX, GROBX_DEGLEX, GROBX_LEX, or GROBX_BLOCK"
-            )));
-        }
-    };
+    let order = order()?;
     // c-interface.15 design-checked -- threads 0 is all the machine has, as grobx.groebner's keyword takes it, not SIZE_MAX (not measured)
     let threads = match NonZeroUsize::new(given.threads) {
         None => Threads::All,
@@ -276,15 +330,16 @@ unsafe fn call(
     // input-redundancy-time.10 design-checked -- no keyword, switch, or field sets Params::echelon: the call runs with it on, as with signatures, not a keyword, a switch, and a field for it (not measured)
     let mut params = Params::new(order, threads, given.seed);
     // c-interface.2 practice-checked: sentinel value -- an absent deadline or memory ceiling is UINT64_MAX, not a flag beside each value or a pointer that is NULL for none (not measured)
-    params.deadline = (given.deadline != GROBX_NONE).then(|| Duration::from_millis(given.deadline));
-    params.memory = (given.memory != GROBX_NONE).then_some(given.memory);
+    params.options.deadline =
+        (given.deadline != GROBX_NONE).then(|| Duration::from_millis(given.deadline));
+    params.options.memory = (given.memory != GROBX_NONE).then_some(given.memory);
     // SAFETY: `cancel` is NULL or a flag of grobx_cancel_new not yet freed.
-    params.cancel = unsafe { given.cancel.as_ref() }.map(|c| c.0.clone());
-    params.checker = checker;
-    params.cofactors = given.cofactors;
-    params.report = given.report;
-    let outcome = grobx::groebner(text, &params).map_err(|e| refused(&e))?;
-    handed_back(outcome)
+    params.options.cancel = unsafe { given.cancel.as_ref() }.map(|c| c.0.clone());
+    params.options.checker = checker;
+    params.options.cofactors = given.flags & GROBX_COFACTORS != 0;
+    params.options.report = given.flags & GROBX_REPORT != 0;
+    params.options.exact_reduction = given.flags & GROBX_EXACT_REDUCTION != 0;
+    Ok(params)
 }
 
 /// The block sizes of `given`, or `GROBX_ARGUMENT` where `blocks` is NULL
@@ -346,6 +401,10 @@ fn refused(e: &Error) -> (c_int, String) {
         Error::Memory => GROBX_MEMORY,
         Error::Drops { .. } => GROBX_DROPS,
         Error::NotBuilt { .. } => GROBX_NOT_BUILT,
+        Error::Unsupported { .. } => GROBX_UNSUPPORTED,
+        Error::Threads => GROBX_THREADS,
+        Error::Stopped { .. } => GROBX_STOPPED,
+        Error::Rejected { .. } => GROBX_REJECTED,
         Error::Misfit { .. } | Error::Clock | _ => GROBX_ERROR,
     };
     (status, e.to_string())
@@ -363,43 +422,138 @@ fn panicked(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-// c-interface.18 design-checked -- certified is one int, -1 unchecked, 0 rejected, 1 certified, not two bool fields for whether the checker ruled and its verdict (not measured)
 // c-nul-removal.4 design-checked -- a flaw or a report that holds a NUL byte fails the call with the refusal, every field of the result NULL but error, the flaw searched first, not the text left NULL beside the basis nor the call's status kept GROBX_OK with the text NULL (not measured)
-/// The outcome as the C result, each text searched for a NUL byte
-/// (`handed`): the basis, the cofactors, the flaw, and the report, in
-/// that order.
+/// The status and the C result of the crate's call of `params` that
+/// returned `called`: `GROBX_OK` and the outcome's texts (`handed_back`),
+/// or what `unfinished` makes of a stop or a rejection.
 ///
 /// # Errors
 ///
-/// The refusal of the first text that holds a NUL byte, `GROBX_ERROR`
-/// with the message that names the text and its first NUL's place; the
+/// As `unfinished` and `handed_back`, and `GROBX_ERROR` where the call asked
+/// for the cofactors and the outcome holds none.
+pub fn ended(
+    called: Result<Outcome, Error>,
+    params: &Params,
+) -> Result<(c_int, grobx_result), (c_int, String)> {
+    let outcome = match called {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let (status, u) = unfinished(e)?;
+            let filled = grobx_result {
+                basis: ptr::null_mut(),
+                cofactors: ptr::null_mut(),
+                stopped: u.stopped,
+                flaw: u.flaw,
+                error: u.error,
+                report: u.report,
+                flags: GROBX_KNOWN_FLAGS,
+            };
+            return Ok((status, filled));
+        }
+    };
+    if params.options.cofactors && outcome.cofactors.is_none() {
+        return Err(missing("cofactors"));
+    }
+    Ok((GROBX_OK, handed_back(outcome)?))
+}
+
+/// The fields a stop or a rejection fills in a result, as `grobx_result`
+/// names them; each text the library's, NULL where there is none.
+struct Unfinished {
+    stopped: c_int,
+    flaw: *mut c_char,
+    error: *mut c_char,
+    report: *mut c_char,
+}
+
+/// The status and fields of the crate's error `e` where it is a stop,
+/// `GROBX_STOPPED` with the bound, or a rejection, `GROBX_REJECTED` with
+/// the flaw: each with a message and the call report.
+///
+/// # Errors
+///
+/// The status and message of any other error (`refused`), or the refusal
+/// of a flaw or report that holds a NUL byte (`handed`).
+fn unfinished(e: Error) -> Result<(c_int, Unfinished), (c_int, String)> {
+    let (status, stopped, flaw, message, report) = match e {
+        Error::Stopped { stop, report, .. } => {
+            let message = format!("the call stopped at its {name}", name = Stop::name(stop));
+            (GROBX_STOPPED, stop_code(stop), None, message, report)
+        }
+        Error::Rejected { flaw, report, .. } => {
+            let message = format!("the checker rejected the basis: {flaw}");
+            (GROBX_REJECTED, GROBX_STOP_NONE, Some(flaw), message, report)
+        }
+        Error::Syntax { .. }
+        | Error::UnknownVariable { .. }
+        | Error::RepeatedVariable { .. }
+        | Error::Characteristic { .. }
+        | Error::Overflow { .. }
+        | Error::Size
+        | Error::NoInverse { .. }
+        | Error::Order { .. }
+        | Error::Memory
+        | Error::Clock
+        | Error::Misfit { .. }
+        | Error::Drops { .. }
+        | Error::NotBuilt { .. }
+        | Error::Unsupported { .. }
+        | Error::Threads
+        | _ => return Err(refused(&e)),
+    };
+    let flaw = flaw.map(|t| handed(t, "flaw")).transpose()?;
+    let report = report.map(|t| handed(t, "report")).transpose()?;
+    Ok((
+        status,
+        Unfinished {
+            stopped,
+            flaw: flaw.map_or(ptr::null_mut(), CString::into_raw),
+            error: error_text(message).into_raw(),
+            report: report.map_or(ptr::null_mut(), CString::into_raw),
+        },
+    ))
+}
+
+/// The status and message of a call that ran to its end and left out
+/// `what`.
+fn missing(what: &str) -> (c_int, String) {
+    (GROBX_ERROR, format!("the call returned no {what}"))
+}
+
+/// The outcome as the C result of `GROBX_OK`, each text searched for a NUL
+/// byte (`handed`): the basis, the cofactors, and the report, in that
+/// order.
+///
+/// # Errors
+///
+/// The refusal of the first text that holds a NUL byte, `GROBX_ERROR` with
+/// the message that names the text and its first NUL's place; the
 /// outcome's texts are dropped with it.
 pub fn handed_back(outcome: Outcome) -> Result<grobx_result, (c_int, String)> {
-    let basis = outcome.basis.map(|t| handed(t, "basis")).transpose()?;
+    let basis = handed(outcome.basis, "basis")?;
     let cofactors = outcome
         .cofactors
         .map(|t| handed(t, "cofactors"))
         .transpose()?;
-    let flaw = outcome.flaw.map(|t| handed(t, "flaw")).transpose()?;
     let report = outcome.report.map(|t| handed(t, "report")).transpose()?;
     Ok(grobx_result {
-        basis: basis.map_or(ptr::null_mut(), CString::into_raw),
+        basis: basis.into_raw(),
         cofactors: cofactors.map_or(ptr::null_mut(), CString::into_raw),
-        stopped: match outcome.stopped {
-            None => GROBX_STOP_NONE,
-            Some(Stop::Deadline) => GROBX_STOP_DEADLINE,
-            Some(Stop::Cancel) => GROBX_STOP_CANCEL,
-            Some(Stop::Memory) => GROBX_STOP_MEMORY,
-        },
-        certified: match outcome.certified {
-            None => GROBX_UNCHECKED,
-            Some(false) => GROBX_REJECTED,
-            Some(true) => GROBX_CERTIFIED,
-        },
-        flaw: flaw.map_or(ptr::null_mut(), CString::into_raw),
+        stopped: GROBX_STOP_NONE,
+        flaw: ptr::null_mut(),
         error: ptr::null_mut(),
         report: report.map_or(ptr::null_mut(), CString::into_raw),
+        flags: GROBX_KNOWN_FLAGS,
     })
+}
+
+/// The `stopped` field of the bound that stopped a call.
+fn stop_code(stop: Stop) -> c_int {
+    match stop {
+        Stop::Deadline => GROBX_STOP_DEADLINE,
+        Stop::Cancel => GROBX_STOP_CANCEL,
+        Stop::Memory => GROBX_STOP_MEMORY,
+    }
 }
 
 // c-nul-removal.5 design-checked -- an error's message that holds a NUL byte becomes the refusal's message, the status the call's, not GROBX_ERROR in place of the call's status nor the message cut at its first NUL (not measured)
@@ -407,24 +561,29 @@ pub fn handed_back(outcome: Outcome) -> Result<grobx_result, (c_int, String)> {
 /// else, or where `message` holds a NUL byte the refusal's message, which
 /// names the error text and its first NUL's place.
 #[must_use]
-#[allow(
-    clippy::expect_used,
-    clippy::missing_panics_doc,
-    reason = "the expect cannot fail: the refusal's message is a literal of the code and the digits of a place"
-)]
 pub fn failed(message: String) -> grobx_result {
-    let error = handed(message, "error").unwrap_or_else(|(_, refusal)| {
-        CString::new(refusal).expect("a refusal's message is a literal and digits")
-    });
     grobx_result {
         basis: ptr::null_mut(),
         cofactors: ptr::null_mut(),
         stopped: GROBX_STOP_NONE,
-        certified: GROBX_UNCHECKED,
         flaw: ptr::null_mut(),
-        error: error.into_raw(),
+        error: error_text(message).into_raw(),
         report: ptr::null_mut(),
+        flags: GROBX_KNOWN_FLAGS,
     }
+}
+
+/// `message` as the `error` field of a result, or where it holds a NUL
+/// byte the refusal's message, which names the error text and its first
+/// NUL's place.
+#[allow(
+    clippy::expect_used,
+    reason = "the expect cannot fail: the refusal's message is a literal of the code and the digits of a place"
+)]
+fn error_text(message: String) -> CString {
+    handed(message, "error").unwrap_or_else(|(_, refusal)| {
+        CString::new(refusal).expect("a refusal's message is a literal and digits")
+    })
 }
 
 // c-interface.6 design-checked -- the texts are NUL-terminated, in and out, not a pointer and a length (not measured)
@@ -458,47 +617,32 @@ pub unsafe extern "C" fn grobx_result_free(result: *mut grobx_result) {
     let Some(result) = (unsafe { result.as_mut() }) else {
         return;
     };
-    for text in [
-        &mut result.basis,
-        &mut result.cofactors,
-        &mut result.flaw,
-        &mut result.error,
-        &mut result.report,
-    ] {
+    // SAFETY: each text is NULL or the library's, this function's condition.
+    unsafe {
+        free_texts([
+            &mut result.basis,
+            &mut result.cofactors,
+            &mut result.flaw,
+            &mut result.error,
+            &mut result.report,
+        ]);
+    }
+}
+
+/// Frees each text that is not NULL and sets it NULL.
+///
+/// # Safety
+///
+/// Each text is NULL or came from `handed` or `error_text`.
+unsafe fn free_texts<const N: usize>(texts: [&mut *mut c_char; N]) {
+    for text in texts {
         if !text.is_null() {
-            // SAFETY: a text that is not NULL came from `handed`.
+            // SAFETY: a text that is not NULL came from a `CString`, this
+            // function's condition.
             drop(unsafe { CString::from_raw(*text) });
             *text = ptr::null_mut();
         }
     }
-}
-
-// c-interface.12 design-checked -- the digest is a function of a text, not a field the call fills (not measured)
-/// SHA-256 of the NUL-terminated `text`: 64 lowercase hex digits and a
-/// NUL written to `digest`. `GROBX_OK`, or `GROBX_ARGUMENT` where an
-/// argument is NULL or the text is not UTF-8.
-///
-/// # Safety
-///
-/// `text` is NULL or a NUL-terminated text. `digest` is NULL or points to
-/// 65 writable bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn grobx_digest(text: *const c_char, digest: *mut c_char) -> c_int {
-    if digest.is_null() {
-        return GROBX_ARGUMENT;
-    }
-    // SAFETY: `text` is NULL or a NUL-terminated text, this function's
-    // condition, and it outlives the call.
-    let Ok(text) = (unsafe { read(text, "text") }) else {
-        return GROBX_ARGUMENT;
-    };
-    let hex = grobx::digest(text);
-    // SAFETY: `digest` points to 65 writable bytes, and `hex` holds 64.
-    unsafe {
-        ptr::copy_nonoverlapping(hex.as_ptr().cast::<c_char>(), digest, 64);
-        digest.add(64).write(0);
-    }
-    GROBX_OK
 }
 
 /// A new flag, not raised, which `grobx_cancel_free` frees once no call
@@ -566,4 +710,464 @@ pub extern "C" fn grobx_version() -> *const c_char {
         Err(_) => panic!("grobx::VERSION holds a NUL byte"),
     };
     VERSION.as_ptr()
+}
+
+/// A basis a FLINT call computed, which `grobx_basis_write_nmod_mpoly` and
+/// `grobx_basis_write_fmpq_mpoly` write into FLINT's polynomials.
+#[allow(
+    non_camel_case_types,
+    reason = "the C name that grobx_flint.h declares"
+)]
+pub struct grobx_basis(Basis);
+
+/// The cofactors a FLINT call computed, which
+/// `grobx_cofactors_write_nmod_mpoly` and `grobx_cofactors_write_fmpq_mpoly`
+/// write into FLINT's polynomials, with the basis and the generators'
+/// contents that over Q make them the generators' (`Fmpq::write_cofactor`).
+#[allow(
+    non_camel_case_types,
+    reason = "the C name that grobx_flint.h declares"
+)]
+pub struct grobx_cofactors {
+    cofactors: Cofactors,
+    basis: Basis,
+    contents: Contents,
+}
+
+/// What a FLINT call returns, as `grobx_flint.h` declares it. Every
+/// pointer is the library's, NULL where there is none.
+#[allow(
+    non_camel_case_types,
+    reason = "the C name that grobx_flint.h declares"
+)]
+#[repr(C)]
+#[derive(Debug)]
+pub struct grobx_flint_result {
+    /// The basis; NULL where the status is not `GROBX_OK`.
+    pub basis: *mut grobx_basis,
+    /// The cofactors, where asked for and the status is `GROBX_OK`.
+    pub cofactors: *mut grobx_cofactors,
+    /// As `grobx_result`'s fields of the same names.
+    pub stopped: c_int,
+    pub flaw: *mut c_char,
+    pub error: *mut c_char,
+    pub report: *mut c_char,
+    /// `GROBX_KNOWN_FLAGS`.
+    pub flags: u64,
+}
+
+/// The reduced Gröbner basis of the `nmod_mpoly` generators `gens[0..ngens]`
+/// of the context `ctx`, in the context's order, through FLINT's functions
+/// `fns`, written to `*result`, and the status: `GROBX_OK`, or the error's,
+/// whose message `result.error` holds. `params.order` and `params.blocks`
+/// are not read. A NULL `result` is `GROBX_ARGUMENT`, and nothing is
+/// written.
+///
+/// # Safety
+///
+/// `gens` is NULL or points to `ngens` pointers, each NULL or an initialized
+/// `nmod_mpoly` of `ctx`; `ctx` is NULL or an initialized `nmod_mpoly_ctx`;
+/// `fns` is NULL or a table of the FLINT that initialized them; `params` is
+/// as `grobx_groebner` takes it; and `result` is NULL or points to storage
+/// for a `grobx_flint_result`, whose old contents are neither read nor
+/// freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_groebner_nmod_mpoly(
+    gens: *const *const c_void,
+    ngens: usize,
+    ctx: *const c_void,
+    fns: *const grobx_nmod_mpoly_fns,
+    params: *const grobx_params,
+    result: *mut grobx_flint_result,
+) -> c_int {
+    // SAFETY: the arguments are as `flint_entry` and `nmod_bridge` take
+    // them, this function's condition.
+    unsafe { flint_entry(gens, ngens, ctx, params, result, || nmod_bridge(fns)) }
+}
+
+/// As `grobx_groebner_nmod_mpoly`, of `fmpq_mpoly` generators through the
+/// table `fns` of `fmpq_mpoly`.
+///
+/// # Safety
+///
+/// As `grobx_groebner_nmod_mpoly`, of `fmpq_mpoly` and its context, and
+/// `fns`'s offsets those of the FLINT's structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_groebner_fmpq_mpoly(
+    gens: *const *const c_void,
+    ngens: usize,
+    ctx: *const c_void,
+    fns: *const grobx_fmpq_mpoly_fns,
+    params: *const grobx_params,
+    result: *mut grobx_flint_result,
+) -> c_int {
+    // SAFETY: the arguments are as `flint_entry` and `fmpq_bridge` take
+    // them, this function's condition.
+    unsafe { flint_entry(gens, ngens, ctx, params, result, || fmpq_bridge(fns)) }
+}
+
+/// The bridge of the table `fns`, or `GROBX_ARGUMENT` for a NULL table or
+/// a NULL function of it.
+///
+/// # Safety
+///
+/// `fns` is NULL or points to a table.
+unsafe fn nmod_bridge(fns: *const grobx_nmod_mpoly_fns) -> Result<Bridge, (c_int, String)> {
+    // SAFETY: `fns` is NULL or points to a table, this function's condition.
+    let fns = unsafe { fns.as_ref() }.ok_or_else(|| argument("fns is NULL".to_string()))?;
+    Nmod::new(fns).map(Bridge::Nmod).map_err(|e| bridged(&e))
+}
+
+/// As `nmod_bridge`, of `fmpq_mpoly`'s table.
+///
+/// # Safety
+///
+/// `fns` is NULL or points to a table.
+unsafe fn fmpq_bridge(fns: *const grobx_fmpq_mpoly_fns) -> Result<Bridge, (c_int, String)> {
+    // SAFETY: `fns` is NULL or points to a table, this function's condition.
+    let fns = unsafe { fns.as_ref() }.ok_or_else(|| argument("fns is NULL".to_string()))?;
+    Fmpq::new(fns).map(Bridge::Fmpq).map_err(|e| bridged(&e))
+}
+
+/// The status and message of what the bridge refuses.
+fn bridged(e: &Refusal) -> (c_int, String) {
+    match e {
+        Refusal::Argument(message) => argument(message.clone()),
+        Refusal::Call(e) => refused(e),
+    }
+}
+
+/// A FLINT call through the bridge `bridge` returns: `*result` written
+/// whatever the status, a panic caught as `grobx_groebner` catches one.
+///
+/// # Safety
+///
+/// As `grobx_groebner_nmod_mpoly`'s arguments, of the kind `bridge` reads.
+unsafe fn flint_entry(
+    gens: *const *const c_void,
+    ngens: usize,
+    ctx: *const c_void,
+    params: *const grobx_params,
+    result: *mut grobx_flint_result,
+    bridge: impl FnOnce() -> Result<Bridge, (c_int, String)>,
+) -> c_int {
+    if result.is_null() {
+        return GROBX_ARGUMENT;
+    }
+    // SAFETY: the arguments are as `flint_call` takes them, this function's
+    // condition.
+    let called = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+        flint_call(gens, ngens, ctx, params, bridge)
+    }));
+    let (status, filled) = match called {
+        Ok(Ok(ended)) => ended,
+        Ok(Err((status, message))) => (status, flint_failed(message)),
+        Err(payload) => (GROBX_PANIC, flint_failed(panicked(&*payload))),
+    };
+    // SAFETY: `result` is not NULL and points to storage for a
+    // grobx_flint_result, this function's condition; `write` reads or drops
+    // nothing it held.
+    unsafe { result.write(filled) };
+    status
+}
+
+/// The FLINT call: the generators read through the bridge, the parameters
+/// of `params` but the order, which is the context's, the crate's call, and
+/// its status and C result as `ended` makes them.
+///
+/// # Safety
+///
+/// As `flint_entry`'s arguments.
+unsafe fn flint_call(
+    gens: *const *const c_void,
+    ngens: usize,
+    ctx: *const c_void,
+    params: *const grobx_params,
+    bridge: impl FnOnce() -> Result<Bridge, (c_int, String)>,
+) -> Result<(c_int, grobx_flint_result), (c_int, String)> {
+    let bridge = bridge()?;
+    // SAFETY: `params` is NULL or points to a grobx_params.
+    let Some(given) = (unsafe { params.as_ref() }) else {
+        return Err(argument("params is NULL".to_string()));
+    };
+    // SAFETY: `given.cancel` is as `params_of` takes it. The order is a
+    // stand-in that `bridge::flint::groebner` replaces by the context's.
+    let params = unsafe { params_of(given, || Ok(MonomialOrder::Grevlex)) }?;
+    if gens.is_null() && ngens > 0 {
+        return Err(argument(format!("gens is NULL and ngens {ngens}")));
+    }
+    let gens: &[*const c_void] = if ngens == 0 {
+        &[]
+    } else {
+        // SAFETY: `gens` points to `ngens` pointers, this function's
+        // condition.
+        unsafe { slice::from_raw_parts(gens, ngens) }
+    };
+    // SAFETY: each generator and `ctx` are as the bridge reads them, this
+    // function's condition.
+    let (instance, order, contents) = unsafe { bridge.read(gens, ctx) }.map_err(|e| bridged(&e))?;
+    let outcome = match flint::groebner(&instance, order, &params) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let (status, u) = unfinished(e)?;
+            let filled = grobx_flint_result {
+                basis: ptr::null_mut(),
+                cofactors: ptr::null_mut(),
+                stopped: u.stopped,
+                flaw: u.flaw,
+                error: u.error,
+                report: u.report,
+                flags: GROBX_KNOWN_FLAGS,
+            };
+            return Ok((status, filled));
+        }
+    };
+    let basis = outcome.basis;
+    let cofactors = match outcome.cofactors {
+        None if params.options.cofactors => return Err(missing("cofactors")),
+        None => None,
+        Some(cofactors) => Some(grobx_cofactors {
+            cofactors,
+            basis: basis.clone(),
+            contents,
+        }),
+    };
+    let report = outcome.report.map(|t| handed(t, "report")).transpose()?;
+    let filled = grobx_flint_result {
+        basis: Box::into_raw(Box::new(grobx_basis(basis))),
+        cofactors: cofactors.map_or(ptr::null_mut(), |c| Box::into_raw(Box::new(c))),
+        stopped: GROBX_STOP_NONE,
+        flaw: ptr::null_mut(),
+        error: ptr::null_mut(),
+        report: report.map_or(ptr::null_mut(), CString::into_raw),
+        flags: GROBX_KNOWN_FLAGS,
+    };
+    Ok((GROBX_OK, filled))
+}
+
+/// The C result of a FLINT call that returned no outcome: `message` alone,
+/// as `failed` writes it.
+fn flint_failed(message: String) -> grobx_flint_result {
+    grobx_flint_result {
+        basis: ptr::null_mut(),
+        cofactors: ptr::null_mut(),
+        stopped: GROBX_STOP_NONE,
+        flaw: ptr::null_mut(),
+        error: error_text(message).into_raw(),
+        report: ptr::null_mut(),
+        flags: GROBX_KNOWN_FLAGS,
+    }
+}
+
+/// The basis's elements; 0 for NULL.
+///
+/// # Safety
+///
+/// `basis` is NULL or a basis of a FLINT call not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_basis_len(basis: *const grobx_basis) -> usize {
+    // SAFETY: `basis` is NULL or a basis, this function's condition.
+    unsafe { basis.as_ref() }.map_or(0, |b| b.0.len())
+}
+
+/// Writes element `i` of `basis`, a basis of `grobx_groebner_nmod_mpoly`,
+/// into `poly`, an initialized polynomial of the call's context `ctx`,
+/// through `fns`: `GROBX_OK`, or `GROBX_ARGUMENT` for a NULL pointer, an
+/// element past the last, a basis over Q, or a context of another count of
+/// variables, `poly` then untouched.
+///
+/// # Safety
+///
+/// `basis` is NULL or a basis of a FLINT call not yet freed, `poly` NULL
+/// or an initialized `nmod_mpoly` of `ctx` that nothing else touches during
+/// the call, `ctx` NULL or an initialized context, and `fns` NULL or a table
+/// of the FLINT that initialized them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_basis_write_nmod_mpoly(
+    basis: *const grobx_basis,
+    i: usize,
+    poly: *mut c_void,
+    ctx: *const c_void,
+    fns: *const grobx_nmod_mpoly_fns,
+) -> c_int {
+    // SAFETY: the arguments are as `flint_write` and `nmod_bridge` take
+    // them, this function's condition.
+    unsafe { flint_write(basis, i, poly, ctx, || nmod_bridge(fns)) }
+}
+
+/// As `grobx_basis_write_nmod_mpoly`, of a basis of
+/// `grobx_groebner_fmpq_mpoly` into an `fmpq_mpoly`.
+///
+/// # Safety
+///
+/// As `grobx_basis_write_nmod_mpoly`, of `fmpq_mpoly` and its context, and
+/// `fns`'s offsets those of the FLINT's structs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_basis_write_fmpq_mpoly(
+    basis: *const grobx_basis,
+    i: usize,
+    poly: *mut c_void,
+    ctx: *const c_void,
+    fns: *const grobx_fmpq_mpoly_fns,
+) -> c_int {
+    // SAFETY: the arguments are as `flint_write` and `fmpq_bridge` take
+    // them, this function's condition.
+    unsafe { flint_write(basis, i, poly, ctx, || fmpq_bridge(fns)) }
+}
+
+/// A write of element `i` of `basis` through the bridge `bridge` returns:
+/// its status, a panic caught as `GROBX_PANIC`. The status is the C
+/// interface's whole answer here: a write refuses only arguments, which
+/// `grobx_flint.h` names by status.
+///
+/// # Safety
+///
+/// As `grobx_basis_write_nmod_mpoly`'s arguments, of the kind `bridge`
+/// writes.
+unsafe fn flint_write(
+    basis: *const grobx_basis,
+    i: usize,
+    poly: *mut c_void,
+    ctx: *const c_void,
+    bridge: impl FnOnce() -> Result<Bridge, (c_int, String)>,
+) -> c_int {
+    let written = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `basis` is NULL or a basis, this function's condition.
+        let basis =
+            unsafe { basis.as_ref() }.ok_or_else(|| argument("basis is NULL".to_string()))?;
+        let bridge = bridge()?;
+        // SAFETY: `poly` and `ctx` are as the bridge writes them, this
+        // function's condition.
+        unsafe { bridge.write(&basis.0, i, poly, ctx) }.map_err(|e| bridged(&e))
+    }));
+    match written {
+        Ok(Ok(())) => GROBX_OK,
+        Ok(Err((status, _))) => status,
+        Err(_) => GROBX_PANIC,
+    }
+}
+
+/// The cofactors' rows, an element of the basis each; 0 for NULL.
+///
+/// # Safety
+///
+/// `cofactors` is NULL or cofactors of a FLINT call not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_cofactors_rows(cofactors: *const grobx_cofactors) -> usize {
+    // SAFETY: `cofactors` is NULL or cofactors, this function's condition.
+    unsafe { cofactors.as_ref() }.map_or(0, |c| c.cofactors.rows())
+}
+
+/// The cofactors' columns, a generator each; 0 for NULL.
+///
+/// # Safety
+///
+/// As `grobx_cofactors_rows`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_cofactors_columns(cofactors: *const grobx_cofactors) -> usize {
+    // SAFETY: as in `grobx_cofactors_rows`.
+    unsafe { cofactors.as_ref() }.map_or(0, |c| c.cofactors.columns())
+}
+
+/// Writes the cofactor of generator `j` in element `i` of the basis, the
+/// cofactors of `grobx_groebner_nmod_mpoly`, into `poly`, as
+/// `grobx_basis_write_nmod_mpoly` writes an element: `GROBX_OK`, or
+/// `GROBX_ARGUMENT` for a NULL pointer, an entry past the matrix,
+/// cofactors over Q, or a context of another count of variables.
+///
+/// # Safety
+///
+/// As `grobx_basis_write_nmod_mpoly`, `cofactors` NULL or cofactors of a
+/// FLINT call not yet freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_cofactors_write_nmod_mpoly(
+    cofactors: *const grobx_cofactors,
+    i: usize,
+    j: usize,
+    poly: *mut c_void,
+    ctx: *const c_void,
+    fns: *const grobx_nmod_mpoly_fns,
+) -> c_int {
+    // SAFETY: the arguments are as `cofactor_write` and `nmod_bridge` take
+    // them, this function's condition.
+    unsafe { cofactor_write(cofactors, (i, j), poly, ctx, || nmod_bridge(fns)) }
+}
+
+/// As `grobx_cofactors_write_nmod_mpoly`, of the cofactors of
+/// `grobx_groebner_fmpq_mpoly` into an `fmpq_mpoly`: the cofactor of the
+/// generator as it was given, in the monic element.
+///
+/// # Safety
+///
+/// As `grobx_basis_write_fmpq_mpoly`, `cofactors` as in
+/// `grobx_cofactors_write_nmod_mpoly`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_cofactors_write_fmpq_mpoly(
+    cofactors: *const grobx_cofactors,
+    i: usize,
+    j: usize,
+    poly: *mut c_void,
+    ctx: *const c_void,
+    fns: *const grobx_fmpq_mpoly_fns,
+) -> c_int {
+    // SAFETY: as in `grobx_cofactors_write_nmod_mpoly`, of `fmpq_bridge`.
+    unsafe { cofactor_write(cofactors, (i, j), poly, ctx, || fmpq_bridge(fns)) }
+}
+
+/// As `flint_write`, of entry `entry` of `cofactors`.
+///
+/// # Safety
+///
+/// As `grobx_cofactors_write_nmod_mpoly`'s arguments, of the kind `bridge`
+/// writes.
+unsafe fn cofactor_write(
+    cofactors: *const grobx_cofactors,
+    entry: (usize, usize),
+    poly: *mut c_void,
+    ctx: *const c_void,
+    bridge: impl FnOnce() -> Result<Bridge, (c_int, String)>,
+) -> c_int {
+    let written = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `cofactors` is NULL or cofactors, this function's
+        // condition.
+        let c = unsafe { cofactors.as_ref() }
+            .ok_or_else(|| argument("cofactors is NULL".to_string()))?;
+        let bridge = bridge()?;
+        // SAFETY: `poly` and `ctx` are as the bridge writes them, this
+        // function's condition.
+        unsafe { bridge.write_cofactor((&c.cofactors, &c.basis, &c.contents), entry, poly, ctx) }
+            .map_err(|e| bridged(&e))
+    }));
+    match written {
+        Ok(Ok(())) => GROBX_OK,
+        Ok(Err((status, _))) => status,
+        Err(_) => GROBX_PANIC,
+    }
+}
+
+/// Frees what `result` holds and sets each pointer NULL, so that a second
+/// call frees nothing. A NULL `result` frees nothing.
+///
+/// # Safety
+///
+/// `result` is NULL or points to a `grobx_flint_result` a FLINT call
+/// wrote, whose pointers are each the library's or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn grobx_flint_result_free(result: *mut grobx_flint_result) {
+    // SAFETY: `result` is NULL or points to a grobx_flint_result.
+    let Some(result) = (unsafe { result.as_mut() }) else {
+        return;
+    };
+    if !result.basis.is_null() {
+        // SAFETY: a basis that is not NULL came from `flint_call`'s Box.
+        drop(unsafe { Box::from_raw(result.basis) });
+        result.basis = ptr::null_mut();
+    }
+    if !result.cofactors.is_null() {
+        // SAFETY: cofactors that are not NULL came from `flint_call`'s Box.
+        drop(unsafe { Box::from_raw(result.cofactors) });
+        result.cofactors = ptr::null_mut();
+    }
+    // SAFETY: each text is NULL or came from `handed` or `error_text`.
+    unsafe { free_texts([&mut result.flaw, &mut result.error, &mut result.report]) };
 }

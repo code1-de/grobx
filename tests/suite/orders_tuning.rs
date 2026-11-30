@@ -1,34 +1,18 @@
 //! order-family, the item's test code: generated systems over GF(65521) in
-//! lex and in `block:k`, k = ⌊n/2⌋. Each is computed with cofactors,
-//! canonical in its order, and accepted by the checker in the cheap mode at
-//! the points checker-cheap.16 chooses. Each lex basis is the
-//! `block:1,…,1` basis.
+//! lex and in `block:k`, k = ⌊n/2⌋. Each is computed with the checker,
+//! canonical in its order, and certified by it at an error bound. Each lex
+//! basis is the `block:1,…,1` basis.
 
-use std::num::NonZeroU32;
-
-use grobx_checker::Mode;
-
-use crate::common::{
-    P, assert_accepted_in, degree_bound, dense, params_in, points, random_square, run,
-    with_cofactors_in,
-};
-use crate::orders::{Family, assert_canonical, lex_as_blocks, names};
+use crate::common::{P, bounded_checked_in, dense, params_in, random_square, run, run_certified};
+use crate::orders::{assert_canonical, lex_as_blocks, names};
 
 fn tuning(name: &str, text: &str, order: &str) {
     let n = names(text).len();
-    let outcome = run(text, &with_cofactors_in(order, 0x0de7));
-    let ours = outcome.basis.clone().unwrap();
+    let ours = run_certified(text, &bounded_checked_in(order, 0x0de7)).basis;
     assert_canonical(name, text, &ours, order);
-    let k = points(P, degree_bound(text, &outcome));
-    let mode = Mode::Cheap {
-        points: NonZeroU32::new(k).unwrap(),
-        seed: 0x0de7 ^ name.len() as u64,
-    };
-    let checker = Family::named(order).checker(n);
-    assert_accepted_in(name, text, &outcome, &checker, mode);
     if order == "lex" {
         let blocks = lex_as_blocks(n);
-        let same = run(text, &params_in(&blocks, 1)).basis.unwrap();
+        let same = run(text, &params_in(&blocks, 1)).basis;
         assert_eq!(ours, same, "{name}: lex and {blocks}");
     }
 }

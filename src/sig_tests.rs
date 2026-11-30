@@ -22,7 +22,7 @@ use crate::shared_tests::{
     SIG_INDICES, SIG_VARIABLES, below, divides, exponents, grevlex, id, minus, rng, sig_cmp,
     sig_divides, sig_table,
 };
-use crate::sig::{Sig, Signatures, cmp_ratio, pair};
+use crate::sig::{Sig, Signatures, cmp_ratio, pair_into};
 use crate::table::{Limit, Table};
 
 /// A random exponent vector of total degree at most `degree`.
@@ -326,7 +326,7 @@ fn syzygy_signatures_are_known_with_their_multiples() {
 #[test]
 fn the_pair_has_the_larger_multiple_signature() {
     for seed in 0..20 {
-        let mut w = world(seed, 30);
+        let w = world(seed, 30);
         for g in 0..w.elements.len() {
             for h in 0..w.elements.len() {
                 if g == h {
@@ -344,12 +344,13 @@ fn the_pair_has_the_larger_multiple_signature() {
                     Ordering::Less => Some((mh, ih, coprime)),
                 };
                 let (ge, he) = (ElementId::at(g), ElementId::at(h));
-                let got = pair(&mut w.table, &w.basis, &w.sigs, ge, he)
+                let mut words = vec![0; w.table.format().words()];
+                let got = pair_into(&w.table, &w.basis, &w.sigs, ge, he, &mut words)
                     .unwrap()
                     .map(|f| {
                         let format = *w.table.format();
                         let formed: Vec<u32> = (0..SIG_VARIABLES)
-                            .map(|k| format.exponent(w.table.formed(), k))
+                            .map(|k| format.exponent(&words, k))
                             .collect();
                         let (lg, lh) = (w.basis.lead(ge), w.basis.lead(he));
                         (formed, f.index, w.table.coprime(lg, lh))
@@ -371,7 +372,9 @@ fn the_queue_keeps_every_pending_signature_once() {
             if below(&mut rng, 5) < 4 {
                 let s = random_sig(&mut rng, &mut table, 6);
                 let se = exponents(&table, s.monomial);
-                queue.push(&table, s);
+                queue
+                    .push(&table, s)
+                    .expect("no ceiling refuses a test's room");
                 if !model.contains(&(se.clone(), s.index)) {
                     model.push((se, s.index));
                 }

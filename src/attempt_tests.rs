@@ -8,7 +8,6 @@
 use std::fmt::Write;
 use std::time::Duration;
 
-use grobx_checker::Order;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
@@ -18,6 +17,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::Params;
 use crate::call::built;
 use crate::chain_tests::{assert_accepted, both_reports};
+use crate::checker::Order;
 use crate::lehmer::{First, Mqrr, threshold};
 use crate::lift_growth_tests::{primes_for, wide};
 use crate::mixed_radix_tests::{crt_of, from_limbs, mixed, word};
@@ -371,13 +371,13 @@ fn a_chain_that_grows_at_each_coefficient() {
             if built(&params).is_err() {
                 continue;
             }
-            let cofactors = params.cofactors;
+            let cofactors = params.options.cofactors;
             let case = format!("{case}, cofactors {cofactors}");
             let (outcome, chain, _) = both_reports(&case, &text, &params, &[]);
             assert_eq!(basis(&outcome), want, "{case}");
             assert_eq!(chain.reconstructed, chain.euclid, "{case}: {chain:?}");
             assert!(chain.combined.len() <= most + 2, "{case}: {chain:?}");
-            if params.cofactors {
+            if params.options.cofactors {
                 assert_accepted(&case, &text, &outcome, &Order::Grevlex);
             }
         }
@@ -397,20 +397,64 @@ fn a_chain_that_grows_at_each_coefficient() {
         if built(&params).is_err() {
             continue;
         }
-        let cofactors = params.cofactors;
+        let cofactors = params.options.cofactors;
         let case = format!("f = 1, cofactors {cofactors}");
         let (outcome, chain, _) = both_reports(&case, &text, &params, &forced);
         assert_eq!(basis(&outcome), want, "{case}");
         assert_eq!(chain.combined, ws, "{case}: {chain:?}");
-        if params.cofactors {
+        if params.options.cofactors {
             assert_accepted(&case, &text, &outcome, &Order::Grevlex);
+        }
+    }
+}
+
+/// q-reconstruct-time.9, .10: c = 3 + w₀·w₁ is 3 at w₀ and w₁, so the attempt at w₁ keeps the
+/// rational 3 for it, and a coefficient of about 400 bits holds the element open: the basis's
+/// second, or with cofactors that of y + c·x from K·y + K·c·x, whose cofactor is 1/K. Where that
+/// one reconstructs, a later prime refutes the 3, the element is cleared, and c is kept as itself:
+/// the basis, no verification failed, and with cofactors the checker accepts.
+#[test]
+fn a_rational_that_a_later_prime_refutes() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x3fa1);
+    let ws = wide(2, 53_000);
+    let c = BigUint::from(ws[0]) * ws[1] + 3u32;
+    let big = of_bits(&mut rng, 400);
+    let forced = [L1, ws[0], ws[1]];
+    let cases = [
+        (
+            "a term",
+            format!("y,x1,x2\n0\ny+{c}*x1+{big}*x2\n"),
+            format!("[y+{c}*x1+{big}*x2]:\n"),
+            lift_params(24),
+        ),
+        (
+            "a cofactor",
+            format!("y,x\n0\n{big}*y+{product}*x\n", product = &big * &c),
+            format!("[y+{c}*x]:\n"),
+            with_cofactors(24),
+        ),
+    ];
+    for (case, text, want, params) in cases {
+        if built(&params).is_err() {
+            continue;
+        }
+        let (outcome, chain, wang) = both_reports(case, &text, &params, &forced);
+        assert_eq!(basis(&outcome), want, "{case}");
+        for report in [&chain, &wang] {
+            assert!(
+                report.verified.iter().all(|&(_, ok)| ok),
+                "{case}: {report:?}"
+            );
+        }
+        if params.options.cofactors {
+            assert_accepted(case, &text, &outcome, &Order::Grevlex);
         }
     }
 }
 
 /// `p` with a deadline of 20 s.
 fn within_20_s(mut p: Params) -> Params {
-    p.deadline = Some(Duration::from_secs(20));
+    p.options.deadline = Some(Duration::from_secs(20));
     p
 }
 
@@ -443,12 +487,12 @@ fn a_digit_below_the_top() {
                 if built(&params).is_err() {
                     continue;
                 }
-                let cofactors = params.cofactors;
+                let cofactors = params.options.cofactors;
                 let case = format!("{case}, {sign}, cofactors {cofactors}");
                 let (outcome, chain, _) = both_reports(&case, &text, &params, &forced);
                 assert_eq!(basis(&outcome), want, "{case}");
                 assert_eq!(chain.combined, ws, "{case}: {chain:?}");
-                if params.cofactors {
+                if params.options.cofactors {
                     assert_accepted(&case, &text, &outcome, &Order::Grevlex);
                 }
             }

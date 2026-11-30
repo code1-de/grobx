@@ -7,10 +7,10 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use grobx::{Cancel, CheckerMode, Outcome, Params, ReportSink, Stop};
+use grobx::{Cancel, CheckerMode, Error, Outcome, Params, ReportSink, Stop};
 
-use crate::checker_stop_latency::{LATENCY, cheap, checked, long};
-use crate::common::{EDGE_GENERATORS, P, run};
+use crate::checker_stop_latency::{LATENCY, checked, long};
+use crate::common::{EDGE_GENERATORS, P, bounded, run_certified};
 
 /// What the call report's line of the cofactor text holds: the call's
 /// last line before its check, over GF(p) and over ℚ.
@@ -56,9 +56,9 @@ fn raising(mode: CheckerMode, seed: u64) -> (Params, Raised) {
     let cancel = Cancel::new();
     let raised = Arc::new(Mutex::new(None));
     let mut p = checked(mode, seed);
-    p.cancel = Some(cancel.clone());
-    p.report = true;
-    p.report_sink = Some(ReportSink::new(RaiseAtCheck {
+    p.options.cancel = Some(cancel.clone());
+    p.options.report = true;
+    p.options.report_sink = Some(ReportSink::new(RaiseAtCheck {
         cancel,
         raised: Arc::clone(&raised),
         line: Vec::new(),
@@ -66,14 +66,19 @@ fn raising(mode: CheckerMode, seed: u64) -> (Params, Raised) {
     (p, raised)
 }
 
-/// Asserts that `outcome` is a stop by the cancel with no part of a
-/// result: no basis, no cofactors, and no verdict.
-fn assert_cancelled(case: &str, outcome: &Outcome) {
-    assert_eq!(outcome.stopped, Some(Stop::Cancel), "{case}");
-    assert_eq!(outcome.basis, None, "{case}");
-    assert_eq!(outcome.cofactors, None, "{case}");
-    assert_eq!(outcome.certified, None, "{case}");
-    assert_eq!(outcome.flaw, None, "{case}");
+/// Asserts that `got` is a stop by the cancel with no part of a result:
+/// `Error::Stopped`, which carries no basis, no cofactors, and no verdict.
+fn assert_cancelled(case: &str, got: &Result<Outcome, Error>) {
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Cancel,
+                ..
+            })
+        ),
+        "{case}: {got:?}"
+    );
 }
 
 // cancel-check-race.3 design-checked -- the test asserts the stop by the cancel and no part of a result, with no branch that accepts a returned basis, which only a check that reads no flag returns here (log 0114-1)
@@ -87,13 +92,13 @@ fn a_cancel_raised_before_the_check_stops_it() {
     for (name, text, mode) in long() {
         let case = format!("{name}, {mode:?}");
         let (p, raised) = raising(mode, 1);
-        let outcome = grobx::groebner(&text, &p).expect("the call runs");
+        let got = grobx::groebner(&text, &p);
         let ended = Instant::now();
         let raised = raised
             .lock()
             .unwrap()
             .expect("the call wrote its cofactor text");
-        assert_cancelled(&case, &outcome);
+        assert_cancelled(&case, &got);
         let late = ended.saturating_duration_since(raised);
         assert!(late < LATENCY, "{case}: returned {late:?} after the raise");
     }
@@ -101,7 +106,7 @@ fn a_cancel_raised_before_the_check_stops_it() {
 
 // cancel-check-race.5 design-checked -- on the edge cases either the stop or the whole result is accepted, not the outcome each mode gave in the prototype, which counts the check's polls (log 0114-1)
 /// Test 2: on the edge cases over GF(65521) and ℚ, in the exact mode and
-/// at 100 points, a cancel raised as the call writes its cofactor text
+/// at an error bound, a cancel raised as the call writes its cofactor text
 /// either stops the call with `Cancel` and no part of a result, or leaves
 /// the basis and the cofactors of the call without it, certified, where
 /// the check ended before a full check of the budget. Where the writer
@@ -111,26 +116,18 @@ fn the_edge_cases_stop_or_return_whole() {
     for p in [P, 0] {
         for (name, generators) in EDGE_GENERATORS {
             let text = format!("x,y,z\n{p}\n{generators}\n");
-            for mode in [CheckerMode::Exact, cheap(100)] {
+            for mode in [CheckerMode::Exact, bounded()] {
                 let case = format!("{name} over {p}, {mode:?}");
-                let free = run(&text, &checked(mode, 1));
-                assert_eq!(
-                    free.certified,
-                    Some(true),
-                    "{case}: {flaw:?}",
-                    flaw = free.flaw
-                );
+                let free = run_certified(&text, &checked(mode, 1));
                 let (params, raised) = raising(mode, 1);
-                let outcome = grobx::groebner(&text, &params).expect("the call runs");
+                let got = grobx::groebner(&text, &params);
                 let raised = raised.lock().unwrap().is_some();
-                if raised && outcome.stopped.is_some() {
-                    assert_cancelled(&case, &outcome);
+                if raised && got.is_err() {
+                    assert_cancelled(&case, &got);
                 } else {
-                    assert_eq!(outcome.stopped, None, "{case}");
+                    let outcome = got.unwrap_or_else(|e| panic!("{case}: {e:?}"));
                     assert_eq!(outcome.basis, free.basis, "{case}");
                     assert_eq!(outcome.cofactors, free.cofactors, "{case}");
-                    assert_eq!(outcome.certified, Some(true), "{case}");
-                    assert_eq!(outcome.flaw, None, "{case}");
                 }
             }
         }

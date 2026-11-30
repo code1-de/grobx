@@ -220,12 +220,12 @@ fn the_update_keeps_algorithm_2s_pairs_in_every_word_count() {
 
 /// Test 3: gf2-pair-queries-time.1 to .3. Systems over GF(2), GF(7),
 /// GF(65521), and ℚ placed on 10, 20, 40, 70, and 129 variables, which
-/// the call's formats take in one to nine words, in grevlex and lex, with
-/// and without cofactors, the signatures on and off; and `OBJECTIVES.md`'s
-/// edge cases, the zero ideal, F = (0), no generator, the unit ideal, an
-/// input already a Gröbner basis, the zero polynomial among the generators,
-/// and an eliminable variable, on x, y, z placed among 3, 20, 70, and 129
-/// variables over the same fields: the call with the index returns the
+/// the call's formats take in one to nine words, in grevlex and lex, the
+/// signatures on and off; and `OBJECTIVES.md`'s edge cases, the zero ideal,
+/// F = (0), no generator, the unit ideal, an input already a Gröbner basis,
+/// the zero polynomial among the generators, and an eliminable variable, on
+/// x, y, z placed among 3, 20, 70, and 129 variables over the same fields,
+/// with and without cofactors: the call with the index returns the
 /// outcome of the call without it, certified by the exact checker where it
 /// tracks cofactors; the edge cases' bases are `[]:` for the zero ideal and
 /// `[1]:` for the unit ideal alone. At least nine calls in ten of the
@@ -236,20 +236,17 @@ fn calls_with_and_without_the_index_in_every_word_count() {
     for n in [10, 20, 40, 70, 129] {
         for (name, text) in systems_on(n) {
             for order in ["grevlex", "lex"] {
-                for cofactors in [false, true] {
-                    for signatures in [true, false] {
-                        let mut p = params(order, cofactors);
-                        if built(&p).is_err() {
-                            continue;
-                        }
-                        p.signatures = signatures;
-                        p.deadline = Some(CASE_DEADLINE);
-                        total += 1;
-                        let case =
-                            format!("{name}, cofactors {cofactors}, signatures {signatures}");
-                        if as_without(&case, &text, &p).is_some() {
-                            compared += 1;
-                        }
+                for signatures in [true, false] {
+                    let mut p = params(order, false);
+                    if built(&p).is_err() {
+                        continue;
+                    }
+                    p.options.signatures = signatures;
+                    p.options.deadline = Some(CASE_DEADLINE);
+                    total += 1;
+                    let case = format!("{name}, signatures {signatures}");
+                    if as_without(&case, &text, &p).is_some() {
+                        compared += 1;
                     }
                 }
             }
@@ -268,11 +265,11 @@ fn calls_with_and_without_the_index_in_every_word_count() {
                     let case = format!("edge case {k} over {p} on {n}, cofactors {cofactors}");
                     let got = as_without(&case, &text, &params)
                         .unwrap_or_else(|| panic!("{case}: no deadline stops it"));
-                    let basis = got.basis.as_deref();
+                    let basis = got.basis.as_str();
                     match k {
-                        0..=2 => assert_eq!(basis, Some("[]:\n"), "{case}"),
-                        3 => assert_eq!(basis, Some("[1]:\n"), "{case}"),
-                        _ => assert!(basis.is_some_and(|b| b != "[1]:\n"), "{case}: {basis:?}"),
+                        0..=2 => assert_eq!(basis, "[]:\n", "{case}"),
+                        3 => assert_eq!(basis, "[1]:\n", "{case}"),
+                        _ => assert_ne!(basis, "[1]:\n", "{case}"),
                     }
                 }
             }

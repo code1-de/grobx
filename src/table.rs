@@ -6,10 +6,14 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hint::select_unpredictable;
+use std::marker::PhantomData;
+use std::ops::Range;
+use std::sync::atomic::{self, AtomicU64};
 
 use rand_core::Rng;
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, PROBE, Site};
 use crate::columns::Columns;
 use crate::id::{Column, MonoId};
@@ -63,13 +67,56 @@ const FILL: usize = 1 << 22;
 /// and its products are looked up per term by the support check.
 pub(crate) const COPIED_WORDS: usize = 8;
 
-// `Table::row_products_as` matches each word count from 1 to `COPIED_WORDS`
-// to its copy of `row_products_in`, so a change of the constant changes the
-// match.
+// `by_words!` holds an arm for each word count from 1 to `COPIED_WORDS`, so
+// a change of the constant changes the macro.
 const _: () = assert!(
     COPIED_WORDS == 8,
-    "row_products_as holds a copy for each word count from 1 to COPIED_WORDS"
+    "by_words! holds an arm for each word count from 1 to COPIED_WORDS"
 );
+
+/// `$copy` with the constant `$w` bound to the word count `$words` where
+/// it lies in 1 to `COPIED_WORDS`, else `$rest`: a row's products and its
+/// lookups that store nothing each run the copy for their format's words.
+macro_rules! by_words {
+    ($words:expr, $w:ident => $copy:expr, _ => $rest:expr) => {
+        match $words {
+            1 => {
+                const $w: usize = 1;
+                $copy
+            }
+            2 => {
+                const $w: usize = 2;
+                $copy
+            }
+            3 => {
+                const $w: usize = 3;
+                $copy
+            }
+            4 => {
+                const $w: usize = 4;
+                $copy
+            }
+            // wide-format-products-time.1 tuned-checked -- a copy for every word count from one to eight, not one to four with the lookup per term past four (log 0132-1, 0132-2)
+            5 => {
+                const $w: usize = 5;
+                $copy
+            }
+            6 => {
+                const $w: usize = 6;
+                $copy
+            }
+            7 => {
+                const $w: usize = 7;
+                $copy
+            }
+            8 => {
+                const $w: usize = 8;
+                $copy
+            }
+            _ => $rest,
+        }
+    };
+}
 
 // call-stop-latency.6 design-checked -- the table's limit gains Stop, and every insertion returns the limit, so that a growth that stops returns at once, not Halt returned by the table nor a stop the table keeps for its caller's next check (not measured)
 /// Why the table names no monomial for a product or for exponents.
@@ -80,9 +127,12 @@ pub(crate) enum Limit {
     Overflow,
     /// The table holds as many monomials as a u32 id numbers.
     Size,
-    /// A bound stopped the call while the insertion grew the table, which
-    /// then holds the monomial, its slot array part placed: its lookups
-    /// may miss what it holds, and the stopped call drops it.
+    /// A bound stopped the call: where `blocks::room` refused the
+    /// insertion's growth, the table as it was; where it stopped the
+    /// growth of the slot array after the insertion, the table then holds
+    /// the monomial, its slot array part placed: its lookups
+    /// may miss what it holds, and the stopped call drops it. Stores that
+    /// stop leave the table as it was (`Table::stores`).
     Stop(Stop),
 }
 
@@ -102,6 +152,66 @@ impl From<Stop> for Limit {
     fn from(stop: Stop) -> Limit {
         Limit::Stop(stop)
     }
+}
+
+/// What a lookup that stores nothing finds for a monomial: its id where the
+/// table holds it, else the hash and the degree the table would store it
+/// under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    Found(MonoId),
+    Absent { hash: u64, degree: u32 },
+}
+
+// symbolic-threads.10 design-checked -- a row whose multiplier the table lacks forms its products from the multiplier's words, degree, and hash, u's less the lead's, not the batch ended at such a row and the row and the rest built on one thread (log 0186-1)
+/// A row's multiplier as its lookups read it: its words, its degree, and
+/// its hash. Read from the table (`Table::factor`), or formed where the
+/// table lacks it (`Table::form_quotient_into`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Factor<'a, W> {
+    pub(crate) words: &'a [W],
+    pub(crate) degree: u32,
+    pub(crate) hash: u64,
+}
+
+// symbolic-threads.28 design-checked -- a multiplier the table holds is read at its offset in the table's words, so that a lookup's check reads the three monomials from one array, not from a slice of its own, under which `mul_unchecked` spilled to the stack at every word of its check and executed more instructions a call (log 0186-2)
+/// A multiplier's words as `Table::find_product` reads them: at an offset
+/// of the table's words, where the table holds it, or in words of its own.
+#[derive(Clone, Copy)]
+enum FactorWords<'a, W> {
+    At(usize),
+    Own(&'a [W]),
+}
+
+impl<'a, W> FactorWords<'a, W> {
+    /// The w words, from the table's words `words` where they lie there.
+    ///
+    /// # Safety
+    ///
+    /// An offset starts w words of `words`.
+    #[inline(always)]
+    unsafe fn of<'w>(self, words: &'w [W], w: usize) -> &'w [W]
+    where
+        'a: 'w,
+    {
+        match self {
+            // SAFETY: the caller's guarantee.
+            FactorWords::At(start) => unsafe { at(words, start, w) },
+            FactorWords::Own(own) => own,
+        }
+    }
+}
+
+/// What a row's lookups that store nothing find, term by term, k the term's
+/// index in the row (`Table::row_lookups`, `Table::kept_lookups`).
+pub(crate) trait LookupSink {
+    /// Term k's monomial bears the round: its local column.
+    fn held(&mut self, k: usize, column: MonoId);
+    /// Term k's monomial is in the table under `id`, of hash `hash`, and
+    /// new to the round.
+    fn pending(&mut self, k: usize, id: MonoId, hash: u64);
+    /// Term k's monomial is not in the table; its hash.
+    fn missed(&mut self, k: usize, hash: u64);
 }
 
 // f4-gfp.14 cited-checked: monagan-2015 §2.1 -- once created, a monomial persists over the whole computation; garbage collecting them did not improve the timings; the idea attributed to Magma [16], a private communication
@@ -163,7 +273,7 @@ impl<M: Format> Table<M> {
             seen: Vec::new(),
             round: 0,
             slots: vec![EMPTY_SLOT; SLOTS],
-            shift: 64 - SLOTS.trailing_zeros(),
+            shift: shift_of(SLOTS),
             scratch: vec![M::Word::default(); format.words()],
             divided: vec![M::Word::default(); format.words()],
         }
@@ -181,7 +291,7 @@ impl<M: Format> Table<M> {
     /// Whether the table keeps its monomials' supports: where its format has
     /// more than `COPIED_WORDS` words.
     fn supports(&self) -> bool {
-        self.format.words() > COPIED_WORDS
+        keeps_supports(&self.format)
     }
 
     // table-read-time.1 design-checked -- the table's read accessors, and the writes of a column and a stamp, index their arrays with no bounds check outside the test profile, an id the table interned as their guarantee, not a bounds check per read (log 0045-1)
@@ -282,14 +392,15 @@ impl<M: Format> Table<M> {
     }
 
     /// Enters `id` into the matrix of round `round`, with `fresh` and
-    /// `previous` (`enter_seen`): its local column.
+    /// `previous` (`enter_seen`): its local column, or a stop where
+    /// `blocks::room` refuses their growth.
     pub(crate) fn enter(
         &mut self,
         id: MonoId,
         round: u32,
         fresh: &mut Vec<MonoId>,
         previous: &mut Vec<MonoId>,
-    ) -> MonoId {
+    ) -> Result<MonoId, Stop> {
         // SAFETY: an id of the table lies below len(), the length of
         // `seen`.
         let seen = unsafe { entry_mut(&mut self.seen, id, "record") };
@@ -417,73 +528,119 @@ impl<M: Format> Table<M> {
             "ids {a} and {b} past the table's {len} monomials",
             len = self.len()
         );
-        let (a, b) = (a.index(), b.index());
-        // SAFETY: a and b lie below len(), the length of `degree` and of
-        // `hash`, by the caller's guarantee.
-        let (da, db, ha, hb) = unsafe {
+        let w = self.format.words();
+        let (sa, sb) = (a.index() * w, b.index() * w);
+        // SAFETY: a lies below len(), the length of `degree` and of `hash`,
+        // by the caller's guarantee.
+        let (da, ha) = unsafe {
             (
-                *self.degree.get_unchecked(a),
-                *self.degree.get_unchecked(b),
-                *self.hash.get_unchecked(a),
-                *self.hash.get_unchecked(b),
+                *self.degree.get_unchecked(a.index()),
+                *self.hash.get_unchecked(a.index()),
             )
         };
-        let degree = da + db;
-        if degree > M::MAX_DEGREE {
-            return Err(Limit::Overflow);
-        }
-        let hash = ha.wrapping_add(hb);
-        let w = self.format.words();
-        let (sa, sb) = (a * w, b * w);
-        // wide-format-products-time.10 design-checked -- the check is chosen per table by its format's words, not per lookup by the joint support's bits against the word count, which the baseline x86-64 build counts without `popcnt` (log 0132-1, 0132-2)
-        let found = if self.supports() {
-            debug_assert_eq!(self.support.len(), self.len(), "a support per monomial");
-            // SAFETY: a and b lie below len(), the length of `support` in a
-            // table that keeps supports, by the caller's guarantee.
-            let joint = unsafe { *self.support.get_unchecked(a) | *self.support.get_unchecked(b) };
-            self.find(hash, |words, c| {
-                // SAFETY: a and b lie below len() by the caller's guarantee,
-                // and c is an id from a slot, below len() (`find`).
-                unsafe { self.is_product_on(words, (sa, sb), c, joint, degree) }
-            })
-        } else {
-            self.find(hash, |words, c| {
-                // SAFETY: a and b lie below len() by the caller's guarantee,
-                // and c is an id from a slot, below len() (`find`).
-                let (a, b, c) = unsafe {
-                    (
-                        at(words, sa, w),
-                        at(words, sb, w),
-                        at(words, c.index() * w, w),
-                    )
-                };
-                self.format.is_product(a, b, c)
-            })
-        };
+        // SAFETY: a lies below len(), the length of `support` in a table
+        // that keeps supports, by the caller's guarantee.
+        let support = || unsafe { *self.support.get_unchecked(a.index()) };
+        // SAFETY: b lies below len() by the caller's guarantee, and a's w
+        // words start at sa, below w·len().
+        let (degree, hash, found) =
+            unsafe { self.find_product((da, ha), FactorWords::At(sa), support, b) }?;
         match found {
             Ok(id) => Ok(id),
-            Err(slot) => self.mul_miss(slot, hash, (sa, da), (sb, db), budget),
+            Err(slot) => self.mul_miss(slot, hash, (sa, da), (sb, degree - da), budget),
         }
     }
 
-    // wide-format-products-time.3 invented-checked -- a candidate c for a·b is accepted where its degree is the factors' sum and its words agree with a·b's on the groups the joint support marks, the words outside zero by the degrees, not by `is_product` over every word (log 0132-1, 0132-2)
-    /// Whether c, the monomial of id `c`, is the product of the monomials
-    /// whose words start at the offsets `sa` and `sb` in `words`, whose
-    /// degrees sum to `degree` and whose supports join to `joint`. Outside
-    /// the groups `joint` marks both factors hold zero words. Where c's
-    /// degree is `degree` and its words on those groups are the product's,
-    /// its lanes there sum to `degree`, so its lanes outside sum to 0 and,
-    /// none being negative, are 0: c is the product (`Format`).
+    /// The lookup of t·u, storing nothing, t of degree `dt`, hash `ht`, and
+    /// words `tw`: the product's degree, its hash, and its id where the
+    /// table holds it, else the empty slot where it would stand. Overflow
+    /// where the degree passes the format. In a table that keeps supports a
+    /// candidate is checked by the support check on t's words, t's support
+    /// what `support` gives, which no other table asks (`is_product_on`),
+    /// else by `is_product`. `mul_unchecked` and the lookups per term take
+    /// it.
     ///
     /// # Safety
     ///
-    /// `sa` and `sb` start the words of ids of this table, and c is an id
-    /// of this table, which keeps supports.
+    /// u is an id of this table, and `tw` names the format's words: at an
+    /// offset that starts a monomial of the table, or of its own.
+    #[inline(always)]
+    unsafe fn find_product(
+        &self,
+        (dt, ht): (u32, u64),
+        tw: FactorWords<'_, M::Word>,
+        support: impl FnOnce() -> u64,
+        u: MonoId,
+    ) -> Result<(u32, u64, Result<MonoId, usize>), Overflow> {
+        let w = self.format.words();
+        debug_assert!(
+            u.index() < self.len(),
+            "id {u} past the table's {len} monomials",
+            len = self.len()
+        );
+        let ui = u.index();
+        // SAFETY: u lies below len(), the length of `degree` and of `hash`,
+        // by the caller's guarantee.
+        let (du, hu) = unsafe { (*self.degree.get_unchecked(ui), *self.hash.get_unchecked(ui)) };
+        let degree = dt + du;
+        if degree > M::MAX_DEGREE {
+            return Err(Overflow);
+        }
+        let hash = ht.wrapping_add(hu);
+        let su = ui * w;
+        // wide-format-products-time.10 design-checked -- the check is chosen per table by its format's words, not per lookup by the joint support's bits against the word count, which the baseline x86-64 build counts without `popcnt` (log 0132-1, 0132-2)
+        let found = if self.supports() {
+            debug_assert_eq!(self.support.len(), self.len(), "a support per monomial");
+            // SAFETY: u lies below len(), the length of `support` in a table
+            // that keeps supports, by the caller's guarantee.
+            let joint = support() | unsafe { *self.support.get_unchecked(ui) };
+            self.find(hash, |words, c| {
+                // SAFETY: u lies below len() by the caller's guarantee, so
+                // its w words below w·len(), an offset of `tw` starts a
+                // monomial's w words, and c is an id from a slot, below len()
+                // (`find`).
+                unsafe {
+                    let (t, u) = (tw.of(words, w), at(words, su, w));
+                    self.is_product_on(t, u, words, c, joint, degree)
+                }
+            })
+        } else {
+            self.find(hash, |words, c| {
+                // SAFETY: u lies below len() by the caller's guarantee, an
+                // offset of `tw` starts a monomial's w words, and c is an id
+                // from a slot, below len() (`find`).
+                let (t, u, c) = unsafe {
+                    (
+                        tw.of(words, w),
+                        at(words, su, w),
+                        at(words, c.index() * w, w),
+                    )
+                };
+                self.format.is_product(t, u, c)
+            })
+        };
+        Ok((degree, hash, found))
+    }
+
+    // wide-format-products-time.3 invented-checked -- a candidate c for a·b is accepted where its degree is the factors' sum and its words agree with a·b's on the groups the joint support marks, the words outside zero by the degrees, not by `is_product` over every word (log 0132-1, 0132-2)
+    /// Whether c, the monomial of id `c` whose words lie in `words`, is the
+    /// product of the monomials of words `tw` and `uw`, whose degrees sum to
+    /// `degree` and whose supports join to `joint`. Outside the groups
+    /// `joint` marks both factors hold zero words. Where c's degree is
+    /// `degree` and its words on those groups are the product's, its lanes
+    /// there sum to `degree`, so its lanes outside sum to 0 and, none being
+    /// negative, are 0: c is the product (`Format`).
+    ///
+    /// # Safety
+    ///
+    /// `tw` and `uw` hold the format's words, `words` is the table's words,
+    /// and c is an id of this table, which keeps supports.
     #[inline(always)]
     unsafe fn is_product_on(
         &self,
+        tw: &[M::Word],
+        uw: &[M::Word],
         words: &[M::Word],
-        (sa, sb): (usize, usize),
         c: MonoId,
         joint: u64,
         degree: u32,
@@ -491,16 +648,15 @@ impl<M: Format> Table<M> {
         let (w, group) = (self.format.words(), self.group);
         let sc = c.index() * w;
         debug_assert!(
-            self.supports() && sa.max(sb).max(sc) + w <= words.len(),
-            "words {sa}, {sb}, and {sc} of {w} in a table of {len} words",
+            self.supports() && tw.len() == w && uw.len() == w && sc + w <= words.len(),
+            "factors of {la} and {lb} words and words {sc} of {w} in a table of {len} words",
+            la = tw.len(),
+            lb = uw.len(),
             len = words.len()
         );
-        // SAFETY: sa, sb, and sc start the w words of ids of this table, by
-        // the caller's guarantee.
-        let full = || unsafe {
-            self.format
-                .is_product(at(words, sa, w), at(words, sb, w), at(words, sc, w))
-        };
+        // SAFETY: sc starts the w words of an id of this table, by the
+        // caller's guarantee.
+        let full = || unsafe { self.format.is_product(tw, uw, at(words, sc, w)) };
         // SAFETY: c lies below len(), the length of `degree`, by the
         // caller's guarantee.
         if unsafe { *entry(&self.degree, c, "degree") } != degree {
@@ -512,12 +668,12 @@ impl<M: Format> Table<M> {
             let k = groups.trailing_zeros() as usize;
             groups &= groups - 1;
             for i in k * group..((k + 1) * group).min(w) {
-                // SAFETY: a group of a support lies below the w words, and
-                // sa, sb, and sc start the w words of ids of this table.
+                // SAFETY: a group of a support lies below the w words, which
+                // `tw` and `uw` hold and sc starts in `words`.
                 let (of_a, of_b, of_c) = unsafe {
                     (
-                        *words.get_unchecked(sa + i),
-                        *words.get_unchecked(sb + i),
+                        *tw.get_unchecked(i),
+                        *uw.get_unchecked(i),
                         *words.get_unchecked(sc + i),
                     )
                 };
@@ -564,7 +720,10 @@ impl<M: Format> Table<M> {
     /// round's local columns below 2^16, which the test profile asserts at
     /// each entry (`Column::of`). The limit where a product reaches one:
     /// `cols`, `fresh`, and `previous` then hold what the products before
-    /// it gave, and the table stores nothing for it. The ids are those
+    /// it gave, and the table stores nothing for it, save as `Limit::Stop`
+    /// says. A stop where a product's entry into the round stops the call:
+    /// `fresh` and `previous` then hold what the products before it gave,
+    /// and `cols` none of the row's. The ids are those
     /// `mul` gives. Where t is the unit monomial, each product is u itself,
     /// entered with no lookup (`unit_row`).
     ///
@@ -620,7 +779,7 @@ impl<M: Format> Table<M> {
         if self.degree(t) == 0 {
             // SAFETY: the caller's guarantee, and `I` is the width of
             // `cols`.
-            unsafe { self.unit_row::<I>(monomials, round, cols, fresh, previous) };
+            unsafe { self.unit_row::<I>(monomials, round, cols, fresh, previous)? };
             return Ok(());
         }
         // SAFETY: the caller's guarantee.
@@ -655,35 +814,11 @@ impl<M: Format> Table<M> {
         // SAFETY: the caller's guarantee, and each copy runs on the format
         // of its word count.
         unsafe {
-            match self.format.words() {
-                1 => {
-                    self.row_products_in::<1, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                2 => {
-                    self.row_products_in::<2, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                3 => {
-                    self.row_products_in::<3, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                4 => {
-                    self.row_products_in::<4, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                // wide-format-products-time.1 tuned-checked -- a copy for every word count from one to eight, not one to four with the lookup per term past four (log 0132-1, 0132-2)
-                5 => {
-                    self.row_products_in::<5, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                6 => {
-                    self.row_products_in::<6, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                7 => {
-                    self.row_products_in::<7, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                8 => {
-                    self.row_products_in::<8, I>(t, monomials, round, cols, fresh, previous, budget)
-                }
-                _ => self
-                    .row_products_per_term::<I>(t, monomials, round, cols, fresh, previous, budget),
-            }
+            by_words!(
+                self.format.words(),
+                W => self.row_products_in::<W, I>(t, monomials, round, cols, fresh, previous, budget),
+                _ => self.row_products_per_term::<I>(t, monomials, round, cols, fresh, previous, budget)
+            )
         }
     }
 
@@ -702,12 +837,12 @@ impl<M: Format> Table<M> {
         cols: &mut Columns,
         fresh: &mut Vec<MonoId>,
         previous: &mut Vec<MonoId>,
-    ) {
-        cols.reserve(monomials.len());
+    ) -> Result<(), Stop> {
+        cols.reserve(monomials.len())?;
         let out = cols.as_mut_ptr::<I>();
         let mut len = cols.len();
         for &u in monomials {
-            let column = self.enter(u, round, fresh, previous);
+            let column = self.enter(u, round, fresh, previous)?;
             // SAFETY: `len` lies below the length before the row plus the
             // row's terms, which `reserve` made room for, and `I` is the
             // vector's width.
@@ -717,6 +852,7 @@ impl<M: Format> Table<M> {
         // SAFETY: the entries before `len` are written, and `len` lies
         // within the capacity reserved.
         unsafe { cols.set_len(len) };
+        Ok(())
     }
 
     // column-index-peak.20 design-checked -- the lookup per term writes its row through the column vector's writer, the row reserved once, not a push per term at the vector's width, which would be a second writer of the entries beside the copies' (not measured)
@@ -739,7 +875,7 @@ impl<M: Format> Table<M> {
         previous: &mut Vec<MonoId>,
         budget: &mut Budget,
     ) -> Result<(), Limit> {
-        cols.reserve(monomials.len());
+        cols.reserve(monomials.len())?;
         let out = cols.as_mut_ptr::<I>();
         let mut len = cols.len();
         for &u in monomials {
@@ -753,7 +889,7 @@ impl<M: Format> Table<M> {
                     return Err(limit);
                 }
             };
-            let column = self.enter(id, round, fresh, previous);
+            let column = self.enter(id, round, fresh, previous)?;
             // SAFETY: `len` lies below the length before the row plus the
             // row's terms, which `reserve` made room for, and `I` is the
             // vector's width.
@@ -788,6 +924,7 @@ impl<M: Format> Table<M> {
         debug_assert_eq!(self.format.words(), W);
         // matrix-build-time.5 practice-checked: loop-invariant code motion -- the table's arrays are read through pointers taken before the row's first term and taken again after each miss, not each read through the table's vectors by get_unchecked
         let mut a = self.arrays();
+        let mut records = self.seen.as_mut_ptr();
         let t = t.index();
         debug_assert!(
             t < a.len,
@@ -804,49 +941,21 @@ impl<M: Format> Table<M> {
             )
         };
         // matrix-build-time.6 practice-checked: preallocation (reserve capacity) -- the row's columns are reserved once, before its first term, and each entry written without a capacity check, not pushed per term (log 0037-1)
-        cols.reserve(monomials.len());
+        cols.reserve(monomials.len())?;
         let out = cols.as_mut_ptr::<I>();
         let mut len = cols.len();
         for &u in monomials {
             let u = u.index();
-            debug_assert!(
-                u < a.len,
-                "id {u} past the table's {len} monomials",
-                len = a.len
-            );
-            // SAFETY: u lies below len() by the caller's guarantee.
-            let (du, hu) = unsafe { (*a.degree.add(u), *a.hash.add(u)) };
-            if dt + du > M::MAX_DEGREE {
+            // SAFETY: `a` holds the arrays as the table stands, taken before
+            // the row and again after each miss, and u is an id of the table
+            // by the caller's guarantee.
+            let Ok((du, hash, found)) = (unsafe { Self::product_in::<W>(&a, (tw, dt, ht), u) })
+            else {
                 // SAFETY: the ids before `len` are written, and `len` lies
                 // within the capacity reserved.
                 unsafe { cols.set_len(len) };
                 return Err(Limit::Overflow);
-            }
-            let hash = ht.wrapping_add(hu);
-            // matrix-build-time.4 practice-checked: loop-invariant code motion (hoisting) -- the product's words are formed once per term, each the sum of the factors' words, and each candidate's words compared with them, not `is_product` per candidate, which sums the factors' words again; bachmann-1998 §3, Lemma 1 (3) and `MonAdd`, forms a product's words as the word-wise sum and is silent on where a lookup forms the product (log 0037-1)
-            // SAFETY: u lies below len(), so its W words below W·len().
-            let uw = unsafe { words_of::<_, W>(a.words, u) };
-            let product: [M::Word; W] = std::array::from_fn(|k| M::mul_word(tw[k], uw[k]));
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "the shift keeps the slot below the table's size"
-            )]
-            let home = (hash >> a.shift) as usize;
-            let same = |c: MonoId| {
-                debug_assert!(
-                    c.index() < a.len,
-                    "a slot holds id {c} past the table's {len} monomials",
-                    len = a.len
-                );
-                // SAFETY: a slot that is not EMPTY_SLOT holds an id below
-                // len(), whose W words lie below W·len().
-                let words = unsafe { words_of::<_, W>(a.words, c.index()) };
-                words == product
             };
-            // SAFETY: the slot array holds `last + 1` slots, a power of two,
-            // the hash shifted right by `shift` lies below the count, and
-            // every slot holds EMPTY_SLOT or an id below len() under its tag.
-            let found = unsafe { probe(a.slots, a.last, home, tag_of(hash), same) };
             let id = match found {
                 Ok(id) => id,
                 Err(slot) => {
@@ -860,13 +969,14 @@ impl<M: Format> Table<M> {
                     };
                     // The miss may have grown every array.
                     a = self.arrays();
+                    records = self.seen.as_mut_ptr();
                     id
                 }
             };
             // SAFETY: id lies below len(), the records' length, and no other
             // reference to the records is alive.
-            let seen = unsafe { &mut *a.seen.add(id.index()) };
-            let column = enter_seen(seen, id, round, fresh, previous);
+            let seen = unsafe { &mut *records.add(id.index()) };
+            let column = enter_seen(seen, id, round, fresh, previous)?;
             // SAFETY: `len` lies below the length before the row plus the
             // row's terms, which `reserve` made room for, and `I` is the
             // vector's width.
@@ -878,19 +988,235 @@ impl<M: Format> Table<M> {
         Ok(())
     }
 
-    /// Pointers to the arrays `row_products_in` reads, valid until the
-    /// table next stores a monomial.
+    /// The lookup of t·u by the copy for W words, through the arrays `a`,
+    /// t of words `tw`, degree `dt`, and hash `ht`: u's degree, the
+    /// product's hash, and the product's id where the table holds it, else
+    /// the empty slot where it would stand. Overflow where the product
+    /// passes the format's degree. `row_products_in` and `row_lookups_in`
+    /// take it.
+    ///
+    /// # Safety
+    ///
+    /// `a` holds this table's arrays, taken since it last stored a
+    /// monomial, the format has W words, and u is an id of the table.
     #[inline(always)]
-    fn arrays(&mut self) -> Arrays<M::Word> {
+    unsafe fn product_in<const W: usize>(
+        a: &Arrays<M::Word>,
+        (tw, dt, ht): ([M::Word; W], u32, u64),
+        u: usize,
+    ) -> Result<(u32, u64, Result<MonoId, usize>), Overflow> {
+        debug_assert!(
+            u < a.len,
+            "id {u} past the table's {len} monomials",
+            len = a.len
+        );
+        // SAFETY: u lies below len() by the caller's guarantee.
+        let (du, hu) = unsafe { (*a.degree.add(u), *a.hash.add(u)) };
+        if dt + du > M::MAX_DEGREE {
+            return Err(Overflow);
+        }
+        let hash = ht.wrapping_add(hu);
+        // matrix-build-time.4 practice-checked: loop-invariant code motion (hoisting) -- the product's words are formed once per term, each the sum of the factors' words, and each candidate's words compared with them, not `is_product` per candidate, which sums the factors' words again; bachmann-1998 §3, Lemma 1 (3) and `MonAdd`, forms a product's words as the word-wise sum and is silent on where a lookup forms the product (log 0037-1)
+        // SAFETY: u lies below len(), so its W words below W·len().
+        let uw = unsafe { words_of::<_, W>(a.words, u) };
+        let product: [M::Word; W] = std::array::from_fn(|k| M::mul_word(tw[k], uw[k]));
+        let home = home(hash, a.shift);
+        let same = |c: MonoId| {
+            debug_assert!(
+                c.index() < a.len,
+                "a slot holds id {c} past the table's {len} monomials",
+                len = a.len
+            );
+            // SAFETY: a slot that is not EMPTY_SLOT holds an id below
+            // len(), whose W words lie below W·len().
+            let words = unsafe { words_of::<_, W>(a.words, c.index()) };
+            words == product
+        };
+        // SAFETY: the slot array holds `last + 1` slots, a power of two,
+        // the hash shifted right by `shift` lies below the count, and
+        // every slot holds EMPTY_SLOT or an id below len() under its tag.
+        let found = unsafe { probe(a.slots, a.last, home, tag_of(hash), same) };
+        Ok((du, hash, found))
+    }
+
+    /// Pointers to the arrays `row_products_in` and `row_lookups_in` read,
+    /// valid until the table next stores a monomial. Through them the
+    /// records are only read: `row_products_in` reads and writes them
+    /// through a pointer of its own.
+    #[inline(always)]
+    fn arrays(&self) -> Arrays<M::Word> {
         Arrays {
             degree: self.degree.as_ptr(),
             hash: self.hash.as_ptr(),
             words: self.words.as_ptr(),
             slots: self.slots.as_ptr(),
-            seen: self.seen.as_mut_ptr(),
+            seen: self.seen.as_ptr(),
             last: self.slots.len() - 1,
             shift: self.shift,
             len: self.degree.len(),
+        }
+    }
+
+    // symbolic-threads.5 cited-checked: shun-2014 §1, via maier-2018 §2 -- a hash table's operations are separated into phases with synchronization in between, those that proceed concurrently within a phase of one type, as searches mixed with insertions do not commute, which makes the table deterministic and can make it more efficient
+    // symbolic-threads.24 design-checked -- past COPIED_WORDS words a lookup checks each candidate by the support check on the multiplier's words, its support taken from its words once a row, not the product formed per term in a scratch of the sink (the plan's) (not measured)
+    /// The lookups of one row's products, storing nothing: t·u for each u
+    /// of `monomials`, in order, each found as `row_products` finds it, by
+    /// the copy for the format's word count, and past `COPIED_WORDS` words
+    /// by the support check on t's words; where t is the unit monomial,
+    /// each product u itself, as `unit_row` takes it (`kept_lookups`). Per
+    /// term it calls `sink.held` where the product bears the round `round`,
+    /// `sink.pending` where the table holds it and it is new to the round,
+    /// and `sink.missed` where the table lacks it. Overflow where a product
+    /// passes the format's degree: the sink then holds the calls of the
+    /// terms before it. The table is read alone, so that threads may look
+    /// up rows in it at once while none writes it.
+    ///
+    /// # Safety
+    ///
+    /// Every u of `monomials` is an id of this table, and t holds the
+    /// format's words.
+    pub(crate) unsafe fn row_lookups(
+        &self,
+        t: &Factor<'_, M::Word>,
+        monomials: &[MonoId],
+        round: u32,
+        sink: &mut impl LookupSink,
+    ) -> Result<(), Overflow> {
+        debug_assert_eq!(
+            t.words.len(),
+            self.format.words(),
+            "a factor of the format's words"
+        );
+        if t.degree == 0 {
+            self.kept_lookups(monomials.iter().copied(), round, sink);
+            return Ok(());
+        }
+        // SAFETY: the caller's guarantee.
+        unsafe { self.row_lookups_by_lookup(t, monomials, round, sink) }
+    }
+
+    /// `row_lookups` where t is not the unit monomial: each product looked
+    /// up, by the copy for the format's word count.
+    ///
+    /// # Safety
+    ///
+    /// As `row_lookups`.
+    // gf2-build-rest-time.3: a function of its own, as `row_products_by_lookup` is.
+    #[inline(never)]
+    unsafe fn row_lookups_by_lookup(
+        &self,
+        t: &Factor<'_, M::Word>,
+        monomials: &[MonoId],
+        round: u32,
+        sink: &mut impl LookupSink,
+    ) -> Result<(), Overflow> {
+        // SAFETY: the caller's guarantee, and each copy runs on the format
+        // of its word count.
+        unsafe {
+            by_words!(
+                self.format.words(),
+                W => self.row_lookups_in::<W>(t, monomials, round, sink),
+                _ => self.row_lookups_per_term(t, monomials, round, sink)
+            )
+        }
+    }
+
+    /// `row_lookups` for a format of W words.
+    ///
+    /// # Safety
+    ///
+    /// As `row_lookups`, and the format has W words.
+    #[inline(always)]
+    unsafe fn row_lookups_in<const W: usize>(
+        &self,
+        t: &Factor<'_, M::Word>,
+        monomials: &[MonoId],
+        round: u32,
+        sink: &mut impl LookupSink,
+    ) -> Result<(), Overflow> {
+        debug_assert_eq!(self.format.words(), W);
+        let a = self.arrays();
+        let tw: [M::Word; W] = std::array::from_fn(|k| t.words[k]);
+        for (k, &u) in monomials.iter().enumerate() {
+            // SAFETY: `a` holds the arrays as the table stands, which no
+            // lookup changes, and u is an id of the table by the caller's
+            // guarantee.
+            let (_, hash, found) =
+                unsafe { Self::product_in::<W>(&a, (tw, t.degree, t.hash), u.index()) }?;
+            match found {
+                // SAFETY: id lies below len(), the records' length.
+                Ok(id) => found_term(sink, k, id, hash, unsafe { *a.seen.add(id.index()) }, round),
+                Err(_) => sink.missed(k, hash),
+            }
+        }
+        Ok(())
+    }
+
+    /// `row_lookups` by `find_product` per term, its candidates checked
+    /// by the support check on t's words where the table keeps supports.
+    ///
+    /// # Safety
+    ///
+    /// As `row_lookups`.
+    unsafe fn row_lookups_per_term(
+        &self,
+        t: &Factor<'_, M::Word>,
+        monomials: &[MonoId],
+        round: u32,
+        sink: &mut impl LookupSink,
+    ) -> Result<(), Overflow> {
+        let support = if self.supports() {
+            support_of(t.words, self.group)
+        } else {
+            0
+        };
+        for (k, &u) in monomials.iter().enumerate() {
+            // SAFETY: the caller's guarantee.
+            let (_, hash, found) = unsafe {
+                self.find_product((t.degree, t.hash), FactorWords::Own(t.words), || support, u)
+            }?;
+            match found {
+                // SAFETY: id lies below len(), the records' length.
+                Ok(id) => found_term(
+                    sink,
+                    k,
+                    id,
+                    hash,
+                    unsafe { *entry(&self.seen, id, "record") },
+                    round,
+                ),
+                Err(_) => sink.missed(k, hash),
+            }
+        }
+        Ok(())
+    }
+
+    /// The lookups of a row's monomials that the table holds, each id of
+    /// `ids` in order, a row taken from the matrix before among them,
+    /// storing nothing: per term `sink.held` where the monomial bears the
+    /// round `round`, else `sink.pending`.
+    pub(crate) fn kept_lookups(
+        &self,
+        ids: impl Iterator<Item = MonoId>,
+        round: u32,
+        sink: &mut impl LookupSink,
+    ) {
+        for (k, id) in ids.enumerate() {
+            // SAFETY: an id of the table lies below len(), the length of
+            // `seen`.
+            let seen = unsafe { *entry(&self.seen, id, "record") };
+            found_term(sink, k, id, self.hash(id), seen, round);
+        }
+    }
+
+    /// The records of the table's monomials, their stamps and their column
+    /// slots, for threads that each read and write the records of their
+    /// own monomials while the table is borrowed (`SeenCells`).
+    pub(crate) fn seen_cells(&mut self) -> SeenCells<'_> {
+        SeenCells {
+            seen: self.seen.as_mut_ptr(),
+            len: self.seen.len(),
+            records: PhantomData,
         }
     }
 
@@ -901,9 +1227,29 @@ impl<M: Format> Table<M> {
         b: MonoId,
         budget: &mut Budget,
     ) -> Result<MonoId, Limit> {
-        debug_assert!(self.divides(b, a));
-        let degree = self.degree(a) - self.degree(b);
-        let hash = self.hash(a).wrapping_sub(self.hash(b));
+        let (degree, hash, found) = self.quotient(a, b);
+        match found {
+            Ok(id) => Ok(id),
+            Err(slot) => {
+                let w = self.format.words();
+                let (sa, sb) = (a.index() * w, b.index() * w);
+                self.format.div(
+                    &self.words[sa..sa + w],
+                    &self.words[sb..sb + w],
+                    &mut self.scratch,
+                );
+                self.insert(slot, hash, degree, budget)
+            }
+        }
+    }
+
+    /// The search of `div` for a / b, where b divides a: the quotient's
+    /// degree and hash, and its id where the table holds it, else the
+    /// empty slot where it would stand.
+    #[inline]
+    fn quotient(&self, a: MonoId, b: MonoId) -> (u32, u64, Result<MonoId, usize>) {
+        debug_assert!(self.divides(b, a), "{b} divides {a}");
+        let (degree, hash) = self.quotient_key(a, b);
         let w = self.format.words();
         let (sa, sb) = (a.index() * w, b.index() * w);
         // c = a / b exactly where c·b = a.
@@ -912,16 +1258,54 @@ impl<M: Format> Table<M> {
             let (a, b, c) = (&words[sa..sa + w], &words[sb..sb + w], &words[c..c + w]);
             self.format.is_product(c, b, a)
         });
-        match found {
-            Ok(id) => Ok(id),
-            Err(slot) => {
-                self.format.div(
-                    &self.words[sa..sa + w],
-                    &self.words[sb..sb + w],
-                    &mut self.scratch,
-                );
-                self.insert(slot, hash, degree, budget)
-            }
+        (degree, hash, found)
+    }
+
+    /// The degree and the hash of a / b, where b divides a: the differences
+    /// of a's and b's.
+    fn quotient_key(&self, a: MonoId, b: MonoId) -> (u32, u64) {
+        (
+            self.degree(a) - self.degree(b),
+            self.hash(a).wrapping_sub(self.hash(b)),
+        )
+    }
+
+    /// `div`'s search for a / b, where b divides a, storing nothing: its id
+    /// where the table holds it, else the hash and the degree `div` would
+    /// store it under.
+    pub(crate) fn find_quotient(&self, a: MonoId, b: MonoId) -> Lookup {
+        match self.quotient(a, b) {
+            (_, _, Ok(id)) => Lookup::Found(id),
+            (degree, hash, Err(_)) => Lookup::Absent { hash, degree },
+        }
+    }
+
+    /// a / b, where b divides a, formed in `out`, which holds the format's
+    /// words, and stored nowhere: the factor of its words there, with the
+    /// degree and the hash `div` would store it under (symbolic-threads.10).
+    pub(crate) fn form_quotient_into<'o>(
+        &self,
+        a: MonoId,
+        b: MonoId,
+        out: &'o mut [M::Word],
+    ) -> Factor<'o, M::Word> {
+        debug_assert!(self.divides(b, a), "{b} divides {a}");
+        self.format.div(self.monomial(a), self.monomial(b), out);
+        let (degree, hash) = self.quotient_key(a, b);
+        Factor {
+            words: out,
+            degree,
+            hash,
+        }
+    }
+
+    /// The factor of the monomial `id`: its words, its degree, and its
+    /// hash.
+    pub(crate) fn factor(&self, id: MonoId) -> Factor<'_, M::Word> {
+        Factor {
+            words: self.monomial(id),
+            degree: self.degree(id),
+            hash: self.hash(id),
         }
     }
 
@@ -969,13 +1353,15 @@ impl<M: Format> Table<M> {
     }
 
     // table-read-time.9 design-checked -- the formed signature's factors, the reducer search's entries, the known syzygy signatures' ids, and the plain run's divisor search keep their bounds checks, not read unchecked as well (log 0045-1)
-    /// Forms s·lcm(x, y)/x, of the monomials of these ids, in the scratch
-    /// words: its degree, or Overflow where it passes the format.
-    pub(crate) fn form_quotient(
-        &mut self,
+    /// Forms s·lcm(x, y)/x, of the monomials of these ids, in `out`, which
+    /// holds the format's words: its degree, or Overflow where it passes the
+    /// format.
+    pub(crate) fn form_quotient_words(
+        &self,
         s: MonoId,
         x: MonoId,
         y: MonoId,
+        out: &mut [M::Word],
     ) -> Result<u32, Overflow> {
         let w = self.format.words();
         let (ss, sx, sy) = (s.index() * w, x.index() * w, y.index() * w);
@@ -983,31 +1369,16 @@ impl<M: Format> Table<M> {
             &self.words[ss..ss + w],
             &self.words[sx..sx + w],
             &self.words[sy..sy + w],
-            &mut self.scratch,
+            out,
         )
     }
 
-    /// The monomial formed last, in the scratch words. Any other operation
-    /// of the table may overwrite it.
-    pub(crate) fn formed(&self) -> &[M::Word] {
-        &self.scratch
-    }
-
     // bivium-gap.3 design-checked -- the quotient by an input's leading monomial is formed in words of its own, which `divided` reads and only this writes, not interned nor formed in the scratch words, which hold the formed signature it is taken of (log 0163-1, 0163-2)
-    /// Forms m/d in the quotient's words, `divided`: m the monomial of that
-    /// id, or the monomial formed last (`formed`) where it is None, and d a
-    /// divisor of it.
-    pub(crate) fn form_divided(&mut self, m: Option<MonoId>, d: MonoId) {
+    /// Forms m/d in the quotient's words, `divided`, d a divisor of m.
+    pub(crate) fn form_divided(&mut self, m: MonoId, d: MonoId) {
         let w = self.format.words();
-        let sd = d.index() * w;
-        let by = &self.words[sd..sd + w];
-        let of = match m {
-            Some(m) => {
-                let sm = m.index() * w;
-                &self.words[sm..sm + w]
-            }
-            None => &self.scratch[..],
-        };
+        let (sm, sd) = (m.index() * w, d.index() * w);
+        let (of, by) = (&self.words[sm..sm + w], &self.words[sd..sd + w]);
         debug_assert!(
             self.format.divides(by, of),
             "the divisor divides the monomial"
@@ -1018,15 +1389,6 @@ impl<M: Format> Table<M> {
     /// The quotient `form_divided` formed last.
     pub(crate) fn divided(&self) -> &[M::Word] {
         &self.divided
-    }
-
-    /// The id of the monomial formed last, of degree `degree`, interned.
-    pub(crate) fn intern_formed(
-        &mut self,
-        degree: u32,
-        budget: &mut Budget,
-    ) -> Result<MonoId, Limit> {
-        self.intern_scratch(degree, budget)
     }
 
     // f4-gfp.17 cited-checked: roune-2012 §4.2 -- the divmasks eliminate around 98% of all divisibility checks when using the monomial list; berthomieu-2021 §4.1 (2) -- a 32-bit divisor mask
@@ -1077,8 +1439,13 @@ impl<M: Format> Table<M> {
     // bivium-signature-gap.3 design-checked -- the hash of the scratch words sums the multipliers times the exponents of the variables of the words that hold one, each word's lanes by `Format::each_variable`, not every variable's exponent read through `Format::exponent`, which finds its word and lane again (log 0183-1)
     /// The hash of the exponents in `scratch`, as `sum_hash` sums it.
     fn scratch_hash(&self) -> u64 {
+        self.words_hash(&self.scratch)
+    }
+
+    /// The hash of the monomial of these words, as `sum_hash` sums it.
+    fn words_hash(&self, words: &[M::Word]) -> u64 {
         let mut hash = 0u64;
-        for (j, &word) in self.scratch.iter().enumerate() {
+        for (j, &word) in words.iter().enumerate() {
             if word == M::Word::default() {
                 continue;
             }
@@ -1104,15 +1471,30 @@ impl<M: Format> Table<M> {
         hash: u64,
         budget: &mut Budget,
     ) -> Result<MonoId, Limit> {
-        let w = self.format.words();
-        let found = self.find(hash, |words, c| {
-            let c = c.index() * w;
-            words[c..c + w] == self.scratch[..]
-        });
-        match found {
+        match self.find_by_words(&self.scratch, hash) {
             Ok(id) => Ok(id),
             Err(slot) => self.insert(slot, hash, degree, budget),
         }
+    }
+
+    /// The id of the monomial of these words, which hold the format's,
+    /// where the table holds it, its hash in this table `hash`; it stores
+    /// nothing.
+    pub(crate) fn find_words(&self, words: &[M::Word], hash: u64) -> Option<MonoId> {
+        debug_assert_eq!(hash, self.words_hash(words), "the hash of the words");
+        self.find_by_words(words, hash).ok()
+    }
+
+    /// The id of the monomial of these words and of hash `hash`, or the
+    /// empty slot where it would stand.
+    #[inline(always)]
+    fn find_by_words(&self, words: &[M::Word], hash: u64) -> Result<MonoId, usize> {
+        let w = self.format.words();
+        debug_assert_eq!(words.len(), w, "the format's words");
+        self.find(hash, |all, c| {
+            let c = c.index() * w;
+            all[c..c + w] == *words
+        })
     }
 
     // f4-gfp.16 practice-checked: linear probing -- the table probes linearly in a power-of-two slot array, doubled at half load, not by quadratic probing
@@ -1123,12 +1505,7 @@ impl<M: Format> Table<M> {
     /// are compared before the words.
     #[inline(always)]
     fn find(&self, hash: u64, same: impl Fn(&[M::Word], MonoId) -> bool) -> Result<MonoId, usize> {
-        // f4-gfp.44 practice-checked: multiplicative hashing -- the slot is the hash's top bits, not its low bits
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "the shift keeps the slot below the table's size"
-        )]
-        let home = (hash >> self.shift) as usize;
+        let home = home(hash, self.shift);
         // SAFETY: the slot array holds a power of two of slots (`SLOTS`,
         // `grow`), the hash shifted right by `shift` lies below the count,
         // 2^(64 − shift), and every slot holds EMPTY_SLOT or an id below
@@ -1156,21 +1533,26 @@ impl<M: Format> Table<M> {
         budget: &mut Budget,
     ) -> Result<MonoId, Limit> {
         let id = MonoId::new(self.degree.len())?;
+        let (mask, support) = entries(&self.format, self.group, &self.scratch);
+        blocks::room_for(&self.words, self.scratch.len())?;
+        blocks::room_for(&self.degree, 1)?;
+        blocks::room_for(&self.hash, 1)?;
+        blocks::room_for(&self.mask, 1)?;
+        if support.is_some() {
+            blocks::room_for(&self.support, 1)?;
+        }
+        blocks::room_for(&self.seen, 1)?;
         self.words.extend_from_slice(&self.scratch);
         self.degree.push(degree);
         self.hash.push(hash);
-        self.mask.push(self.format.mask(&self.scratch));
-        // wide-format-products-time.7 design-checked -- the support is computed here from the words stored, the one place a monomial enters the table, not handed in by each caller that formed the monomial (log 0132-2)
-        if self.supports() {
-            self.support.push(support_of(&self.scratch, self.group));
+        self.mask.push(mask);
+        if let Some(support) = support {
+            self.support.push(support);
         }
-        self.seen.push(Seen {
-            stamp: 0,
-            column: MonoId::NONE,
-        });
+        self.seen.push(UNSEEN);
         self.slots[slot] = slot_of(hash, id);
         // threshold-recheck.15 design-checked -- the slot array doubles once its monomials pass half of its slots, not 4 or 6 in 10 of them; neither moved the time or the memory past the margin on the tuning set (`LEARNINGS.md`, _The engine's constants measured again on the tuning set of iterations 0067 on_) (log 0074-2)
-        if LOAD * self.len() > self.slots.len() {
+        if self.len() >= doubles_at(self.slots.len()) {
             self.grow(budget)?;
         }
         Ok(id)
@@ -1179,59 +1561,135 @@ impl<M: Format> Table<M> {
     // call-stop-latency.7 design-checked -- a growth of the table places its ids PLACE, 2^14, at a time and spends PROBE units an id after each chunk, not the ids placed at once (log 0138-1)
     // call-stop-latency.36 design-checked -- a growth appends its new slots and empties the old ones a chunk at a time, a unit a slot spent after each chunk, not the slot array resized and emptied in one step before its placement (not measured)
     // call-stop-latency.37 design-checked -- a stop inside a growth or a compaction leaves no slot and no id past an array's end, the new slots dropped where the stop comes before they are all appended, a compaction's slots emptied before its moves and its degrees moved first, not the table left as the stop found it (not measured)
-    /// Doubles the slot array and places every id again, spent at
-    /// `Site::Place` as it goes: the new slots appended `FILL` at a time,
-    /// then the old ones emptied (`empty`) and every id placed (`place`). A
-    /// stop while the new slots are appended leaves the slot array as it
-    /// was; a stop after leaves it doubled and part placed. Either way each
-    /// slot holds `EMPTY_SLOT` or an id of the table under its tag, at a
-    /// slot count that is a power of two.
+    /// Doubles the slot array and places every id again, chunk by chunk as
+    /// `doubling` gives them, spent at `Site::Place` as it goes: the new
+    /// slots appended, then the old ones emptied and every id placed. A stop
+    /// while the new slots are appended leaves the slot array as it was; a
+    /// stop after leaves it doubled and part placed. Either way each slot
+    /// holds `EMPTY_SLOT` or an id of the table under its tag, at a slot
+    /// count that is a power of two.
     fn grow(&mut self, budget: &mut Budget) -> Result<(), Stop> {
         let old = self.slots.len();
+        blocks::room_exact_for(&self.slots, old)?;
         self.slots.reserve_exact(old);
-        while self.slots.len() < 2 * old {
-            let n = FILL.min(2 * old - self.slots.len());
-            self.slots.resize(self.slots.len() + n, EMPTY_SLOT);
-            if let Err(stop) = budget.spend(n, Site::Place) {
-                self.slots.truncate(old);
-                return Err(stop);
-            }
+        let (appended, placed) = doubling(old, self.len());
+        if let Err(stop) = self.work(appended, Site::Place, budget) {
+            self.slots.truncate(old);
+            return Err(stop);
         }
-        self.shift -= 1;
-        self.empty(old, Site::Place, budget)?;
-        self.place(Site::Place, budget)
+        self.shift = shift_of(self.slots.len());
+        self.work(placed, Site::Place, budget)
     }
 
-    /// Empties the first `len` slots, `FILL` at a time, a unit a slot spent
-    /// at `site` after each chunk.
-    fn empty(&mut self, len: usize, site: Site, budget: &mut Budget) -> Result<(), Stop> {
-        for chunk in self.slots[..len].chunks_mut(FILL) {
-            chunk.fill(EMPTY_SLOT);
-            budget.spend(chunk.len(), site)?;
+    /// Works `chunks` in turn (`work_chunk`), each chunk's units spent at
+    /// `site` after it (`Chunk::units`).
+    fn work(
+        &mut self,
+        chunks: impl Iterator<Item = Chunk>,
+        site: Site,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        for chunk in chunks {
+            let units = chunk.units();
+            self.work_chunk(chunk);
+            budget.spend(units, site)?;
         }
         Ok(())
     }
 
-    /// Places every id by its hash, with its tag, probing linearly from the
-    /// hash's top bits, into a slot array that holds none, `PLACE` ids at a
-    /// time, `PROBE` units an id spent at `site` after each chunk.
-    fn place(&mut self, site: Site, budget: &mut Budget) -> Result<(), Stop> {
-        let last = self.slots.len() - 1;
-        for (k, chunk) in self.hash.chunks(PLACE).enumerate() {
-            for (i, &hash) in chunk.iter().enumerate() {
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "the shift keeps the slot below the table's size"
-                )]
-                let mut slot = (hash >> self.shift) as usize;
-                while self.slots[slot] != EMPTY_SLOT {
-                    slot = (slot + 1) & last;
+    /// Works `chunk` on the slot array: its new slots appended, each
+    /// `EMPTY_SLOT`; its slots emptied; or its ids placed by their hashes,
+    /// with their tags, probing linearly from the home slot, into slots that
+    /// hold none of them.
+    fn work_chunk(&mut self, chunk: Chunk) {
+        match chunk {
+            Chunk::Append(new) => {
+                debug_assert_eq!(new.start, self.slots.len(), "slots appended at the end");
+                self.slots.resize(new.end, EMPTY_SLOT);
+            }
+            Chunk::Empty(slots) => self.slots[slots].fill(EMPTY_SLOT),
+            Chunk::Place(ids) => {
+                let last = self.slots.len() - 1;
+                for (id, &hash) in ids.clone().zip(&self.hash[ids]) {
+                    let mut slot = home(hash, self.shift);
+                    while self.slots[slot] != EMPTY_SLOT {
+                        slot = (slot + 1) & last;
+                    }
+                    self.slots[slot] = slot_of(hash, MonoId::at(id));
                 }
-                self.slots[slot] = slot_of(hash, MonoId::at(k * PLACE + i));
             }
-            budget.spend(chunk.len() * PROBE, site)?;
         }
-        Ok(())
+    }
+
+    // symbolic-eight-threads.5 cited-checked: maier-2018 §5.5 -- for a batch of b insertions into a table of a elements, a + b bounds the new table size, the table is grown to that size first, and the new elements are then inserted in parallel; pearce-2026 §2.2 -- the outer loop preallocates space for new rows and new monomials before the threads that process the rows are spawned
+    // symbolic-eight-threads.6 design-checked -- the stores spend at Site::Place, before they change the table, what the loop's insertions of their monomials spend on the doublings they make, spend by spend, not the units of the one growth the stores make, so that a batch spends the loop's units and a stop leaves the table as the batch found it (not measured)
+    /// Readies the table for `n` new monomials that threads store at once
+    /// (`Stores`), at the ids from `len()` to `len() + n − 1`. It spends at
+    /// `Site::Place`, spend by spend, what the loop's insertions of n
+    /// monomials spend on the doublings of the slot array they make
+    /// (`doublings`, `doubling`), and a stop there returns before the table
+    /// changes. Where a doubling is due, the slot array takes at once the
+    /// count those doublings reach, every slot empty, once `blocks::room`
+    /// grants its bytes, a stop where it does not, and the stores place
+    /// the old ids again (`Stores::place`). Every per-monomial array makes
+    /// room for n more. `Limit::Size` where the last id would reach
+    /// `u32::MAX`, the mark of no monomial.
+    pub(crate) fn stores(&mut self, n: usize, budget: &mut Budget) -> Result<Stores<'_, M>, Limit> {
+        let len = self.len();
+        if n > 0 {
+            MonoId::new(len.checked_add(n - 1).ok_or(Limit::Size)?)?;
+        }
+        let slots = self.slots.len();
+        let mut grown = slots;
+        for (before, at) in doublings(slots, len, n) {
+            let (appended, placed) = doubling(before, at);
+            for chunk in appended.chain(placed) {
+                budget.spend(chunk.units(), Site::Place)?;
+            }
+            grown = 2 * before;
+        }
+        let placing = grown > slots;
+        // hard-memory-ceiling.9 design-checked -- the room for the new slot array and for the per-monomial arrays' growth is asked before the table changes, the slot array whole while the old one stands, so that a stop leaves the table as it was, not the growth past the old array asked after the drop (not measured)
+        if placing {
+            blocks::room(grown.saturating_mul(size_of::<u64>()))?;
+        }
+        let w = self.format.words();
+        blocks::room_for(&self.words, n * w)?;
+        blocks::room_for(&self.degree, n)?;
+        blocks::room_for(&self.hash, n)?;
+        blocks::room_for(&self.mask, n)?;
+        if self.supports() {
+            blocks::room_for(&self.support, n)?;
+        }
+        blocks::room_for(&self.seen, n)?;
+        if placing {
+            // The old slot array is given back before the new one is taken,
+            // so that the two never stand at once.
+            drop(std::mem::take(&mut self.slots));
+            self.slots = vec![EMPTY_SLOT; grown];
+            self.shift = shift_of(grown);
+        }
+        self.words.reserve(n * w);
+        self.degree.reserve(n);
+        self.hash.reserve(n);
+        self.mask.reserve(n);
+        if self.supports() {
+            self.support.reserve(n);
+        }
+        self.seen.reserve(n);
+        Ok(Stores {
+            words: self.words.as_mut_ptr(),
+            degree: self.degree.as_mut_ptr(),
+            hash: self.hash.as_mut_ptr(),
+            mask: self.mask.as_mut_ptr(),
+            support: self.support.as_mut_ptr(),
+            seen: self.seen.as_mut_ptr(),
+            slots: self.slots.as_mut_ptr(),
+            len,
+            n,
+            placing,
+            table: self,
+        })
     }
 
     // dead-monomial-peak.2 practice-checked: sliding compaction -- the kept monomials move down in the table's arrays in the order of their ids, in place, not interned into a fresh table as the carry's (signature-run-losses.5), which stands beside the old one while it fills
@@ -1240,7 +1698,7 @@ impl<M: Format> Table<M> {
     /// Keeps the monomials `live` marks and drops the rest: each kept one
     /// moves down to the id `live.id` names, in the order of the ids, with
     /// its words, degree, hash, mask, support, and record, and every kept id
-    /// is placed again (`place`). The arrays keep their capacity and the slot
+    /// is placed again (`placed`). The arrays keep their capacity and the slot
     /// array its size. The hash multipliers and the round stay, so a kept
     /// monomial keeps its hash, its stamp, and its column slot. The count
     /// kept, or the stop where the budget's check stops the call: the work
@@ -1258,7 +1716,7 @@ impl<M: Format> Table<M> {
         );
         let kept = live.seal();
         budget.spend(live.bits.len(), Site::Compact)?;
-        self.empty(self.slots.len(), Site::Compact, budget)?;
+        self.work(emptied(self.slots.len()), Site::Compact, budget)?;
         keep_marked(&mut self.degree, 1, live, kept, budget)?;
         keep_marked(&mut self.words, self.format.words(), live, kept, budget)?;
         keep_marked(&mut self.hash, 1, live, kept, budget)?;
@@ -1267,7 +1725,7 @@ impl<M: Format> Table<M> {
             keep_marked(&mut self.support, 1, live, kept, budget)?;
         }
         keep_marked(&mut self.seen, 1, live, kept, budget)?;
-        self.place(Site::Compact, budget)?;
+        self.work(placed(self.len()), Site::Compact, budget)?;
         Ok(kept)
     }
 
@@ -1276,6 +1734,266 @@ impl<M: Format> Table<M> {
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
+}
+
+// symbolic-eight-threads.2 design-checked -- the stores' new monomial k takes the id len() + k, k the rank of the monomial among its batch's new monomials by the key of its first candidate, the id the loop on one thread gives it, not ids by owner, each owner a range of ids of its own, so that a batch makes the loop's table id by id, its units, and its path on every thread count (not measured)
+/// A table readied for `n` new monomials that threads store at once
+/// (`Table::stores`), new monomial k at the id `len` + k. Each store writes
+/// its monomial's entries past the per-monomial arrays' lengths, within the
+/// room `stores` made, and claims its slot by a compare and swap (`claim`);
+/// where the slot array grew, the old ids claim theirs so too (`place`).
+/// `seal` gives the arrays their new length. Stores dropped unsealed leave
+/// the table its old monomials alone (`drop`).
+pub(crate) struct Stores<'a, M: Format> {
+    table: &'a mut Table<M>,
+    /// The per-monomial arrays and the slot array, as `stores` readied
+    /// them. The supports are written where the table keeps them.
+    words: *mut M::Word,
+    degree: *mut u32,
+    hash: *mut u64,
+    mask: *mut u32,
+    support: *mut u64,
+    seen: *mut Seen,
+    slots: *mut u64,
+    /// The monomials before the stores.
+    len: usize,
+    /// The new monomials.
+    n: usize,
+    /// Whether the slot array grew, so that the old ids are placed again.
+    placing: bool,
+}
+
+// SAFETY: a store writes its new monomial's entries from one thread alone,
+// at an id past the arrays' lengths that no thread reads while the stores
+// last (`Stores::store`); the old ids' entries are only read; and the slots
+// are read and written by atomic operations alone (`Stores::claim`).
+unsafe impl<M: Format> Sync for Stores<'_, M> {}
+
+impl<M: Format> Stores<'_, M> {
+    /// Whether the slot array grew, so that the old ids are placed again
+    /// (`place`).
+    #[cfg(test)]
+    pub(crate) fn placing(&self) -> bool {
+        self.placing
+    }
+
+    /// Stores the new monomial k, of the words `words`, of degree `degree`
+    /// and of hash `hash`, its hash in this table, at the id len + k: its
+    /// words, degree, hash, mask, and support where the table keeps
+    /// supports, as `Table::insert` stores them (`entries`), and a record of
+    /// no round and no column; then it claims its slot (`claim`).
+    ///
+    /// # Safety
+    ///
+    /// k lies below the stores' count, `words` holds the format's words, and
+    /// k is stored once, by one thread.
+    pub(crate) unsafe fn store(&self, k: usize, words: &[M::Word], degree: u32, hash: u64) {
+        debug_assert!(k < self.n, "new monomial {k} of {n}", n = self.n);
+        let format = &self.table.format;
+        let w = format.words();
+        debug_assert_eq!(words.len(), w, "the format's words");
+        debug_assert_eq!(hash, self.table.words_hash(words), "the hash of the words");
+        let id = self.len + k;
+        let (mask, support) = entries(format, self.table.group, words);
+        // SAFETY: id lies below len + n, so its entries lie within the room
+        // `stores` reserved in every per-monomial array, and no other thread
+        // reads or writes them, by the caller's guarantee.
+        unsafe {
+            self.words
+                .add(id * w)
+                .copy_from_nonoverlapping(words.as_ptr(), w);
+            self.degree.add(id).write(degree);
+            self.hash.add(id).write(hash);
+            self.mask.add(id).write(mask);
+            if let Some(support) = support {
+                self.support.add(id).write(support);
+            }
+            self.seen.add(id).write(UNSEEN);
+        }
+        self.claim(hash, MonoId::at(id));
+    }
+
+    /// Places the old ids of `ids` again, each claiming its slot as a new
+    /// monomial does (`claim`), where the slot array grew (`placing`);
+    /// nothing where it did not.
+    pub(crate) fn place(&self, ids: Range<usize>) {
+        if !self.placing {
+            return;
+        }
+        for (id, &hash) in ids.clone().zip(&self.table.hash[ids]) {
+            self.claim(hash, MonoId::at(id));
+        }
+    }
+
+    // symbolic-eight-threads.7 practice-checked: lock-free linear probing -- a new monomial claims the first empty slot from its home slot on by a compare and swap that takes it only while it is empty, not each owner's slots limited to its own range of the slot array with the probes past its end left to the call's thread
+    /// Claims for `id`, of hash `hash`, the first empty slot from its home
+    /// slot on: a slot read empty takes the id under its tag by a compare and
+    /// swap that takes it only while it is still empty, and a full slot, or
+    /// one another thread claimed first, sends the probe on. The slots are
+    /// read only once the threads that store have joined, which orders every
+    /// claim before the reads, so the operations are relaxed. An empty slot
+    /// stands to be found: the slot array holds the slots the loop's
+    /// doublings reach for len + n monomials, `LOAD` a monomial at least.
+    fn claim(&self, hash: u64, id: MonoId) {
+        let last = self.table.slots.len() - 1;
+        let claimed = slot_of(hash, id);
+        let mut slot = home(hash, self.table.shift);
+        loop {
+            // SAFETY: the slot lies at or below `last`, as the home slot does
+            // and each next one is masked; a slot is aligned as an
+            // `AtomicU64`; and while the stores last every access to the
+            // slot array is atomic.
+            let cell = unsafe { AtomicU64::from_ptr(self.slots.add(slot)) };
+            if cell.load(atomic::Ordering::Relaxed) == EMPTY_SLOT
+                && cell
+                    .compare_exchange(
+                        EMPTY_SLOT,
+                        claimed,
+                        atomic::Ordering::Relaxed,
+                        atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+            {
+                return;
+            }
+            slot = (slot + 1) & last;
+        }
+    }
+
+    /// The records of the len + n monomials, the new ones as their stores
+    /// wrote them, for threads that each read and write the records of their
+    /// own monomials (`SeenCells`).
+    pub(crate) fn seen_cells(&self) -> SeenCells<'_> {
+        SeenCells {
+            seen: self.seen,
+            len: self.len + self.n,
+            records: PhantomData,
+        }
+    }
+
+    /// Gives the per-monomial arrays their length len + n.
+    ///
+    /// # Safety
+    ///
+    /// Every k below the count was stored, and where the stores place the
+    /// old ids, every old id was placed.
+    pub(crate) unsafe fn seal(self) {
+        let all = self.len + self.n;
+        let w = self.table.format.words();
+        let supports = self.table.supports();
+        let table = &mut *self.table;
+        // SAFETY: every array holds room for n more, as `stores` reserved,
+        // and every entry from len to len + n was written by its store, by
+        // the caller's guarantee.
+        unsafe {
+            table.words.set_len(all * w);
+            table.degree.set_len(all);
+            table.hash.set_len(all);
+            table.mask.set_len(all);
+            if supports {
+                table.support.set_len(all);
+            }
+            table.seen.set_len(all);
+        }
+        std::mem::forget(self);
+    }
+}
+
+// symbolic-eight-threads.12 design-checked -- stores dropped unsealed leave the table its old monomials alone, its slot array emptied and every old id placed again, not the table left with slots that name ids past its arrays' ends, or with its old ids unplaced in a grown slot array, which its next lookups would read (not measured)
+impl<M: Format> Drop for Stores<'_, M> {
+    /// Empties the slot array and places every old id again: the stores'
+    /// claims are dropped with their monomials, whose entries lie past the
+    /// arrays' lengths.
+    fn drop(&mut self) {
+        let table = &mut *self.table;
+        for chunk in emptied(table.slots.len()).chain(placed(table.len())) {
+            table.work_chunk(chunk);
+        }
+    }
+}
+
+// A slot is claimed through `AtomicU64::from_ptr`, which asks of the u64 it
+// reads the alignment of an `AtomicU64`.
+const _: () = assert!(
+    align_of::<AtomicU64>() == align_of::<u64>(),
+    "a slot is aligned as an AtomicU64"
+);
+
+/// The monomials at which the loop's insertions double a slot array of
+/// `slots` slots (`Table::insert`): the first count of which `LOAD` times
+/// passes the slots.
+fn doubles_at(slots: usize) -> usize {
+    slots / LOAD + 1
+}
+
+/// The doublings the loop's insertions make while a table whose slot array
+/// holds `slots` slots goes from `len` to `len + n` monomials
+/// (`Table::insert`): per doubling the slot count before it and the
+/// monomials the table then holds.
+fn doublings(slots: usize, len: usize, n: usize) -> impl Iterator<Item = (usize, usize)> {
+    debug_assert!(
+        len < doubles_at(slots),
+        "{len} monomials past the load of {slots} slots"
+    );
+    std::iter::successors(Some(slots), |&s| Some(2 * s))
+        .map(|s| (s, doubles_at(s)))
+        .take_while(move |&(_, at)| at <= len + n)
+}
+
+/// A chunk of a growth's or a compaction's work on the slot array, after
+/// which it spends the chunk's units (`Table::work`).
+enum Chunk {
+    /// The new slots of this range appended.
+    Append(Range<usize>),
+    /// The slots of this range emptied.
+    Empty(Range<usize>),
+    /// The ids of this range placed.
+    Place(Range<usize>),
+}
+
+impl Chunk {
+    /// The units spent after the chunk: a unit a slot appended or emptied,
+    /// and `PROBE` an id placed.
+    fn units(&self) -> usize {
+        match self {
+            Chunk::Append(slots) | Chunk::Empty(slots) => slots.len(),
+            Chunk::Place(ids) => ids.len() * PROBE,
+        }
+    }
+}
+
+/// `range` in chunks of `size`, the last shorter where `size` does not
+/// divide the range's length.
+fn chunks(range: Range<usize>, size: usize) -> impl Iterator<Item = Range<usize>> {
+    debug_assert!(size > 0, "a chunk of {size}");
+    let end = range.end;
+    range
+        .step_by(size)
+        .map(move |start| start..end.min(start + size))
+}
+
+/// The slots of a slot array of `slots` slots emptied, `FILL` at a time.
+fn emptied(slots: usize) -> impl Iterator<Item = Chunk> {
+    chunks(0..slots, FILL).map(Chunk::Empty)
+}
+
+/// The ids of a table of `len` monomials placed, `PLACE` at a time.
+fn placed(len: usize) -> impl Iterator<Item = Chunk> {
+    chunks(0..len, PLACE).map(Chunk::Place)
+}
+
+/// The chunks of a doubling of a slot array of `slots` slots, whose table
+/// holds `len` monomials, in the order `Table::grow` works them: the new
+/// slots appended, `FILL` at a time; then the old slots emptied and every id
+/// placed.
+fn doubling(
+    slots: usize,
+    len: usize,
+) -> (impl Iterator<Item = Chunk>, impl Iterator<Item = Chunk>) {
+    (
+        chunks(slots..2 * slots, FILL).map(Chunk::Append),
+        emptied(slots).chain(placed(len)),
+    )
 }
 
 // dead-monomial-peak.3 practice-checked: rank on a bit vector -- a kept monomial's new id is the count of the kept ids before its old one, from a bit per id and a count per 64 ids, not a map of a 4-byte id per old id, which stands beside the table at its largest (not measured)
@@ -1538,13 +2256,20 @@ struct Seen {
     column: MonoId,
 }
 
+/// The record of a monomial new to the table: no round and no column.
+const UNSEEN: Seen = Seen {
+    stamp: 0,
+    column: MonoId::NONE,
+};
+
 // column-index-peak.3 design-checked -- the build gives each monomial new to the round its local column, the count of the round's monomials before it in the order met, and writes that for every product, which the numbering maps to the sorted columns through a permutation, not the monomial id written and mapped through the table's column slot (monagan-2015 §2.1), the columns narrowed after the numbering (session 0113-1), nor the rows encoded after symbolic preprocessing by a second multiplication (pearce-2026 §2.1) (not measured)
 /// Enters the monomial `id`, whose record is `seen`, into the matrix of
 /// round `round`: where it is new to the round, it takes the round's
 /// stamp, its id is appended to `fresh` and its column slot's value to
 /// `previous`, and the slot takes its local column, the count of the
 /// round's monomials entered before it, `previous`' length before. Its
-/// local column.
+/// local column, or a stop where `blocks::room` refuses the growth of
+/// `fresh` or `previous`.
 #[inline(always)]
 fn enter_seen(
     seen: &mut Seen,
@@ -1552,25 +2277,96 @@ fn enter_seen(
     round: u32,
     fresh: &mut Vec<MonoId>,
     previous: &mut Vec<MonoId>,
-) -> MonoId {
+) -> Result<MonoId, Stop> {
     if seen.stamp != round {
+        blocks::room_for(fresh, 1)?;
+        blocks::room_for(previous, 1)?;
         seen.stamp = round;
         fresh.push(id);
         let local = MonoId::at(previous.len());
         previous.push(seen.column);
         seen.column = local;
     }
-    seen.column
+    Ok(seen.column)
+}
+
+/// What a lookup that stores nothing reports for term k, whose monomial
+/// the table holds under `id`, of hash `hash` and record `seen`:
+/// `sink.held` with its local column where it bears the round `round`,
+/// else `sink.pending`.
+#[inline(always)]
+fn found_term(sink: &mut impl LookupSink, k: usize, id: MonoId, hash: u64, seen: Seen, round: u32) {
+    if seen.stamp == round {
+        sink.held(k, seen.column);
+    } else {
+        sink.pending(k, id, hash);
+    }
+}
+
+/// A table's records, its monomials' stamps and column slots, behind a raw
+/// pointer that threads share while the table is borrowed
+/// (`Table::seen_cells`). Each thread reads and writes the records of its
+/// own monomials alone, so that no two threads touch one record.
+pub(crate) struct SeenCells<'a> {
+    seen: *mut Seen,
+    /// The records' count, for the test profile's checks.
+    len: usize,
+    records: PhantomData<&'a mut [Seen]>,
+}
+
+// SAFETY: the cells hand out the record of an id alone, and their callers
+// keep each id to one thread at a time (`get`, `set`), so that no record is
+// touched by two threads at once.
+unsafe impl Send for SeenCells<'_> {}
+
+// SAFETY: as for `Send`.
+unsafe impl Sync for SeenCells<'_> {}
+
+impl SeenCells<'_> {
+    /// The stamp and the column slot of `id`.
+    ///
+    /// # Safety
+    ///
+    /// id is an id of the table, and no other thread writes its record
+    /// while this reads it.
+    pub(crate) unsafe fn get(&self, id: MonoId) -> (u32, MonoId) {
+        debug_assert!(
+            id.index() < self.len,
+            "record of id {id} past the table's {len} monomials",
+            len = self.len
+        );
+        // SAFETY: id lies below the records' length, and no thread writes
+        // its record, by the caller's guarantee.
+        let seen = unsafe { self.seen.add(id.index()).read() };
+        (seen.stamp, seen.column)
+    }
+
+    /// Sets the stamp and the column slot of `id`.
+    ///
+    /// # Safety
+    ///
+    /// id is an id of the table, and no other thread reads or writes its
+    /// record while this writes it.
+    pub(crate) unsafe fn set(&self, id: MonoId, stamp: u32, column: MonoId) {
+        debug_assert!(
+            id.index() < self.len,
+            "record of id {id} past the table's {len} monomials",
+            len = self.len
+        );
+        // SAFETY: id lies below the records' length, and no other thread
+        // touches its record, by the caller's guarantee.
+        unsafe { self.seen.add(id.index()).write(Seen { stamp, column }) };
+    }
 }
 
 /// Pointers to a table's arrays and the slot array's shape, as `arrays`
-/// took them.
+/// took them, to read.
 struct Arrays<W> {
     degree: *const u32,
     hash: *const u64,
     words: *const W,
     slots: *const u64,
-    seen: *mut Seen,
+    seen: *const Seen,
     /// The slot count less one.
     last: usize,
     shift: u32,
@@ -1605,6 +2401,42 @@ fn support_of<W: Copy + Eq + Default>(words: &[W], group: usize) -> u64 {
         .enumerate()
         .filter(|(_, g)| g.iter().any(|&x| x != W::default()))
         .fold(0, |s, (k, _)| s | 1 << k)
+}
+
+/// Whether a table of format `format` keeps its monomials' supports: where
+/// the format has more than `COPIED_WORDS` words.
+fn keeps_supports<M: Format>(format: &M) -> bool {
+    format.words() > COPIED_WORDS
+}
+
+// wide-format-products-time.7 design-checked -- the support is computed from the words stored, where a monomial enters the table, not handed in by each caller that formed the monomial (log 0132-2)
+/// The mask a new monomial of the words `words` takes in a table of format
+/// `format`, and its support of groups of `group` words where the table
+/// keeps supports (`Table::insert`, `Stores::store`).
+fn entries<M: Format>(format: &M, group: usize, words: &[M::Word]) -> (u32, Option<u64>) {
+    (
+        format.mask(words),
+        keeps_supports(format).then(|| support_of(words, group)),
+    )
+}
+
+// f4-gfp.44 practice-checked: multiplicative hashing -- the slot is the hash's top bits, not its low bits
+/// The home slot of the hash `hash` in a slot array of shift `shift`
+/// (`shift_of`): the hash's top bits.
+#[inline(always)]
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "the shift keeps the slot below the table's size"
+)]
+pub(crate) fn home(hash: u64, shift: u32) -> usize {
+    (hash >> shift) as usize
+}
+
+/// The shift of a slot array of `slots` slots, a power of two: 64 less
+/// log2 of the count, so that a hash shifted right by it is a slot.
+pub(crate) fn shift_of(slots: usize) -> u32 {
+    debug_assert!(slots.is_power_of_two(), "{slots} slots");
+    u64::BITS - slots.trailing_zeros()
 }
 
 /// The slot of the id `id` whose hash is `hash`: the tag, the hash's low

@@ -9,9 +9,8 @@ use std::time::Duration;
 use grobx::Params;
 use grobx::field::{Field, Gf64};
 use grobx::id::MonoId;
-use grobx_checker::Mode;
 
-use crate::common::{assert_accepted, dense, params, run, with_cofactors};
+use crate::common::{checked, dense, params, run, run_certified};
 use crate::q::finished_q;
 use crate::reduction_time::agree;
 
@@ -20,9 +19,9 @@ use crate::reduction_time::agree;
 /// that makes the replays misfit ends it in `Error::Drops` before.
 const DEADLINE: Duration = Duration::from_secs(120);
 
-/// `params` or `with_cofactors` with the deadline.
+/// `params` or `checked` with the deadline.
 fn bounded(mut params: Params) -> Params {
-    params.deadline = Some(DEADLINE);
+    params.options.deadline = Some(DEADLINE);
     params
 }
 
@@ -90,9 +89,9 @@ fn the_redundant_row_operation() {
 }
 
 /// q-modulus-time.1: the edge cases over ℚ in grevlex, lex, and
-/// `block:1`, each canonical and accepted by the checker in the exact mode
-/// with its cofactors (`q::finished_q`, as `q::accepted_q` with the
-/// deadline); in grevlex the call without cofactors returns the same basis.
+/// `block:1`, each canonical and certified by the call's exact checker
+/// (`q::finished_q`, as `q::accepted_q` with the deadline); in grevlex the
+/// call without the checker returns the same basis.
 #[test]
 fn the_edge_cases_over_q() {
     for (case, generators) in EDGE {
@@ -108,13 +107,12 @@ fn the_edge_cases_over_q() {
     }
 }
 
-/// q-modulus-time.1: dense cubic systems over ℚ with cofactors, each
-/// accepted in the exact mode.
+/// q-modulus-time.1: dense cubic systems over ℚ with the exact checker,
+/// each certified by it.
 #[test]
 fn dense_systems_over_q() {
     for seed in 1..=3 {
         let text = dense(3, 3, 0, seed);
-        let outcome = run(&text, &bounded(with_cofactors(1)));
-        assert_accepted(&format!("cubic, seed {seed}"), &text, &outcome, Mode::Exact);
+        run_certified(&text, &bounded(checked(1)));
     }
 }

@@ -20,7 +20,7 @@ use crate::shared_tests::params;
 use crate::table::Table;
 use crate::text::{Header, Unread, generators};
 use crate::trace::NoTrace;
-use crate::{Error, groebner};
+use crate::{Error, Place, groebner};
 
 /// The `n` primes after `p`. The texts here have the denominators P, 2, 3,
 /// and 10, so a prime after P divides none of them.
@@ -29,7 +29,7 @@ fn primes_after(p: u64, n: usize) -> Vec<u64> {
 }
 
 /// The error a read at a prime that divides no denominator of the text
-/// returns.
+/// returns, with the index of its generator.
 #[derive(Clone, Copy, Debug)]
 enum Want {
     NoInverse(usize),
@@ -42,59 +42,62 @@ impl Want {
     /// Asserts that `got` is this error, `context` named in the message.
     fn check<T: Debug>(self, got: &Result<T, Error>, context: &str) {
         match self {
-            Want::NoInverse(line) => assert!(
-                matches!(got, Err(Error::NoInverse { line: l }) if *l == line),
-                "{context}: NoInverse at {line}, got {got:?}"
+            Want::NoInverse(g) => assert!(
+                matches!(got, Err(Error::NoInverse { at }) if at.index == g),
+                "{context}: NoInverse in {g}, got {got:?}"
             ),
-            Want::Unknown(line, name) => assert!(
+            Want::Unknown(g, name) => assert!(
                 matches!(
                     got,
-                    Err(Error::UnknownVariable { line: l, name: n }) if *l == line && n == name
+                    Err(Error::UnknownVariable { at, name: n }) if at.index == g && n == name
                 ),
-                "{context}: UnknownVariable {name} at {line}, got {got:?}"
+                "{context}: UnknownVariable {name} in {g}, got {got:?}"
             ),
-            Want::Syntax(line) => assert!(
-                matches!(got, Err(Error::Syntax { line: l, .. }) if *l == line),
-                "{context}: Syntax at {line}, got {got:?}"
+            Want::Syntax(g) => assert!(
+                matches!(
+                    got,
+                    Err(Error::Syntax { place: Place::Generator(at), .. }) if at.index == g
+                ),
+                "{context}: Syntax in {g}, got {got:?}"
             ),
-            Want::Overflow(line) => assert!(
-                matches!(got, Err(Error::Overflow { line: Some(l) }) if *l == line),
-                "{context}: Overflow at {line}, got {got:?}"
+            Want::Overflow(g) => assert!(
+                matches!(got, Err(Error::Overflow { at: Some(at) }) if at.index == g),
+                "{context}: Overflow in {g}, got {got:?}"
             ),
         }
     }
 }
 
-/// The texts whose line holds a denominator `p` beside an earlier error or
-/// a `/0`: each with the error a read at a prime that divides no
+/// The texts that hold a denominator `p` beside an earlier error or a
+/// `/0`: each with the error a read at a prime that divides no
 /// denominator returns, and whether a read at `p` stops before the parse's
 /// error, so that the lift skips `p`.
 fn cases(p: u64) -> Vec<(String, Want, bool)> {
     vec![
         (
             format!("x,y\n0\n1/{p}*x+w+1/0\n"),
-            Want::Unknown(3, "w"),
+            Want::Unknown(0, "w"),
             true,
         ),
-        (format!("x,y\n0\n1/{p}*x+y/x+1/0\n"), Want::Syntax(3), true),
+        (format!("x,y\n0\n1/{p}*x+y/x+1/0\n"), Want::Syntax(0), true),
         (
             format!("x,y\n0\nx+1/{p}*y-1/0\n"),
-            Want::NoInverse(3),
+            Want::NoInverse(0),
             false,
         ),
         (
             format!("x,y\n0\nx+1/{p},\ny-1/0\n"),
-            Want::NoInverse(4),
+            Want::NoInverse(1),
             true,
         ),
         (
             format!("x,y\n0\nw+1/{p}*x+1/0\n"),
-            Want::Unknown(3, "w"),
+            Want::Unknown(0, "w"),
             false,
         ),
         (
             format!("x,y\n0\nx+1/{p},\ny+w+1/0\n"),
-            Want::Unknown(4, "w"),
+            Want::Unknown(1, "w"),
             true,
         ),
     ]
@@ -153,26 +156,26 @@ fn one_error_under_every_seed() {
 /// Test 3, q-denominator-line.1: the texts of `denominator_tests::TEXTS`
 /// and the edge texts, the unit ideal's `1/0`, the zero ideal's `0/0`, and
 /// a `/0` after the zero polynomial or after a generator, through
-/// `lift_text` under P, Q, and R: `NoInverse` at the line named under each
-/// first prime, no prime skipped, and the texts without a `/0` lift one
+/// `lift_text` under P, Q, and R: `NoInverse` in the generator named under
+/// each first prime, no prime skipped, and the texts without a `/0` lift one
 /// basis under each.
 #[test]
 fn a_denominator_0_under_every_first_prime() {
     let p = least_prime();
     let after = primes_after(p, 2);
     let edge: [(&str, Option<usize>); 4] = [
-        ("x\n0\n1/0\n", Some(3)),
-        ("x\n0\n0/0\n", Some(3)),
-        ("x\n0\n0,\nx+1/0\n", Some(4)),
-        ("x\n0\nx,\nx+1/0\n", Some(4)),
+        ("x\n0\n1/0\n", Some(0)),
+        ("x\n0\n0/0\n", Some(0)),
+        ("x\n0\n0,\nx+1/0\n", Some(1)),
+        ("x\n0\nx,\nx+1/0\n", Some(1)),
     ];
-    for &(text, line) in TEXTS.iter().chain(&edge) {
+    for &(text, generator) in TEXTS.iter().chain(&edge) {
         let mut bases = Vec::new();
         for first in [p, after[0], after[1]] {
             let mut report = Report::default();
             let got = lift_text(text, &params(1), vec![first], &mut report);
-            match line {
-                Some(line) => Want::NoInverse(line).check(&got, &format!("{text}under {first}")),
+            match generator {
+                Some(g) => Want::NoInverse(g).check(&got, &format!("{text}under {first}")),
                 None => bases.push(
                     got.unwrap_or_else(|e| panic!("{text}under {first}: {e:?}"))
                         .basis,
@@ -187,18 +190,18 @@ fn a_denominator_0_under_every_first_prime() {
 /// Test 4: over GF(p) the reader's order is unchanged. Through
 /// `text::generators`, which widens the format past an overflow: a `/0`
 /// before an unknown variable is `NoInverse`, after one `UnknownVariable`,
-/// after a syntax error `Syntax`, after a term past `Dense8` `NoInverse` at
-/// its own line, and a `/0` whose digits stand two lines after the `/`
-/// `NoInverse` at the digits' line. In `Dense8` itself the overflow comes
-/// first, at its term's line.
+/// after a syntax error `Syntax`, after a term past `Dense8` `NoInverse` in
+/// its own generator, and a `/0` whose digits stand two lines after the `/`
+/// `NoInverse` too. In `Dense8` itself the overflow comes first, in its
+/// term's generator.
 #[test]
 fn the_reader_order_over_gfp() {
     let cases: [(&str, Want); 5] = [
-        ("x,y\n65521\n1/0*x+q\n", Want::NoInverse(3)),
-        ("x,y\n65521\nq+1/0\n", Want::Unknown(3, "q")),
-        ("x,y\n65521\nx+*y+1/0\n", Want::Syntax(3)),
-        ("x,y\n65521\nx^200,\n1/0*y\n", Want::NoInverse(4)),
-        ("x,y\n65521\nx+1/\n\n000\n", Want::NoInverse(5)),
+        ("x,y\n65521\n1/0*x+q\n", Want::NoInverse(0)),
+        ("x,y\n65521\nq+1/0\n", Want::Unknown(0, "q")),
+        ("x,y\n65521\nx+*y+1/0\n", Want::Syntax(0)),
+        ("x,y\n65521\nx^200,\n1/0*y\n", Want::NoInverse(1)),
+        ("x,y\n65521\nx+1/\n\n000\n", Want::NoInverse(0)),
     ];
     for (text, want) in cases {
         let got = generators(text);
@@ -217,7 +220,7 @@ fn the_reader_order_over_gfp() {
             &mut Budget::unbounded(),
         )
         .map_err(Unread::unbounded);
-    Want::Overflow(3).check(&got, &format!("{text}in Dense8"));
+    Want::Overflow(0).check(&got, &format!("{text}in Dense8"));
     let mut t16: Table<Dense16> =
         Table::new(Dense16::new(2), &mut Xoshiro256PlusPlus::seed_from_u64(1));
     let got = header
@@ -228,30 +231,30 @@ fn the_reader_order_over_gfp() {
             &mut Budget::unbounded(),
         )
         .map_err(Unread::unbounded);
-    Want::NoInverse(4).check(&got, &format!("{text}in Dense16"));
+    Want::NoInverse(1).check(&got, &format!("{text}in Dense16"));
 }
 
-/// Test 5, q-denominator-line.1: `Header::zero_denominator` is the line of
-/// the denominator 0 the parse stopped at: None where an unknown variable
-/// or a syntax error stands before the `/0` on its line, Some where the
-/// `/0` is the parse's error, and the line `TEXTS` names on each of its
-/// texts.
+/// Test 5, q-denominator-line.1: `Header::zero_denominator` is the
+/// generator of the denominator 0 the parse stopped at: None where an
+/// unknown variable or a syntax error stands before the `/0` in its
+/// generator, Some where the `/0` is the parse's error, and the generator
+/// `TEXTS` names on each of its texts.
 #[test]
 fn the_parse_names_the_denominator_0() {
     let p = least_prime();
     let cases = [
         (format!("x,y\n0\n1/{p}*x+w+1/0\n"), None),
         (format!("x,y\n0\n1/{p}*x+y/x+1/0\n"), None),
-        (format!("x,y\n0\nx+1/{p}*y-1/0\n"), Some(3)),
+        (format!("x,y\n0\nx+1/{p}*y-1/0\n"), Some(0)),
     ];
-    for (text, line) in &cases {
+    for (text, generator) in &cases {
         let header = Header::read(text, &mut Budget::unbounded()).unwrap();
         header.parsed(&mut Budget::unbounded()).unwrap();
-        assert_eq!(header.zero_denominator(), *line, "{text}");
+        assert_eq!(header.zero_denominator(), *generator, "{text}");
     }
-    for &(text, line) in TEXTS {
+    for &(text, generator) in TEXTS {
         let header = Header::read(text, &mut Budget::unbounded()).unwrap();
         header.parsed(&mut Budget::unbounded()).unwrap();
-        assert_eq!(header.zero_denominator(), line, "{text}");
+        assert_eq!(header.zero_denominator(), generator, "{text}");
     }
 }

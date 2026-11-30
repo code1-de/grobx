@@ -4,9 +4,9 @@
 //! `OBJECTIVES.md` on 40 variables
 //! (`iterations/0070-many-variables-time/plan.md`, _Test code_, 5 and 6).
 
-use grobx_checker::Mode;
+use grobx::CheckerMode;
 
-use crate::common::{P, P31, assert_accepted, params_in, random_square, random_system, run};
+use crate::common::{P, P31, params_in, random_square, random_system, run, run_certified};
 use crate::large::LARGE;
 
 /// A prime of [2^61, 2^62): 2^62 − 57.
@@ -96,8 +96,8 @@ fn letters(text: &str) -> Vec<char> {
 /// the second's. Returns the spread instance.
 fn agree(case: &str, text: &str, n: usize, at: &[usize], params: &grobx::Params) -> String {
     let wide = spread(text, n, at);
-    let got = run(&wide, params).basis.expect("a basis");
-    let want = run(text, params).basis.expect("a basis");
+    let got = run(&wide, params).basis;
+    let want = run(text, params).basis;
     assert_eq!(
         gather(&got, at, &letters(text)),
         want,
@@ -109,8 +109,8 @@ fn agree(case: &str, text: &str, n: usize, at: &[usize], params: &grobx::Params)
 /// Test 5, many-variables-time.1 to .4: random and random square systems
 /// of seeds 0 to 2 spread onto 33 to 100 variables, over 65521, 2^31 − 1, 2^62 − 57, and
 /// ℚ, in grevlex, signatures on and off over GF(p): each basis is the
-/// system's on its own variables. With cofactors over 65521 and ℚ the
-/// checker accepts the spread call's result in the exact mode. Lex is left
+/// system's on its own variables. Over 65521 and ℚ the call's exact
+/// checker certifies the spread call's result. Lex is left
 /// out: a spread system's ideal is positive-dimensional in its unused
 /// variables, so a lex call runs F4 in lex where the system on its own
 /// variables changes its basis by FGLM.
@@ -127,16 +127,15 @@ fn systems_on_many_variables() {
                     let signatures: &[bool] = if p == 0 { &[true] } else { &[true, false] };
                     for &on in signatures {
                         let mut params = params_in("grevlex", seed);
-                        params.signatures = on;
+                        params.options.signatures = on;
                         let case = format!("{case} over {p}, signatures {on}");
                         agree(&case, text, n, &at, &params);
                     }
                     if p == P || p == 0 {
                         let mut params = params_in("grevlex", seed);
-                        params.cofactors = true;
+                        params.options.checker = Some(CheckerMode::Exact);
                         let wide = spread(text, n, &at);
-                        let outcome = run(&wide, &params);
-                        assert_accepted(case, &wide, &outcome, Mode::Exact);
+                        run_certified(&wide, &params);
                     }
                 }
             }
@@ -171,11 +170,7 @@ fn the_edge_cases_on_40_variables() {
             let params = params_in("grevlex", 1);
             let wide = agree(case, &text, 40, &at, &params);
             if let Some(known) = known {
-                assert_eq!(
-                    run(&wide, &params).basis.as_deref(),
-                    Some(known),
-                    "{case} over {p}"
-                );
+                assert_eq!(run(&wide, &params).basis, known, "{case} over {p}");
             }
         }
     }

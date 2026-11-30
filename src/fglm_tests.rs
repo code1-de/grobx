@@ -30,7 +30,7 @@ use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::{Block, Grevlex, Lex, Order};
 use crate::poly::{Elements, Poly};
-use crate::shared_tests::RANDOM_PRIMES;
+use crate::shared_tests::{RANDOM_PRIMES, verdict_of};
 use crate::systems::{dense, random_square, random_system};
 use crate::table::Table;
 use crate::text::{Header, Unread, write_basis};
@@ -47,7 +47,7 @@ fn params(deadline: Option<Duration>) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         1,
     );
-    p.deadline = deadline;
+    p.options.deadline = deadline;
     p
 }
 
@@ -120,7 +120,7 @@ impl Call {
             &mut budget(deadline),
             &mut stats,
             &mut NoLearner,
-            1,
+            Some(1),
         );
         match got {
             Ok(elements) => Some(elements),
@@ -479,9 +479,25 @@ fn the_change_is_f4_in_lex() {
 }
 
 /// For every element g of every lex basis, Σ `q_u·g_u` over the quotients of
-/// its division by the grevlex basis is g.
+/// its division by the grevlex basis is g; a g that leaves a remainder is a
+/// misfit.
 #[test]
 fn the_division_multiplied_out() {
+    let mut call = Call::new("x,y\n65521\nx,\nx+y\n");
+    let g = call.generators(&Grevlex);
+    let got = fglm::divide(
+        &call.field,
+        &mut call.table,
+        &|table, a, b| table.cmp(&Grevlex, a, b),
+        &g[1],
+        &g[..1],
+        &mut budget(None),
+    );
+    assert!(
+        matches!(got, Err(Halt::Misfit(0))),
+        "x + y by x leaves y: {got:?}",
+        got = got.map(|q| q.len())
+    );
     for (name, text) in systems() {
         let mut call = Call::new(&text);
         let g = call.grevlex();
@@ -493,7 +509,7 @@ fn the_division_multiplied_out() {
             let quotients = fglm::divide(
                 &call.field,
                 &mut call.table,
-                &Grevlex,
+                &|table, a, b| table.cmp(&Grevlex, a, b),
                 h,
                 &g,
                 &mut budget(None),
@@ -571,27 +587,17 @@ fn the_lifted_cofactors() {
         )
         .unwrap();
         let (polys, rows): (Vec<_>, Vec<_>) = changed.into_iter().unzip();
-        let basis = call.text_of(&polys);
-        let names: Vec<&str> = call.names.iter().map(std::string::String::as_str).collect();
-        let mut cofactors = String::new();
-        cof.write(
-            &mut cofactors,
-            &names,
-            &Lex,
-            &rows,
-            &mut Budget::unbounded(),
-        )
-        .expect("a budget without bounds never stops");
-        let verdict = grobx_checker::check(
+        let verdict = verdict_of(
             &text,
-            &basis,
-            &cofactors,
-            &grobx_checker::Order::Lex,
-            grobx_checker::Mode::Exact,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e:?}\n{basis}\n{cofactors}"));
-        assert_eq!(verdict.groebner, Ok(()), "{name}\n{text}\n{basis}");
-        assert_eq!(verdict.reduced, Ok(()), "{name}\n{text}\n{basis}");
+            &crate::checker::Order::Lex,
+            &call.table,
+            &call.field,
+            &polys,
+            &rows,
+            &cof,
+        );
+        assert_eq!(verdict.groebner, Ok(()), "{name}\n{text}");
+        assert_eq!(verdict.reduced, Ok(()), "{name}\n{text}");
         lifted += 1;
     }
     assert!(lifted >= 50, "only {lifted} cases lifted");
@@ -606,7 +612,7 @@ fn a_cancel_stops_the_change() {
     let mut p = params(None);
     let cancel = Cancel::new();
     cancel.set();
-    p.cancel = Some(cancel);
+    p.options.cancel = Some(cancel);
     let mut stopped = Budget::new(Instant::now(), &p).unwrap();
     let elements = g.iter().map(|h| (h.clone(), ())).collect();
     let got = fglm::change(
@@ -632,7 +638,7 @@ fn a_cancel_stops_the_change() {
 #[test]
 fn a_call_past_the_staircase_bound() {
     let mut case = Case::new("x,y\n65521\nx^256,\ny^256\n", "lex", false);
-    case.params.report = true;
+    case.params.options.report = true;
     let outcome = groebner(&case.text, &case.params).expect("the call");
     let report = outcome.report.as_deref().expect("the call report");
     assert!(
@@ -641,9 +647,5 @@ fn a_call_past_the_staircase_bound() {
             .any(|l| l.contains(" fglm verdict=past-bound")),
         "{report}"
     );
-    assert_eq!(
-        outcome.basis.as_deref(),
-        Some("[y^256,\nx^256]:\n"),
-        "{report}"
-    );
+    assert_eq!(outcome.basis, "[y^256,\nx^256]:\n", "{report}");
 }

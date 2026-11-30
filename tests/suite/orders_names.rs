@@ -3,7 +3,7 @@
 
 use grobx::{Error, MonomialOrder};
 
-use crate::common::{params, params_in, run};
+use crate::common::{params, params_in};
 
 /// Three variables, which every name below fits or does not fit by its
 /// sizes alone.
@@ -32,7 +32,8 @@ fn the_names_of_the_family() {
         "block:2",
         "block:1,1",
     ] {
-        assert!(run(THREE, &params_in(name, 1)).basis.is_some(), "{name}");
+        let got = grobx::groebner(THREE, &params_in(name, 1));
+        assert!(got.is_ok(), "{name}: {got:?}");
     }
 }
 

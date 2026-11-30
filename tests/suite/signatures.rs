@@ -2,20 +2,25 @@
 //! the run without, the checker on the run with signatures, and the trace
 //! of the run with signatures (plan.md, _Test code_).
 
-use std::num::NonZeroU32;
-
-use grobx::Outcome;
-use grobx_checker::Mode;
+use grobx::{CheckerMode, Outcome, Params};
 
 use crate::common::{
-    P, PRIMES, Recorder, assert_accepted, assert_well_formed, degree_bound, dense, dense_systems,
-    params, points, random_system, run, with,
+    P, PRIMES, Recorder, assert_well_formed, bounded, dense, dense_systems, params, random_system,
+    run, run_certified, with,
 };
+
+/// The parameters of a call with signatures under `seed` and the checker
+/// `checker`.
+fn with_checker(seed: u64, checker: CheckerMode) -> Params {
+    let mut p = with(seed, true, false);
+    p.options.checker = Some(checker);
+    p
+}
 
 /// The bases with signatures and without, which must be equal.
 fn same_basis(name: &str, text: &str) -> String {
-    let on = run(text, &with(1, true, false)).basis.unwrap();
-    let off = run(text, &with(1, false, false)).basis.unwrap();
+    let on = run(text, &with(1, true, false)).basis;
+    let off = run(text, &with(1, false, false)).basis;
     assert_eq!(
         on, off,
         "{name}: the bases with and without signatures\n{text}"
@@ -134,17 +139,15 @@ fn dense_systems_give_one_basis_both_ways() {
     }
 }
 
-/// The run with signatures and cofactors, accepted by the checker in the
-/// exact mode.
-fn accepted_exactly(name: &str, text: &str) {
-    let outcome = run(text, &with(0x5197, true, true));
-    assert_accepted(name, text, &outcome, Mode::Exact);
+/// The run with signatures and the exact checker, certified by it.
+fn accepted_exactly(text: &str) {
+    run_certified(text, &with_checker(0x5197, CheckerMode::Exact));
 }
 
 #[test]
 fn the_checker_accepts_the_edge_cases_with_signatures() {
-    for &(name, text, _) in EDGE {
-        accepted_exactly(name, text);
+    for &(_, text, _) in EDGE {
+        accepted_exactly(text);
     }
 }
 
@@ -152,29 +155,23 @@ fn the_checker_accepts_the_edge_cases_with_signatures() {
 fn the_checker_accepts_random_systems_with_signatures() {
     for p in PRIMES {
         for seed in 0..8 {
-            accepted_exactly(&format!("random-p{p}-{seed}"), &random_system(p, seed));
+            accepted_exactly(&random_system(p, seed));
         }
     }
 }
 
-/// Dense systems computed with signatures and cofactors, accepted by the
-/// checker in the cheap mode, k as checker-cheap.16 chooses it.
+/// Dense systems computed with signatures and the checker at an error
+/// bound, certified by it.
 #[test]
 fn the_checker_accepts_dense_systems_with_signatures() {
-    for (name, text) in dense_systems() {
-        let outcome = run(&text, &with(0x5197, true, true));
-        let k = points(P, degree_bound(&text, &outcome));
-        let mode = Mode::Cheap {
-            points: NonZeroU32::new(k).unwrap(),
-            seed: 0x5197 ^ name.len() as u64,
-        };
-        assert_accepted(&name, &text, &outcome, mode);
+    for (_, text) in dense_systems() {
+        run_certified(&text, &with_checker(0x5197, bounded()));
     }
 }
 
 #[test]
 fn signatures_are_on_by_default() {
-    assert!(params(1).signatures);
+    assert!(params(1).options.signatures);
 }
 
 #[test]

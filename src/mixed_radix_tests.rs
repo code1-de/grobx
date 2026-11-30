@@ -55,7 +55,7 @@ pub(crate) fn crt_of(ps: &[u64]) -> Crt {
     let mut crt = Crt::new();
     for &p in ps {
         let step = crt.step(p, 1);
-        crt.push(step);
+        crt.push(step).expect("no ceiling refuses a test's room");
     }
     crt
 }
@@ -142,7 +142,7 @@ fn converts_images_to_the_residue() {
         let mut crt = Crt::new();
         for (k, &p) in ps.iter().enumerate() {
             let step = crt.step(p, 1);
-            crt.push(step);
+            crt.push(step).expect("no ceiling refuses a test's room");
             if k < 70 || k % 37 == 0 || k == ps.len() - 1 {
                 for x in &xs {
                     check(
@@ -207,7 +207,7 @@ fn the_step_holds_the_products_residues() {
         let factor = ((u128::from(inverse) << 64) / u128::from(p)) as u64;
         assert_eq!(step.factor(), factor, "the factor at {k}");
         assert_eq!(shoup_factor(inverse, p), factor);
-        crt.push(step);
+        crt.push(step).expect("no ceiling refuses a test's room");
     }
 }
 

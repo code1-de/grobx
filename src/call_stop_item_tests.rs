@@ -2,10 +2,8 @@
 //! loop, and with every spend checking every call returns what it returns without the forcing
 //! (`iterations/0138-call-stop-latency/plan.md`, _Test code_, `call_stop_item_tests.rs`, 1 and 2).
 
-use std::num::NonZeroU32;
-
 use crate::budget::Site;
-use crate::call_stop_sites_tests::{Case, forced, stops_at};
+use crate::call_stop_sites_tests::{Case, forced, returned, stops_at};
 use crate::f4::{CARRY_LEAST, COMPACT_BOUND, LARGE_LEAST};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{boolean, random_square, random_system, term};
@@ -92,14 +90,13 @@ fn wide() -> String {
 /// slots hold (`wide`);
 /// the signature sort's the system with cofactors, which runs the signature run to its end; the
 /// primes', the appends', and the trace's a random system over ℚ, whose lift learns a record and
-/// appends each prime's images; the checker's the system with cofactors and the cheap checker.
+/// appends each prime's images; the checker's the system with cofactors and the checker at an
+/// error bound.
 fn rest() -> Vec<(Site, Case)> {
     let gfp = || Case::new(random_system(65521, 5), "grevlex", false);
     let q = || Case::new(random_system(0, 11), "grevlex", false);
     let mut checked = Case::new(random_system(65521, 5), "grevlex", true);
-    checked.params.checker = Some(CheckerMode::Cheap {
-        points: NonZeroU32::new(2).expect("2 is not 0"),
-    });
+    checked.params.options.checker = CheckerMode::from_error(1e-20);
     vec![
         (Site::Run, gfp()),
         (Site::Round, gfp()),
@@ -178,15 +175,12 @@ fn results_unchanged_with_every_spend_checking() {
             for cofactors in [false, true] {
                 let mut case = Case::new(text.clone(), order, cofactors);
                 if cofactors {
-                    case.params.checker = Some(CheckerMode::Exact);
+                    case.params.options.checker = Some(CheckerMode::Exact);
                 }
                 let plain = groebner(&case.text, &case.params);
                 let (got, _) = forced(&case, None);
                 let same = match (&plain, &got) {
-                    (Ok(a), Ok(b)) => {
-                        (&a.basis, &a.stopped, &a.cofactors, &a.certified)
-                            == (&b.basis, &b.stopped, &b.cofactors, &b.certified)
-                    }
+                    (Ok(a), Ok(b)) => returned(a) == returned(b),
                     (Err(a), Err(b)) => a == b,
                     (Ok(_), Err(_)) | (Err(_), Ok(_)) => false,
                 };

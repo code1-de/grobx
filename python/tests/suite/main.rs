@@ -16,7 +16,6 @@
 // test-build-time.4 design-checked -- every test file is a module here, those that run calls with a deadline among them, not kept as test binaries of their own (log 0019-1)
 
 mod call_report;
-mod checker_points;
 mod deglex_order;
 mod large_primes;
 mod layout;
@@ -26,5 +25,4 @@ mod q_zero_denominator;
 #[path = "../../../tests/common/systems.rs"]
 mod systems;
 mod text_copy_peak;
-mod unreached_test_paths;
 mod wrapper;

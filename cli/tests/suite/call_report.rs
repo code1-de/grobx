@@ -54,7 +54,8 @@ fn the_switch_writes_the_report() {
     let last = text.lines().last().unwrap_or_default();
     assert!(
         last.contains(
-            " error error=Overflow message=line_3:_a_degree_past_the_widest_monomial_format"
+            " error error=Overflow \
+             message=a_degree_past_the_widest_monomial_format_in_generator_0:_x^2147483648"
         ),
         "the error's line: {text}"
     );

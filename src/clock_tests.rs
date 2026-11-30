@@ -9,8 +9,8 @@ use crate::{Error, MonomialOrder, Params, Threads};
 
 fn params(deadline: Option<Duration>, report: bool) -> Params {
     let mut params = Params::new(MonomialOrder::Grevlex, Threads::All, 1);
-    params.deadline = deadline;
-    params.report = report;
+    params.options.deadline = deadline;
+    params.options.report = report;
     params
 }
 

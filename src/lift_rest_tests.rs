@@ -6,7 +6,6 @@
 
 use std::fmt::Write;
 
-use grobx_checker::Order;
 use num_bigint::{BigInt, BigUint};
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
@@ -14,6 +13,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::attempt_tests::{agrees, small};
 use crate::call::built;
 use crate::chain_tests::{assert_accepted, lift};
+use crate::checker::Order;
 use crate::entry::{Image, Imaged, PairImage};
 use crate::field::Gf64Pair;
 use crate::later_runs_tests::{alone, replay};
@@ -26,7 +26,7 @@ use crate::shared_tests::{
     L1, W1, W2, W3, basis, drawn_coprime, image, learn, lift_params, product, with_cofactors,
 };
 use crate::trace::{NoTrace, Record};
-use crate::{Outcome, Params};
+use crate::{Ended, Params};
 
 /// The pair image of a replay of `record` at (p, q).
 pub(crate) fn pair_image(
@@ -89,6 +89,7 @@ fn lane(image: &PairImage, k: usize) -> Image {
         leads: image.leads.clone(),
         basis,
         cofactors: Vec::new(),
+        derivation: None,
         stats: image.stats,
     }
 }
@@ -178,7 +179,7 @@ fn a_zero_kept_at_one_prime() {
 /// The lift of `text` with its replays as `replays` says and the learn at
 /// one prime, the primes `forced` first: its outcome, which must hold a
 /// basis, and its report.
-fn lift_in(text: &str, params: &Params, forced: &[u64], replays: Replays) -> (Outcome, Report) {
+fn lift_in(text: &str, params: &Params, forced: &[u64], replays: Replays) -> (Ended, Report) {
     let mut report = Report::default();
     let outcome = lift_text_as(
         text,

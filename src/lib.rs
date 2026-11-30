@@ -25,10 +25,17 @@
     )
 )]
 
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod attempt_tests;
+#[cfg(all(test, feature = "checker"))]
+mod attempt_windows_tests;
 #[cfg(test)]
 mod back_substitution_tests;
+#[cfg(test)]
+mod backsub_eight_threads_jobs_tests;
+#[cfg(test)]
+mod backsub_eight_threads_tests;
+mod bad_generator;
 #[cfg(test)]
 mod band_tests;
 mod bitmap;
@@ -39,6 +46,15 @@ mod bivium_rest_gap_tests;
 #[cfg(test)]
 mod bivium_signature_gap_tests;
 mod blocks;
+#[cfg(test)]
+mod blocks_at_once_board_tests;
+#[cfg(test)]
+mod blocks_at_once_lanes_tests;
+#[cfg(test)]
+mod blocks_at_once_threads_tests;
+mod board;
+#[doc(hidden)]
+pub mod bridge;
 mod budget;
 #[cfg(test)]
 mod build_tests;
@@ -63,12 +79,14 @@ mod call_stop_tests;
 mod carried_entry_stage_tests;
 #[cfg(test)]
 mod carried_run_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod catch_up_tests;
 #[cfg(test)]
 mod ccode_newton_gap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod chain_tests;
+#[cfg(feature = "checker")]
+mod checker;
 #[cfg(test)]
 mod child_tests;
 #[cfg(test)]
@@ -83,12 +101,23 @@ mod column_merge_tests;
 #[cfg(test)]
 mod column_ops_tests;
 mod columns;
+#[cfg(test)]
+mod columns_eight_threads_numbering_tests;
+#[cfg(test)]
+mod columns_eight_threads_sort_tests;
+#[cfg(test)]
+mod columns_eight_threads_tests;
 #[cfg(all(test, feature = "cofactors"))]
 mod combine_tests;
 #[cfg(test)]
 mod cooper_rest_gap_tests;
 #[cfg(test)]
 mod cpu_brand_nul_tests;
+mod crew;
+#[cfg(all(test, feature = "threads"))]
+mod crew_tasks_at_once_claims_tests;
+#[cfg(all(test, feature = "threads"))]
+mod crew_tasks_at_once_tests;
 #[cfg(test)]
 mod cyclic_gap_tests;
 #[cfg(test)]
@@ -99,6 +128,7 @@ mod deglex_order_tests;
 mod denominator_line_tests;
 #[cfg(test)]
 mod denominator_tests;
+mod derivation_lift;
 #[cfg(test)]
 mod divisibility_tests;
 mod divisors;
@@ -106,25 +136,42 @@ mod divisors;
 mod early_handover_tests;
 mod echelon;
 #[cfg(test)]
+mod echelon_full_rank_tests;
+#[cfg(test)]
 mod echelon_lane_tests;
 #[cfg(test)]
 mod echelon_replay_tests;
 mod entry;
 #[cfg(test)]
 mod error_tests;
+#[cfg(test)]
+mod exact_reduction_tests;
 mod f4;
 #[cfg(test)]
 mod fallen_pair_losses_tests;
+#[cfg(test)]
+mod fanned_blocks_eight_threads_band_tests;
+#[cfg(test)]
+mod fanned_blocks_eight_threads_tests;
+mod fanout;
+#[cfg(test)]
+mod fanout_jobs_tests;
 mod fglm;
 #[cfg(test)]
 mod fglm_tests;
 pub mod field;
+#[cfg(test)]
+mod final_inter_threads_tests;
+#[cfg(feature = "flint")]
+pub mod flint;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]
 mod freed_heap_text_peak_tests;
 #[cfg(test)]
 mod gf2_bound_losses_tests;
+#[cfg(test)]
+mod gf2_bounded_run_losses_tests;
 #[cfg(test)]
 mod gf2_build_rest_time_tests;
 #[cfg(test)]
@@ -145,11 +192,31 @@ mod gf2_input_time_tests;
 #[cfg(test)]
 mod gf2_monomial_time_tests;
 #[cfg(test)]
+mod gf2_packed_backsub_threads_split_tests;
+#[cfg(test)]
+mod gf2_packed_backsub_threads_tests;
+#[cfg(test)]
 mod gf2_packed_backsub_time_tests;
 #[cfg(test)]
 mod gf2_packed_forward_time_tests;
 #[cfg(test)]
+mod gf2_packed_reach_threads_flow_tests;
+#[cfg(test)]
+mod gf2_packed_reach_threads_tests;
+#[cfg(test)]
+mod gf2_packed_reduce_threads_batch_tests;
+#[cfg(test)]
+mod gf2_packed_reduce_threads_levels_tests;
+#[cfg(test)]
+mod gf2_packed_reduce_threads_tests;
+#[cfg(test)]
 mod gf2_pair_queries_time_tests;
+#[cfg(test)]
+mod gf2_pair_update_threads_batch_tests;
+#[cfg(test)]
+mod gf2_pair_update_threads_parts_tests;
+#[cfg(test)]
+mod gf2_pair_update_threads_tests;
 #[cfg(test)]
 mod gf2_pair_update_time_tests;
 #[cfg(test)]
@@ -170,11 +237,17 @@ mod gf2_update_rest_time_tests;
 mod gf2_update_time_tests;
 #[cfg(test)]
 mod gf2_wide_round_time_tests;
+#[cfg(test)]
+mod gf8_field_tests;
 mod halt;
+#[cfg(test)]
+mod handover_eight_threads_tests;
 #[cfg(test)]
 mod handover_tests;
 #[cfg(test)]
 mod handover_time_tests;
+#[cfg(test)]
+mod hard_memory_ceiling_tests;
 pub mod id;
 #[cfg(test)]
 mod input_redundancy_tests;
@@ -198,11 +271,11 @@ mod lehmer;
 #[cfg(test)]
 mod lehmer_tests;
 mod lift;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod lift_growth_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod lift_rest_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod lift_tests;
 mod limbs;
 #[cfg(test)]
@@ -225,7 +298,7 @@ mod misfit_loop_tests;
 #[cfg(test)]
 mod mixed_radix_tests;
 pub mod module;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod modulus_tests;
 pub mod monomial;
 #[cfg(test)]
@@ -266,10 +339,13 @@ mod pairs;
 mod params_tests;
 #[cfg(test)]
 mod parsed_tests;
+mod pieces;
 #[cfg(test)]
 mod plain_band_tests;
 #[cfg(test)]
 mod plain_update_tests;
+#[cfg(test)]
+mod plain_work_thread_count_tests;
 #[cfg(test)]
 mod plain_zero_pairs_time_tests;
 #[cfg(test)]
@@ -277,16 +353,30 @@ mod plain_zero_tests;
 mod poly;
 #[cfg(test)]
 mod prefix_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "checker"))]
 mod prime_count_tests;
 #[cfg(test)]
 mod q_basis_text_tests;
+#[cfg(test)]
+mod q_combine_beside_replays_tests;
+#[cfg(test)]
+mod q_combine_eight_threads_tests;
+#[cfg(test)]
+mod q_combine_threads_tests;
 #[cfg(test)]
 mod q_image_exponents_peak_tests;
 #[cfg(test)]
 mod q_replay_reduction_time_tests;
 #[cfg(test)]
+mod q_replays_threads_parts_tests;
+#[cfg(test)]
+mod q_replays_threads_tests;
+#[cfg(all(test, feature = "checker"))]
 mod q_teardown_tests;
+#[cfg(all(test, feature = "threads"))]
+mod q_text_threads_panics_tests;
+#[cfg(all(test, feature = "checker"))]
+mod q_text_threads_tests;
 // call-stop-latency.59 design-checked -- the pending signatures are a module of its own, which sorts a round's signatures by `sort::by_signature`, not a part of `sig`, which `sort` reads, nor a queue that hands its rounds unsorted to the run to sort (not measured)
 mod queue;
 #[cfg(test)]
@@ -296,6 +386,8 @@ mod rational;
 mod rational_tests;
 #[cfg(test)]
 mod read_tests;
+#[cfg(all(test, feature = "checker"))]
+mod reader_grammar_tests;
 #[cfg(test)]
 mod rebuilt_reducer_sig_tests;
 #[cfg(test)]
@@ -304,6 +396,12 @@ mod rebuilt_reducer_tests;
 mod record_guard_tests;
 #[cfg(test)]
 mod record_tests;
+#[cfg(all(test, feature = "threads"))]
+mod reduce_threads_crew_tests;
+#[cfg(test)]
+mod reduce_threads_share_tests;
+#[cfg(test)]
+mod reduce_threads_tests;
 #[cfg(test)]
 mod redundant_round_pairs_tests;
 #[cfg(test)]
@@ -322,6 +420,9 @@ mod row_scan_tests;
 mod shape;
 #[cfg(test)]
 mod shape_tests;
+mod share;
+#[cfg(test)]
+mod shared_round_setup_tests;
 #[cfg(test)]
 mod shared_tests;
 #[cfg(test)]
@@ -329,10 +430,18 @@ mod short_row_probe_tests;
 #[cfg(test)]
 mod short_row_tests;
 #[cfg(test)]
+mod short_rows_eight_threads_tests;
+#[cfg(test)]
 mod shortcut_tests;
 mod sig;
 #[cfg(test)]
+mod sig_batched_rounds_threads_tests;
+#[cfg(test)]
 mod sig_tests;
+#[cfg(test)]
+mod sig_update_spread_tests;
+#[cfg(test)]
+mod sig_update_threads_tests;
 #[cfg(test)]
 mod signature_run_losses_tests;
 #[cfg(test)]
@@ -349,20 +458,58 @@ mod sort_ties_tests;
 #[cfg(test)]
 mod split_piece_time_tests;
 mod substitute;
+mod sweep;
+#[cfg(test)]
+mod symbolic_eight_threads_stores_tests;
+#[cfg(test)]
+mod symbolic_eight_threads_tests;
+#[cfg(test)]
+mod symbolic_eight_threads_wall_counts_tests;
+#[cfg(test)]
+mod symbolic_eight_threads_wall_tests;
+#[cfg(test)]
+mod symbolic_rest_threads_tests;
+#[cfg(test)]
+mod symbolic_threads_batch_tests;
+#[cfg(test)]
+mod symbolic_threads_crew_tests;
+#[cfg(test)]
+mod symbolic_threads_lookup_tests;
+#[cfg(test)]
+mod symbolic_threads_tests;
 #[cfg(test)]
 #[path = "../tests/common/systems.rs"]
 mod systems;
 mod table;
+mod tasks;
+pub mod terms;
+#[cfg(test)]
+mod terms_tests;
 pub mod text;
 #[cfg(test)]
 mod text_copy_peak_tests;
+#[cfg(all(test, feature = "checker"))]
+mod text_instance_tests;
+#[cfg(all(test, feature = "checker"))]
+mod text_pieces_tests;
 #[cfg(all(test, feature = "cofactors"))]
 mod text_stop_tests;
 #[cfg(test)]
 mod text_time_tests;
+#[cfg(test)]
+mod toolchain_lints_tests;
 pub mod trace;
 #[cfg(test)]
 mod unreached_test_paths_tests;
+#[cfg(test)]
+mod unshared_reduce_threads_tests;
+#[cfg(test)]
+mod unshared_rounds_eight_threads_packed_tests;
+#[cfg(test)]
+mod unshared_rounds_eight_threads_sparse_tests;
+#[cfg(test)]
+mod unshared_rounds_eight_threads_tests;
+mod waves;
 #[cfg(test)]
 mod wide_format_products_tests;
 #[cfg(test)]
@@ -371,14 +518,13 @@ mod zero_rows_tests;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::io::Write;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
-pub use blocks::Allocator;
+pub use bad_generator::BadGenerator;
+pub use blocks::{Allocator, held};
 pub use order::MonomialOrder;
 
 // small-block-time.4 design-checked -- the crate's unit tests set the crate's allocator as their global allocator, not the crate setting it for every program that links it (not measured)
@@ -395,8 +541,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `fglm::MAX_STAIRCASE` (`MonomialOrder::Lex`). Over Q,
 /// characteristic 0, the call learns at two primes below 2^31 at once and
 /// replays at
-/// primes of [2^61, 2^62), drawn from its seed, and lifts the replays'
-/// bases to Q by the Chinese remainder theorem
+/// primes of [2^61, 2^62), drawn from its seed, at up to `params.options.threads`
+/// at once, and lifts the replays' bases to Q by the Chinese remainder
+/// theorem
 /// and rational reconstruction; it returns the lifted basis once the basis
 /// at one more prime agrees with it, the learn run's second, or a fresh
 /// prime where the learn run fell back to its first prime alone or the
@@ -408,9 +555,28 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Every `Error` but `Misfit`: a text that breaks the grammar, a
 /// characteristic or order that does not fit, a degree overflow, a count
 /// past what a u32 id numbers, a denominator with no inverse, a memory
-/// ceiling with no resident set, and over Q the lift's drops.
+/// ceiling with another global allocator, and over Q the lift's drops and threads
+/// the system cannot tell or refuses to start; a bound that stopped the call,
+/// `Error::Stopped`, and the checker's rejection of the basis,
+/// `Error::Rejected`.
 pub fn groebner(text: &str, params: &Params) -> Result<Outcome, Error> {
     call::groebner(text, params, &mut trace::NoTrace, &mut trace::NoLearner)
+}
+
+/// As `groebner`, of the instance of terms `instance`, the instance text of
+/// the same generators on variables named `x0`, `x1`, … in their order,
+/// with the basis, the cofactors, and the derivation as terms.
+///
+/// # Errors
+///
+/// As `groebner`, an error of the instance naming a generator by its number
+/// where an instance text's names a line; and `Error::Unsupported` for an
+/// instance on no variable.
+pub fn groebner_terms(
+    instance: &terms::Instance,
+    params: &Params,
+) -> Result<Outcome<terms::Basis, terms::Cofactors, terms::Derivation>, Error> {
+    call::groebner_terms(instance, params)
 }
 
 /// As `groebner`, and `trace` hears of every matrix the run's rounds and
@@ -419,7 +585,7 @@ pub fn groebner(text: &str, params: &Params) -> Result<Outcome, Error> {
 /// the call starts over in lex. A call that starts over in a wider monomial
 /// format (`monomial`) hears every run's matrices in turn, the run the
 /// overflow stopped included, and so does a call whose signature run hands
-/// over (`Params::signatures`). A call over Q hears the matrices of every
+/// over (`Options::signatures`). A call over Q hears the matrices of every
 /// run in turn, a pair learn's and a pair replay's once for both their
 /// primes. A run whose trace listens
 /// (`trace::Trace::LISTENS`) reduces each row of its matrices on its own.
@@ -436,8 +602,8 @@ pub fn groebner_with<T: trace::Trace>(
 }
 
 // trace-replay.13 design-checked -- learning and replaying are two functions of the API, `learn` and `replay`, each with a trace, not a field of `Params` that turns the mode off, learns, or applies a record (not measured)
-/// As `groebner_with`, and, where the run returns a basis, the record of
-/// its matrices that `replay` replays over another prime. A lex call's
+/// As `groebner_with`, and the record of its matrices that `replay`
+/// replays over another prime. A lex call's
 /// record is that of the run that made the basis: the grevlex run's where
 /// FGLM changed its basis (`trace::Record::changed`), else the lex run's. A
 /// call that starts over in a wider monomial format records its last run,
@@ -456,20 +622,16 @@ pub fn learn<T: trace::Trace>(
     text: &str,
     params: &Params,
     trace: &mut T,
-) -> Result<(Outcome, Option<trace::Record>), Error> {
+) -> Result<(Outcome, trace::Record), Error> {
     let mut recording = trace::Recording::new();
-    let outcome = call::groebner(text, params, trace, &mut recording)?;
     // trace-replay.15 design-checked -- a learn run that returns no basis returns no record, not the record of the rounds that finished (not measured)
-    let record = outcome
-        .basis
-        .is_some()
-        .then(|| recording.finish(params.order.clone()));
-    Ok((outcome, record))
+    let outcome = call::groebner(text, params, trace, &mut recording)?;
+    Ok((outcome, recording.finish(params.order.clone())))
 }
 
 /// The reduced Gröbner basis of `text` over its own prime, from the rows
 /// `record` holds, as `groebner` returns it; `trace` hears of every matrix
-/// the replay reduces. `Params::signatures` does not matter to a replay.
+/// the replay reduces. `Options::signatures` does not matter to a replay.
 /// A changed record replays its grevlex steps and changes the basis to lex.
 /// `Error::Misfit` where the record does not fit, `Error::Misfit { step: 0
 /// }` where it was learned in another order than `Params::order` names, or
@@ -488,35 +650,37 @@ pub fn replay<T: trace::Trace>(
     call::replay(text, params, record, trace)
 }
 
-/// SHA-256 of the text, 64 lowercase hex digits.
-#[must_use]
-pub fn digest(text: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for b in Sha256::digest(text.as_bytes()) {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 15) as usize] as char);
-    }
-    out
-}
-
 /// The parameters of a call (`OBJECTIVES.md`, _Call parameters_).
 #[derive(Clone, Debug)]
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "each bool is a switch of the call, which a caller sets by name"
-)]
 pub struct Params {
     /// The monomial order. The first variable is the largest in each. Over
     /// Q each prime's run computes in the order as it does over GF(p).
     pub order: MonomialOrder,
+    /// Every other parameter.
+    pub options: Options,
+    /// The form of the basis, which the entry point sets: its text for
+    /// `groebner`, its terms for `groebner_terms`.
+    pub(crate) output: Output,
+}
+
+/// A call's parameters but its monomial order (`Params`).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each bool is a switch of the call, which a caller sets by name"
+)]
+pub struct Options {
+    /// Any but `Threads::Count(1)` is `Error::NotBuilt` in a build without
+    /// the feature `threads`.
     pub threads: Threads,
     /// The one source of every random choice in the call.
     pub seed: u64,
     /// A time limit on the whole call, from its start.
     pub deadline: Option<Duration>,
     pub cancel: Option<Cancel>,
-    /// A ceiling on the process's resident set, in bytes.
+    /// A ceiling on the bytes the process holds from `Allocator` (`held`),
+    /// which must be the program's global allocator.
     pub memory: Option<u64>,
     /// The checker's mode; `Error::NotBuilt` in a build without the
     /// feature `checker`.
@@ -524,6 +688,9 @@ pub struct Params {
     /// Whether the outcome carries the cofactors; `Error::NotBuilt` in a
     /// build without the feature `cofactors`.
     pub cofactors: bool,
+    /// Whether the outcome carries the derivation (`Outcome::derivation`);
+    /// `Error::NotBuilt` in a build without the feature `cofactors`.
+    pub derivation: bool,
     // signature-pruning.18 design-checked -- a switch keeps f4-gfp's engine beside the signature run (not measured)
     /// Whether the run prunes pairs by the signatures of its rows. On by
     /// default: the signature run, which may hand the call over to the
@@ -536,9 +703,9 @@ pub struct Params {
     /// first by 4 or more, at every round that made an element, at every
     /// round of 150 elements or more, and at
     /// every round whose update would form 1,000 S-pairs or more
-    /// (early-handover-time.1, .2, and .5 to .7, threshold-recheck.16,
-    /// input-redundancy-time.7, handover-time.1 to .5, .7, and .8,
-    /// outgrown-round-size.1 to .5, cyclic-9-unsolved.2 to .6,
+    /// (early-handover-time.1, .2, .6, and .7, handover-eight-threads.1 to .3,
+    /// threshold-recheck.16, input-redundancy-time.7, handover-time.1 to .5,
+    /// .7, and .8, outgrown-round-size.1 to .5, cyclic-9-unsolved.2 to .6,
     /// pair-work-handover.1, .2, and .4 to .6, pair-work-ratio.1 and .2).
     /// The plain run goes on from the signature run's work where neither the
     /// trace nor the learner listens and the signature run subtracted
@@ -563,6 +730,13 @@ pub struct Params {
     /// variables its linear generators lead in its other generators, where
     /// that makes them shorter (`substitute::substitute`).
     pub echelon: bool,
+    /// Whether every run at a prime reduces each row on its own, ruling no
+    /// row zero by random draws: neither the plain run's random
+    /// combinations of rows, nor the zero tests of the signature run and of
+    /// a learn's plain run, nor the sketches over GF(2). Off by default. On,
+    /// the basis at a prime is exact; over Q the lift's draws of primes and
+    /// its rational reconstruction stay.
+    pub exact_reduction: bool,
     /// Whether the outcome carries the call report (`Outcome::report`).
     pub report: bool,
     /// Where `report` is on, a writer that takes each report line as the
@@ -573,13 +747,45 @@ pub struct Params {
     pub report_sink: Option<ReportSink>,
 }
 
+/// The form a call returns its basis in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// The canonical basis text.
+    Text,
+    /// The basis and the cofactors as terms.
+    Terms,
+}
+
 impl Params {
-    /// The order, threads, and seed as given, every bound absent, no checker, no
-    /// cofactors, signatures on, the echelon on, and no report.
+    /// The order as given, and the options as `Options::new` sets them.
     #[must_use]
     pub fn new(order: MonomialOrder, threads: Threads, seed: u64) -> Params {
+        Params::of(order, Options::new(threads, seed))
+    }
+
+    fn of(order: MonomialOrder, options: Options) -> Params {
         Params {
             order,
+            options,
+            output: Output::Text,
+        }
+    }
+}
+
+impl Default for Params {
+    /// Grevlex, and the options' defaults.
+    fn default() -> Params {
+        Params::of(MonomialOrder::Grevlex, Options::default())
+    }
+}
+
+impl Options {
+    /// The threads and seed as given, every bound absent, no checker, no
+    /// cofactors, signatures on, the echelon on, no exact reduction, and no
+    /// report.
+    #[must_use]
+    pub fn new(threads: Threads, seed: u64) -> Options {
+        Options {
             threads,
             seed,
             deadline: None,
@@ -587,19 +793,21 @@ impl Params {
             memory: None,
             checker: None,
             cofactors: false,
+            derivation: false,
             signatures: true,
             echelon: true,
+            exact_reduction: false,
             report: false,
             report_sink: None,
         }
     }
 }
 
-impl Default for Params {
-    /// Grevlex, all the machine's threads, and a seed from `random_seed`,
-    /// which `seed` holds for a replay; the rest as `Params::new` sets it.
-    fn default() -> Params {
-        Params::new(MonomialOrder::Grevlex, Threads::All, random_seed())
+impl Default for Options {
+    /// All the machine's threads, and a seed from `random_seed`, which
+    /// `seed` holds for a replay; the rest as `Options::new` sets it.
+    fn default() -> Options {
+        Options::new(Threads::All, random_seed())
     }
 }
 
@@ -615,18 +823,107 @@ pub fn random_seed() -> u64 {
 pub enum Threads {
     /// All the machine has.
     All,
+    /// n threads at most, the call's own among them.
     Count(NonZeroUsize),
 }
 
-/// How the checker rules on the ⟨G⟩ ⊆ ⟨F⟩ direction.
+impl Threads {
+    // q-replays-threads.12 design-checked -- `Threads::All` is the machine's parallelism, and a system that cannot tell it, or refuses a thread the call asks for, fails the call with `Error::Threads`, not one thread in silence (not measured)
+    /// The threads a call may use: n for `Count(n)`, and for `All` what
+    /// `std::thread::available_parallelism` gives, `Error::Threads` where
+    /// the system cannot tell it.
+    pub(crate) fn count(self) -> Result<NonZeroUsize, Error> {
+        match self {
+            Threads::Count(n) => Ok(n),
+            Threads::All => std::thread::available_parallelism().map_err(|_| Error::Threads),
+        }
+    }
+}
+
+/// How the checker rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckerMode {
     Exact,
-    /// Both sides evaluated at `points` random points.
-    Cheap {
-        points: NonZeroU32,
-    },
+    /// A wrong result certified with probability at most the bound, over
+    /// the checker's draws from the operating system's random source
+    /// (`OBJECTIVES.md`, _Checker_; `crate::checker::certify_polled`).
+    Bounded(ErrorBound),
 }
+
+impl CheckerMode {
+    /// The checker at the error bound `error`: `Exact` at 0 and below
+    /// `ErrorBound::FLOOR`, `Bounded` from there to 1, and None for any
+    /// other value, NaN among them. Every entry point reads the checker's
+    /// value through this or `from_value`.
+    #[must_use]
+    pub fn from_error(error: f64) -> Option<CheckerMode> {
+        if error == 0.0 || ErrorBound::below_floor(error) {
+            return Some(CheckerMode::Exact);
+        }
+        ErrorBound::new(error).map(CheckerMode::Bounded)
+    }
+
+    /// The checker the text `value` names: an error bound in any spelling of
+    /// a number, as `from_error` reads it. None for any other text. The
+    /// entry points that read the checker as text read it through this.
+    #[must_use]
+    pub fn from_value(value: &str) -> Option<CheckerMode> {
+        value.parse().ok().and_then(CheckerMode::from_error)
+    }
+}
+
+/// The checker's error bound ε, a float in [`ErrorBound::FLOOR`, 1). A
+/// smaller ε is `CheckerMode::Exact`.
+#[derive(Clone, Copy, Debug)]
+pub struct ErrorBound(f64);
+
+impl ErrorBound {
+    /// The bytes of the seed the checker's draws are expanded from.
+    pub const SEED_BYTES: usize = 32;
+
+    /// 2^−n, n the seed's bits. Over a seed of n bits every probability is
+    /// a multiple of 2^−n, so an input that one seed certifies wrongly is
+    /// certified with at least 2^−n, and no bound below it holds whatever
+    /// the generator.
+    pub const FLOOR: f64 = {
+        let mut floor = 1.0;
+        let mut bit = 0;
+        while bit < u8::BITS as usize * Self::SEED_BYTES {
+            floor /= 2.0;
+            bit += 1;
+        }
+        floor
+    };
+
+    /// The bound `error`; None where it is not a float in [`FLOOR`, 1).
+    #[must_use]
+    pub fn new(error: f64) -> Option<ErrorBound> {
+        (Self::FLOOR..1.0)
+            .contains(&error)
+            .then_some(ErrorBound(error))
+    }
+
+    /// Whether `error` is above 0 and below `FLOOR`: a bound the checker
+    /// keeps by ruling exactly.
+    #[must_use]
+    pub fn below_floor(error: f64) -> bool {
+        error > 0.0 && error < Self::FLOOR
+    }
+
+    #[must_use]
+    pub fn error(self) -> f64 {
+        self.0
+    }
+}
+
+// A bound in (0, 1) is neither NaN nor −0, so its bits are its value.
+impl PartialEq for ErrorBound {
+    fn eq(&self, other: &ErrorBound) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for ErrorBound {}
 
 /// A flag another thread raises to stop a call.
 #[derive(Clone, Debug, Default)]
@@ -648,7 +945,7 @@ impl Cancel {
     }
 }
 
-/// The writer `Params::report_sink` names.
+/// The writer `Options::report_sink` names.
 #[derive(Clone)]
 pub struct ReportSink(Arc<Mutex<dyn Write + Send>>);
 
@@ -683,31 +980,62 @@ impl fmt::Debug for ReportSink {
     }
 }
 
-/// What a call returns.
+/// What a call returns: its basis, its cofactors, and its derivation, the
+/// canonical texts for `groebner` and terms for `groebner_terms`. A bound
+/// that stops the call and the checker's rejection are errors,
+/// `Error::Stopped` and `Error::Rejected`, so an outcome always holds a
+/// basis, one the checker accepted where the call asked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Outcome {
-    /// The canonical basis text, None where a bound stopped the run.
-    pub basis: Option<String>,
-    pub stopped: Option<Stop>,
-    /// The cofactor matrix as text, where the call asked for it.
-    pub cofactors: Option<String>,
-    /// The checker's verdict, None where it did not rule: the call did not
-    /// ask for it, or a bound stopped the call.
-    pub certified: Option<bool>,
-    /// The checker's reason where it rejected the result.
-    pub flaw: Option<String>,
+pub struct Outcome<B = String, C = String, D = String> {
+    pub basis: B,
+    /// The cofactor matrix, where the call asked for it.
+    pub cofactors: Option<C>,
+    /// The derivation of the basis from the generators (`OBJECTIVES.md`,
+    /// _Derivation_), where the call asked for it (`Options::derivation`).
+    pub derivation: Option<D>,
     /// What the run did; zero where the run did not reach a round.
     pub stats: Stats,
-    /// The call report where the call asked for it (`Params::report`): a
+    /// The call report where the call asked for it (`Options::report`): a
     /// line per event of the call, in the order the call met them, from
     /// its `call` line to its `end` line. A call that returns an error
-    /// returns no report.
+    /// other than `Error::Stopped` and `Error::Rejected` returns no report.
     pub report: Option<String>,
     // silent-fallbacks.5 design-checked -- the sink's first write error rides the outcome as text beside the report, not an error of the call at the failed write, a Stop, or an io::ErrorKind
-    /// The first error `Params::report_sink`'s writer returned, after which
+    /// The first error `Options::report_sink`'s writer returned, after which
     /// the call wrote no line to it; None where every line reached it, or
     /// the call had no sink or no report.
     pub sink_error: Option<String>,
+}
+
+/// What a run ends with, which the call turns into its outcome or the
+/// error of a stop or a rejection (`call::settle`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Ended {
+    /// The canonical basis text, None where a bound stopped the run or the
+    /// call asked for terms (`Params::output`).
+    pub(crate) basis: Option<String>,
+    /// The basis as terms where the call asked for them, None where a
+    /// bound stopped the run.
+    pub(crate) terms: Option<terms::Basis>,
+    pub(crate) stopped: Option<Stop>,
+    /// The cofactor matrix as text, where the call asked for it and for the
+    /// basis text.
+    pub(crate) cofactors: Option<String>,
+    /// The cofactor matrix as terms, where the call asked for it and for
+    /// terms.
+    pub(crate) cofactor_terms: Option<terms::Cofactors>,
+    /// The derivation as text, where the call asked for it and for the basis
+    /// text.
+    pub(crate) derivation: Option<String>,
+    /// The derivation as terms, where the call asked for it and for terms;
+    /// boxed, so that every call's `Ended` grows by a word.
+    pub(crate) derivation_terms: Option<Box<terms::Derivation>>,
+    /// The checker's reason where it rejected the result; None where it
+    /// accepted it or did not rule.
+    pub(crate) flaw: Option<String>,
+    pub(crate) stats: Stats,
+    pub(crate) report: Option<String>,
+    pub(crate) sink_error: Option<String>,
 }
 
 // signature-pruning.19 design-checked -- the outcome carries the counts of its rounds (not measured)
@@ -773,17 +1101,29 @@ impl Stop {
     }
 }
 
+/// Where an instance text breaks the grammar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// At a line before the generators, counted from 1: the variables' or
+    /// the characteristic's.
+    Line(usize),
+    /// In a generator.
+    Generator(BadGenerator),
+}
+
 /// Why a call returns no outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The instance text breaks the grammar at `line`, counted from 1.
+    /// The instance text breaks the grammar at `place`, where `expected`
+    /// should stand.
     Syntax {
-        line: usize,
+        place: Place,
         expected: &'static str,
     },
+    /// The generator `at` names `name`, no variable of the instance.
     UnknownVariable {
-        line: usize,
+        at: BadGenerator,
         name: String,
     },
     RepeatedVariable {
@@ -794,20 +1134,20 @@ pub enum Error {
     Characteristic {
         value: String,
     },
-    /// A degree past the widest monomial format, 2^31 − 1: in the instance
-    /// at `line`, or in the run (`None`), the cofactors included.
+    /// A degree past the widest monomial format, 2^31 − 1: in the generator
+    /// `at`, or in the run (`None`), the cofactors included.
     Overflow {
-        line: Option<usize>,
+        at: Option<BadGenerator>,
     },
-    /// More generators, terms, numeric factors, or monomials in the
-    /// instance, or monomials, rows, terms, elements, or record steps in
-    /// the run, than a u32 id numbers, 2^32 − 1; or a term of the instance
-    /// at a line past 2^31 − 1.
+    /// More variables, generators, terms, numeric factors, or monomials in
+    /// the instance, or monomials, rows, terms, elements, or record steps in
+    /// the run, than a u32 id numbers, 2^32 − 1.
     Size,
     // q-zero-denominator.1 design-checked -- over Q a denominator 0 is NoInverse, the error a denominator 0 mod p is over GF(p), not a variant of its own or a syntax error (not measured)
-    /// A denominator at `line` that is 0 mod p over GF(p), or 0 over Q.
+    /// A denominator in the generator `at` that is 0 mod p over GF(p), or 0
+    /// over Q.
     NoInverse {
-        line: usize,
+        at: BadGenerator,
     },
     /// `name` names no order of the family (`MonomialOrder::from_str`), or
     /// it is a block order whose sizes do not fit the instance's variables,
@@ -815,7 +1155,8 @@ pub enum Error {
     Order {
         name: String,
     },
-    /// A memory ceiling where the resident set cannot be read.
+    /// A memory ceiling in a program whose global allocator is not
+    /// `Allocator`.
     Memory,
     /// A deadline or the call report where the system has no clock: wasm32
     /// in a browser.
@@ -841,14 +1182,81 @@ pub enum Error {
         leads: u32,
         verification: u32,
     },
-    /// The call asks for the cofactors or the checker, and the crate was
-    /// built without the Cargo feature `feature` that computes them.
+    /// The call asks for the cofactors or the derivation, the checker, or
+    /// threads other than `Threads::Count(1)`, and the crate was built
+    /// without the Cargo feature `feature` that provides them.
     NotBuilt {
         feature: &'static str,
+    },
+    /// The call asks for what its form of the instance does not offer,
+    /// which `what` names: an instance of terms on no variable, or, on
+    /// FLINT's polynomials, a call without a generator or one that asks for
+    /// the derivation (`flint::groebner`).
+    Unsupported {
+        what: &'static str,
+    },
+    /// `Threads::All` where the system cannot tell its threads, or a thread
+    /// the call asks for that the system refuses to start.
+    Threads,
+    /// The bound `stop` stopped the call. The run's counts, the call report
+    /// where the call asked for it, and the sink's first write error, as an
+    /// outcome carries them (`Outcome`).
+    Stopped {
+        stop: Stop,
+        stats: Stats,
+        report: Option<String>,
+        sink_error: Option<String>,
+    },
+    /// The checker rejected the basis for the reason `flaw`; the rest as
+    /// `Stopped`. The call returns no basis.
+    Rejected {
+        flaw: String,
+        stats: Stats,
+        report: Option<String>,
+        sink_error: Option<String>,
+    },
+    /// The generator `at` of a call on polynomials is of another ring than
+    /// the first generator's.
+    Ring {
+        at: BadGenerator,
     },
 }
 
 impl Error {
+    /// The generator that causes the error, None where none does. A caller
+    /// that writes its polynomials otherwise than the call did replaces the
+    /// string (`BadGenerator::new`).
+    pub fn generator_mut(&mut self) -> Option<&mut BadGenerator> {
+        match self {
+            Error::Syntax {
+                place: Place::Generator(at),
+                ..
+            }
+            | Error::UnknownVariable { at, .. }
+            | Error::Overflow { at: Some(at) }
+            | Error::NoInverse { at }
+            | Error::Ring { at } => Some(at),
+            Error::Syntax {
+                place: Place::Line(_),
+                ..
+            }
+            | Error::Overflow { at: None }
+            | Error::RepeatedVariable { .. }
+            | Error::Characteristic { .. }
+            | Error::Size
+            | Error::Order { .. }
+            | Error::Memory
+            | Error::Clock
+            | Error::Misfit { .. }
+            | Error::Drops { .. }
+            | Error::NotBuilt { .. }
+            | Error::Unsupported { .. }
+            | Error::Threads
+            | Error::Stopped { .. }
+            | Error::Rejected { .. } => None,
+        }
+    }
+
     /// The variant's name, which the call report's `error` line and the
     /// Python module's `grobx.Error` give.
     #[must_use]
@@ -867,6 +1275,11 @@ impl Error {
             Error::Misfit { .. } => "Misfit",
             Error::Drops { .. } => "Drops",
             Error::NotBuilt { .. } => "NotBuilt",
+            Error::Unsupported { .. } => "Unsupported",
+            Error::Threads => "Threads",
+            Error::Stopped { .. } => "Stopped",
+            Error::Rejected { .. } => "Rejected",
+            Error::Ring { .. } => "Ring",
         }
     }
 }
@@ -874,9 +1287,12 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Syntax { line, expected } => write!(f, "line {line}: expected {expected}"),
-            Error::UnknownVariable { line, name } => {
-                write!(f, "line {line}: unknown variable {name}")
+            Error::Syntax { place, expected } => match place {
+                Place::Line(line) => write!(f, "line {line}: expected {expected}"),
+                Place::Generator(at) => write!(f, "expected {expected} in {at}"),
+            },
+            Error::UnknownVariable { at, name } => {
+                write!(f, "unknown variable {name} in {at}")
             }
             Error::RepeatedVariable { name } => write!(f, "variable {name} named twice"),
             Error::Characteristic { value } => write!(
@@ -884,17 +1300,17 @@ impl fmt::Display for Error {
                 "characteristic {value}: the engine takes 0 for Q and the primes below 2^64, \
                  and learns and replays over the primes alone"
             ),
-            Error::Overflow { line: Some(line) } => {
-                write!(f, "line {line}: a degree past the widest monomial format")
+            Error::Overflow { at: Some(at) } => {
+                write!(f, "a degree past the widest monomial format in {at}")
             }
-            Error::Overflow { line: None } => write!(f, "a degree past the widest monomial format"),
+            Error::Overflow { at: None } => write!(f, "a degree past the widest monomial format"),
             Error::Size => write!(
                 f,
-                "more generators, terms, numeric factors, monomials, rows, elements, or record \
-                 steps than a u32 id numbers, 2^32 - 1, or a term at a line past 2^31 - 1"
+                "more variables, generators, terms, numeric factors, monomials, rows, elements, \
+                 or record steps than a u32 id numbers, 2^32 - 1"
             ),
-            Error::NoInverse { line } => {
-                write!(f, "line {line}: a denominator that is 0, or 0 mod p")
+            Error::NoInverse { at } => {
+                write!(f, "a denominator that is 0, or 0 mod p, in {at}")
             }
             Error::Order { name } => {
                 write!(
@@ -902,7 +1318,10 @@ impl fmt::Display for Error {
                     "monomial order {name:?}: no order of the family on these variables"
                 )
             }
-            Error::Memory => write!(f, "a memory ceiling where the resident set cannot be read"),
+            Error::Memory => write!(
+                f,
+                "a memory ceiling where the global allocator is not grobx::Allocator"
+            ),
             Error::Clock => write!(
                 f,
                 "a deadline or the call report where the system has no clock"
@@ -926,6 +1345,13 @@ impl fmt::Display for Error {
                 "{feature}: not implemented in this build, which leaves out the Cargo feature \
                  {feature}"
             ),
+            Error::Unsupported { what } => write!(f, "{what}: not offered"),
+            Error::Threads => write!(f, "threads the system cannot tell or refuses to start"),
+            Error::Stopped { stop, .. } => {
+                write!(f, "the {name} bound stopped the call", name = stop.name())
+            }
+            Error::Rejected { flaw, .. } => write!(f, "the checker rejected the basis: {flaw}"),
+            Error::Ring { at } => write!(f, "another ring than the first generator's in {at}"),
         }
     }
 }

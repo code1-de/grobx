@@ -23,7 +23,7 @@ use crate::monomial::{Dense4, Dense8, Dense16, Dense32, Format, SUPPORT_BITS, WI
 use crate::order::{Grevlex, Lex, Order};
 use crate::packed_tests::mono;
 use crate::pairs::{self, INDEX_FORCED, Pair, PairSet, SPLIT_BOUNDS};
-use crate::shared_tests::{CASE_DEADLINE, below, rng};
+use crate::shared_tests::{CASE_DEADLINE, below, rng, stop_of};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{boolean, cubics, placed, random_system};
 use crate::trace::NoTrace;
@@ -383,10 +383,7 @@ pub(crate) fn as_without(name: &str, text: &str, p: &Params) -> Option<Outcome> 
             o
         })
         .collect();
-    let stopped = |o: &Result<Outcome, Error>| match o {
-        Ok(o) => o.stopped.is_some(),
-        Err(_) => false,
-    };
+    let stopped = |o: &Result<Outcome, Error>| o.as_ref().err().and_then(stop_of).is_some();
     if got.iter().any(stopped) {
         return None;
     }
@@ -396,14 +393,11 @@ pub(crate) fn as_without(name: &str, text: &str, p: &Params) -> Option<Outcome> 
         assert_eq!(other, on, "{name} in {order}: on and {forced}\n{text}");
     }
     let on = on.unwrap_or_else(|e| panic!("{name} in {order}: {e:?}\n{text}"));
-    if p.cofactors {
-        assert_eq!(
-            on.certified,
-            Some(true),
-            "{name} in {order}: {flaw:?}",
-            flaw = on.flaw
-        );
-    }
+    // An outcome of a call with the checker is certified.
+    assert!(
+        !p.options.cofactors || p.options.checker.is_some(),
+        "{name} in {order}: a call with cofactors asks for the checker"
+    );
     Some(on)
 }
 
@@ -442,29 +436,26 @@ pub(crate) fn systems_on(n: usize) -> Vec<(String, String)> {
 
 /// Test 5: gf2-update-rest-time.1, .3, .7 to .9. On 33 to 140 variables,
 /// over GF(2), GF(7), GF(65521), and ℚ, in grevlex, lex, and `block:1`,
-/// with and without cofactors, signatures on and off: the call with the
-/// indexes returns the outcome of the call without them, certified where
-/// it tracks cofactors; compared on at least nine calls in ten.
+/// signatures on and off: the call with the indexes returns the outcome of
+/// the call without them; compared on at least nine calls in ten. Test 6
+/// carries the calls with cofactors.
 #[test]
 fn calls_with_and_without_the_indexes() {
     let (mut compared, mut total) = (0, 0);
     for n in [33, 64, 65, 128, 129, 140] {
         for (name, text) in systems_on(n) {
             for order in ["grevlex", "lex", "block:1"] {
-                for cofactors in [false, true] {
-                    for signatures in [true, false] {
-                        let mut p = params(order, cofactors);
-                        if built(&p).is_err() {
-                            continue;
-                        }
-                        p.signatures = signatures;
-                        p.deadline = Some(CASE_DEADLINE);
-                        total += 1;
-                        let case =
-                            format!("{name}, cofactors {cofactors}, signatures {signatures}");
-                        if as_without(&case, &text, &p).is_some() {
-                            compared += 1;
-                        }
+                for signatures in [true, false] {
+                    let mut p = params(order, false);
+                    if built(&p).is_err() {
+                        continue;
+                    }
+                    p.options.signatures = signatures;
+                    p.options.deadline = Some(CASE_DEADLINE);
+                    total += 1;
+                    let case = format!("{name}, signatures {signatures}");
+                    if as_without(&case, &text, &p).is_some() {
+                        compared += 1;
                     }
                 }
             }
@@ -493,11 +484,11 @@ fn the_edge_cases_past_32_variables() {
                     let case = format!("edge case {k} over {p} on {n}, cofactors {cofactors}");
                     let got = as_without(&case, &text, &params)
                         .unwrap_or_else(|| panic!("{case}: no deadline stops it"));
-                    let basis = got.basis.as_deref();
+                    let basis = got.basis.as_str();
                     match k {
-                        0..=2 => assert_eq!(basis, Some("[]:\n"), "{case}"),
-                        3 => assert_eq!(basis, Some("[1]:\n"), "{case}"),
-                        _ => assert!(basis.is_some_and(|b| b != "[1]:\n"), "{case}: {basis:?}"),
+                        0..=2 => assert_eq!(basis, "[]:\n", "{case}"),
+                        3 => assert_eq!(basis, "[1]:\n", "{case}"),
+                        _ => assert_ne!(basis, "[1]:\n", "{case}"),
                     }
                 }
             }

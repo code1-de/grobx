@@ -3,7 +3,7 @@
 //! operations subtracted, and over rounds of the tuning set's signature
 //! runs (`iterations/0080-pair-work-ratio/plan.md`, _Test code_, 1 and 2).
 
-use crate::f4::{Handover, PAIR_WORK, PAIRS, pairs_formed};
+use crate::f4::{EARLY_ZEROS, Handover, PAIR_WORK, PAIRS, pairs_formed};
 
 /// The multiple pair-work-handover.3 named, withdrawn: the rounds of test
 /// 2 that hand over read less than it.
@@ -32,7 +32,7 @@ fn pair_work(h: &mut Handover, pairs: u64, subtracted: u64) -> (bool, Option<boo
 fn the_pair_work_test_hands_over_at_the_entries() {
     assert_eq!(PAIR_WORK, 1);
     assert_eq!(PAIRS, 1_000);
-    let mut h = Handover::new(true);
+    let mut h = Handover::new(true, EARLY_ZEROS);
     // .2: 999 S-pairs are too few to read, against any entries.
     assert_eq!(pair_work(&mut h, 999, 0), (false, None, None));
     assert_eq!(pair_work(&mut h, 999, 998), (false, None, None));
@@ -93,7 +93,7 @@ fn rounds_of_the_tuning_set() {
         let pairs = pairs_formed(made, basis);
         assert!(pairs < WITHDRAWN * subtracted, "{stem}: {pairs}");
         assert_eq!(
-            pair_work(&mut Handover::new(true), pairs, subtracted),
+            pair_work(&mut Handover::new(true, EARLY_ZEROS), pairs, subtracted),
             (true, Some(true), Some(pairs)),
             "{stem}"
         );
@@ -111,7 +111,7 @@ fn rounds_of_the_tuning_set() {
         let pairs = pairs_formed(made, basis);
         assert!(pairs >= PAIRS, "{stem}: {pairs}");
         assert_eq!(
-            pair_work(&mut Handover::new(true), pairs, subtracted),
+            pair_work(&mut Handover::new(true, EARLY_ZEROS), pairs, subtracted),
             (false, Some(false), Some(pairs)),
             "{stem}"
         );

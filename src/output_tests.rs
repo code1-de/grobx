@@ -470,12 +470,13 @@ mod wired {
                 let ints: Vec<BigInt> = (0..len).map(|_| integer(&mut r)).collect();
                 let terms: Vec<(BigInt, BigUint)> =
                     ints.iter().map(|i| (i.clone(), BigUint::one())).collect();
-                let mut out = String::from("pre");
+                let mut out = b"pre".to_vec();
                 write_poly_q(
                     &mut out,
                     &names,
                     &exponents,
                     &ints,
+                    false,
                     &mut Budget::unbounded(),
                 )
                 .expect("a budget without bounds never stops");
@@ -483,7 +484,7 @@ mod wired {
                     "pre{reference}",
                     reference = reference_q(&names, &exponents, &terms)
                 );
-                assert_eq!(out, want, "{n} variables, case {k}");
+                assert_eq!(out, want.as_bytes(), "{n} variables, case {k}");
                 // Rationals, with denominators below and past 2^64.
                 let rats: Vec<Rational> = (0..len)
                     .map(|_| {
@@ -514,20 +515,21 @@ mod wired {
                 assert_eq!(out, want, "{n} variables, rationals, case {k}");
             }
             // No term, and only zero terms.
-            let mut out = String::new();
-            write_poly_q(&mut out, &names, &[], &[], &mut Budget::unbounded())
+            let mut out = Vec::new();
+            write_poly_q(&mut out, &names, &[], &[], false, &mut Budget::unbounded())
                 .expect("a budget without bounds never stops");
-            assert_eq!(out, "0");
-            let mut out = String::new();
+            assert_eq!(out, b"0");
+            let mut out = Vec::new();
             write_poly_q(
                 &mut out,
                 &names,
                 &vec![0; 2 * n],
                 &[BigInt::zero(), BigInt::zero()],
+                false,
                 &mut Budget::unbounded(),
             )
             .expect("a budget without bounds never stops");
-            assert_eq!(out, "0");
+            assert_eq!(out, b"0");
         }
     }
 
@@ -579,12 +581,11 @@ mod wired {
     /// The image of a run over `text`'s own prime, below 2^31.
     fn image(text: &str, params: &Params) -> Image {
         let header = Header::read(text, &mut Budget::unbounded()).unwrap();
-        let p: u64 = header.characteristic.parse().unwrap();
+        let p = header.characteristic.value().unwrap();
         let named = params.order.clone();
         let mut budget = Budget::new(Instant::now(), params).unwrap();
         let got = image_in(
             Gf31::new(p).unwrap(),
-            text,
             params,
             None,
             &named,
@@ -659,12 +660,12 @@ mod wired {
                     Threads::Count(1.try_into().unwrap()),
                     3,
                 );
-                params.cofactors = cofactors;
+                params.options.cofactors = cofactors;
                 if built(&params).is_err() {
                     continue;
                 }
                 let outcome = crate::groebner(text, &params).unwrap();
-                let basis = outcome.basis.as_deref().unwrap();
+                let basis = outcome.basis.as_str();
                 let image = image(text, &params);
                 let mut leads = Vec::new();
                 let mut tails = Vec::new();
@@ -711,7 +712,7 @@ mod wired {
         for n in [1, 3, 9, 17] {
             let owned = names(n);
             let names: Vec<&str> = owned.iter().map(std::string::String::as_str).collect();
-            let mut text = String::from("[");
+            let mut text = b"[".to_vec();
             let mut bound = 4;
             for k in 0..40 {
                 let len = 1 + k % 9;
@@ -728,7 +729,7 @@ mod wired {
                 }
                 let ints: Vec<BigInt> = (0..len).map(|_| integer(&mut r)).collect();
                 if k > 0 {
-                    text.push_str(",\n");
+                    text.extend_from_slice(b",\n");
                     bound += 2;
                 }
                 write_poly_q(
@@ -736,6 +737,7 @@ mod wired {
                     &names,
                     &exponents,
                     &ints,
+                    false,
                     &mut Budget::unbounded(),
                 )
                 .expect("a budget without bounds never stops");
@@ -744,7 +746,7 @@ mod wired {
                     .map(|c| term_bound_q(monomial_longest(&names), c.bits()))
                     .sum::<usize>();
             }
-            text.push_str("]:\n");
+            text.extend_from_slice(b"]:\n");
             assert!(
                 text.len() <= bound,
                 "{n} variables: {len} > {bound}",

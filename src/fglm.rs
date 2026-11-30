@@ -8,9 +8,11 @@
 //! a staircase is closed under division, so a monomial of degree d in it has
 //! at least d + 1 divisors in it.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, PROBE, Site};
 use crate::cofactors::{Cofactors, Quotient};
 use crate::field::Field;
@@ -218,6 +220,7 @@ pub(crate) fn staircase<M: Format, O: Order<M>>(
         let monomial = st.monomials[position];
         // A product's lookup in the table and among the places.
         let mut units = variable_count * 2 * PROBE;
+        blocks::room_for(&st.next, variable_count)?;
         for variable in 0..variable_count {
             let product = table.mul(st.variables[variable], monomial, budget)?;
             let place = if let Some(&known) = st.place.get(&product) {
@@ -225,6 +228,7 @@ pub(crate) fn staircase<M: Format, O: Order<M>>(
             } else {
                 units += leads.len();
                 let new_place = if leads.iter().any(|&lead| table.divides(lead, product)) {
+                    blocks::room_for(&st.border, 1)?;
                     st.border.push(product);
                     Place::Border(BorderId::at(st.border.len() - 1))
                 } else {
@@ -236,9 +240,11 @@ pub(crate) fn staircase<M: Format, O: Order<M>>(
                     if st.monomials.len() as u64 >= u64::from(M::MAX_DEGREE) {
                         return Err(Halt::Overflow);
                     }
+                    blocks::room_for(&st.monomials, 1)?;
                     st.monomials.push(product);
                     Place::Inside(MonoId::at(st.monomials.len() - 1))
                 };
+                blocks::room_for_map(&st.place, 1)?;
                 st.place.insert(product, new_place);
                 new_place
             };
@@ -343,10 +349,10 @@ fn product<F: Field>(
 // fglm-lex.7 practice-checked: multiplication matrices (matricial FGLM) -- the normal forms of G₁'s border monomials are computed once, before the change, in increasing grevlex, by Matphi's recurrence, not the normal form of x_i·p computed by reduction modulo G₁ when the change needs it
 /// The multiplication table: the normal form of every border monomial of
 /// `staircase` modulo `basis`, the reduced basis it is the staircase of, as
-/// a row over the staircase, by the border's index. Each border row added
-/// ticks the budget, and the lookups of the leading monomials, of a tail's
-/// terms, and of a monomial's quotients spend `PROBE` units each, at
-/// `Site::Fglm`, beside what `product` spends. `Halt::Misfit(0)` where a
+/// a row over the staircase, by the border's index. The lookups of the
+/// leading monomials, of a tail's terms, and of a monomial's quotients
+/// spend `PROBE` units each, at `Site::Fglm`, beside what `product` ticks
+/// and spends. `Halt::Misfit(0)` where a
 /// tail monomial of `basis` lies outside the staircase: `basis` is not
 /// reduced.
 pub(crate) fn border_forms<F: Field, M: Format>(
@@ -358,6 +364,7 @@ pub(crate) fn border_forms<F: Field, M: Format>(
 ) -> Result<Vec<Row<F>>, Halt> {
     let st = staircase;
     let n = st.variables.len();
+    blocks::room_of_map::<(MonoId, usize)>(basis.len())?;
     let leads: HashMap<MonoId, usize> = basis
         .iter()
         .enumerate()
@@ -474,6 +481,12 @@ struct Candidates {
     map: HashMap<MonoId, Candidate>,
 }
 
+/// An order as its comparison of two monomials. The change and the division
+/// take their orders so, behind a `dyn`: they are cold beside the reduction,
+/// and an instance of each per pair of orders was a large share of the
+/// binary's code.
+pub(crate) type Compare<'a, M> = &'a dyn Fn(&Table<M>, MonoId, MonoId) -> Ordering;
+
 /// The levels of a binary heap of `len` ids: the comparisons a push or a
 /// pop makes at most.
 fn levels(len: usize) -> usize {
@@ -485,10 +498,10 @@ impl Candidates {
     /// at index `from`. Spends at `Site::Fglm` per variable `PROBE` units a
     /// product and a lookup, and for the monomial's push and its later pop
     /// (`pop`) two `PROBE` for the map and two units per level of the heap.
-    fn insert<M: Format, O: Order<M>>(
+    fn insert<M: Format>(
         &mut self,
         table: &mut Table<M>,
-        target: &O,
+        target: Compare<M>,
         variables: &[MonoId],
         m: MonoId,
         from: MonoId,
@@ -506,7 +519,7 @@ impl Candidates {
                 from,
             };
             self.map.insert(t, c);
-            push(&mut self.heap, t, |a, b| table.cmp(target, a, b).is_lt());
+            push(&mut self.heap, t, |a, b| target(table, a, b).is_lt());
         }
         // call-stop-latency.32 design-checked -- FGLM's steps spend the elements their scans, sorts, reads, and searches visit beside their ticks, PROBE units a random read of the table, a place, or the multiplication table and a unit per level of a heap, not a tick per step alone (fglm-lex.17) (log 0138-7)
         // call-stop-latency.70 design-checked -- a monomial pushed onto a heap of FGLM spends its pop beside its push, two units per level of the heap and PROBE for its map's entry, not the pop spending its own levels (log 0138-7)
@@ -518,12 +531,12 @@ impl Candidates {
     /// The least monomial waiting, and its candidate. A monomial taken does
     /// not come back: every monomial inserted after it is larger. Its
     /// insertion spent its pop.
-    fn pop<M: Format, O: Order<M>>(
+    fn pop<M: Format>(
         &mut self,
         table: &Table<M>,
-        target: &O,
+        target: Compare<M>,
     ) -> Option<(MonoId, Candidate)> {
-        let m = pop(&mut self.heap, |a, b| table.cmp(target, a, b).is_lt())?;
+        let m = pop(&mut self.heap, |a, b| target(table, a, b).is_lt())?;
         #[allow(
             clippy::expect_used,
             reason = "the heap and the map gain and lose a monomial together"
@@ -578,6 +591,38 @@ where
     M: Format,
     O1: Order<M>,
     O2: Order<M>,
+    C: Cofactors<F, M>,
+{
+    change_by(
+        field,
+        table,
+        &|table, a, b| table.cmp(source, a, b),
+        &|table, a, b| table.cmp(target, a, b),
+        staircase,
+        elements,
+        cof,
+        budget,
+    )
+}
+
+/// `change` with its orders as their comparisons.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the field, the table, the two orders, the staircase, the elements and their cofactors, and the budget, none of which belongs with another"
+)]
+fn change_by<F, M, C>(
+    field: &F,
+    table: &mut Table<M>,
+    source: Compare<M>,
+    target: Compare<M>,
+    staircase: &Staircase,
+    elements: Elements<F, Rank1, C::Element>,
+    cof: &mut C,
+    budget: &mut Budget,
+) -> Result<Elements<F, Rank1, C::Element>, Halt>
+where
+    F: Field,
+    M: Format,
     C: Cofactors<F, M>,
 {
     // fglm-lex.17 design-checked -- the change ticks the budget once per row operation and per division step, and checks it fully at its start, not a full check once per tested monomial (not measured)
@@ -675,11 +720,10 @@ where
             for (&k, &coef) in a.cols.iter().zip(&a.coefs) {
                 terms.push((stair[k.index()], field.neg(coef)));
             }
-            made.push(sort::poly(
+            made.push(sort::poly_by(
                 &mut terms,
                 field,
-                table,
-                target,
+                |a, b| target(table, a, b),
                 (),
                 budget,
                 Site::Fglm,
@@ -746,17 +790,16 @@ where
 /// its product, two `PROBE` for the remainder's map, and two units per
 /// level of the heap for a push and its pop, whether the product is pushed
 /// or met in the remainder.
-pub(crate) fn divide<F: Field, M: Format, O: Order<M>>(
+pub(crate) fn divide<F: Field, M: Format>(
     field: &F,
     table: &mut Table<M>,
-    order: &O,
+    order: Compare<M>,
     g: &Poly<F, Rank1>,
     basis: &[Poly<F, Rank1>],
     budget: &mut Budget,
 ) -> Result<Vec<Quotient<F>>, Halt> {
     let zero = F::Coef::default();
-    let first =
-        |table: &Table<M>, left: MonoId, right: MonoId| table.cmp(order, left, right).is_gt();
+    let first = |table: &Table<M>, left: MonoId, right: MonoId| order(table, left, right).is_gt();
     // fglm-lex.13 design-checked -- the division keeps its remainder in a hash map from monomial id to coefficient, with a max-heap of the ids under the order, not a geobucket or a heap of the terms of the products q_u·g_u (not measured)
     // A monomial once taken off the heap does not come back: every monomial
     // pushed after it is smaller. Its entry in `rest` goes with it.

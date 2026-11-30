@@ -17,8 +17,8 @@ use crate::budget::Budget;
 use crate::cofactors::NoCofactors;
 use crate::field::{Field, Gf2};
 use crate::halt::Halt;
-use crate::id::{ElementId, MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, Matrix, Pivot, Reduction};
+use crate::id::{ElementId, MonoId, Pivot, RowId, RowSource};
+use crate::matrix::{self, Buffers, Combine, Matrix, Reduction};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
@@ -28,6 +28,7 @@ use crate::packed::{
 use crate::poly::{Basis, Poly};
 use crate::shared_tests::{budget, passed_after};
 use crate::signature_zero_tests::{Made, Round, made};
+use crate::sweep::Reduced;
 use crate::systems::Rng;
 use crate::table::Table;
 
@@ -56,15 +57,51 @@ pub(crate) fn forced<T>(packs: bool, f: impl FnOnce() -> T) -> T {
 /// reducer's column, the first at the first column. Every row's tail is a
 /// random set of the columns right of its lead, each kept with probability
 /// `density` in 8, and the first given row's tail holds every K column, so
-/// that each is a column of the matrix.
+/// that each is a column of the matrix. `gf2_packed_reduce_threads_levels_tests.rs`
+/// and `gf2_packed_reduce_threads_batch_tests.rs` take it too.
 pub(crate) struct Plain {
-    field: Gf2,
-    basis: Basis<Gf2, Rank1>,
-    matrix: Matrix,
+    pub(crate) field: Gf2,
+    pub(crate) basis: Basis<Gf2, Rank1>,
+    pub(crate) matrix: Matrix,
 }
 
 impl Plain {
     pub(crate) fn new(seed: u64, early: usize, k: usize, given: usize, density: u64) -> Plain {
+        Plain::build(seed, early, k, given, density, (false, 0))
+    }
+
+    /// `new`'s matrix, whose given rows 1 to `again` are the first given row
+    /// again, so that they reduce to zero right after it.
+    /// `gf2_packed_reduce_threads_batch_tests.rs` takes it.
+    pub(crate) fn repeated(
+        seed: u64,
+        early: usize,
+        k: usize,
+        given: usize,
+        density: u64,
+        again: usize,
+    ) -> Plain {
+        Plain::build(seed, early, k, given, density, (false, again))
+    }
+
+    /// A plain round's matrix as `new` draws it, of tails of density 4 in 8,
+    /// whose reducer rows form a chain: each reducer row's tail holds, of the
+    /// columns a reducer leads, the next one right of its lead alone, so that
+    /// each early pivot's reduced row needs the next one's.
+    pub(crate) fn chain(seed: u64, early: usize, k: usize, given: usize) -> Plain {
+        Plain::build(seed, early, k, given, 4, (true, 0))
+    }
+
+    /// `new`'s matrix, its reducer rows a chain where `chain` holds, and its
+    /// given rows 1 to `again` the first one.
+    fn build(
+        seed: u64,
+        early: usize,
+        k: usize,
+        given: usize,
+        density: u64,
+        (chain, again): (bool, usize),
+    ) -> Plain {
         let field = Gf2::new();
         let mut rng = Rng::new(seed ^ 0x9fa0);
         let mut table = Table::new(
@@ -109,10 +146,26 @@ impl Plain {
         let leads: Vec<usize> = (0..width).filter(|&c| reduced[c]).collect();
         let mut basis: Basis<Gf2, Rank1> = Basis::new();
         let one = table.intern(&[0; 4], &mut Budget::unbounded()).unwrap();
-        let element = |lead: usize, all_k: bool, rng: &mut Rng, basis: &mut Basis<Gf2, Rank1>| {
+        // The reducer's column next right of each column, where one is.
+        let next: Vec<Option<usize>> = (0..width)
+            .map(|c| (c + 1..width).find(|&d| reduced[d]))
+            .collect();
+        // A row leading at `lead`, its tail holding every K column where
+        // `all_k` holds, and in a chain a reducer row's tail the next
+        // reducer's column alone of the reducers' columns.
+        let element = |lead: usize,
+                       (all_k, reducer): (bool, bool),
+                       rng: &mut Rng,
+                       basis: &mut Basis<Gf2, Rank1>| {
             let mut terms = vec![(columns[lead], field.coef(1))];
+            let linked = chain && reducer;
             for c in lead + 1..width {
-                if (all_k && !reduced[c]) || rng.below(8) < density {
+                let kept = if linked && reduced[c] {
+                    next[lead].is_some_and(|d| d == c)
+                } else {
+                    (all_k && !reduced[c]) || rng.below(8) < density
+                };
+                if kept {
                     terms.push((columns[c], field.coef(1)));
                 }
             }
@@ -130,10 +183,13 @@ impl Plain {
             } else {
                 leads[rng.below(leads.len() as u64) as usize]
             };
-            rows.push(element(lead, i == 0, &mut rng, &mut basis));
+            rows.push(element(lead, (i == 0, false), &mut rng, &mut basis));
+        }
+        for i in 1..=again {
+            rows[i] = rows[0];
         }
         for &lead in &leads {
-            rows.push(element(lead, false, &mut rng, &mut basis));
+            rows.push(element(lead, (false, true), &mut rng, &mut basis));
         }
         let mut matrix = matrix::build_rows(
             &mut table,
@@ -166,6 +222,19 @@ impl Plain {
         budget: &mut Budget,
         bufs: &mut Buffers<Gf2>,
     ) -> Result<Reduction<Gf2>, Halt> {
+        self.reduce_drawn(full, None, budget, bufs)
+    }
+
+    /// As `reduce_in`, the round's draws from `combine` where it is Some, so
+    /// that the round takes the sketches where their rule takes them.
+    /// `gf2_packed_reduce_threads_batch_tests.rs` takes it too.
+    pub(crate) fn reduce_drawn(
+        &self,
+        full: bool,
+        combine: Option<&mut Combine>,
+        budget: &mut Budget,
+        bufs: &mut Buffers<Gf2>,
+    ) -> Result<Reduction<Gf2>, Halt> {
         matrix::reduce::<Gf2, Dense16, Rank1, NoCofactors>(
             &self.field,
             &self.basis,
@@ -173,7 +242,7 @@ impl Plain {
             &mut NoCofactors,
             budget,
             full,
-            None,
+            combine,
             bufs,
             None,
             None,
@@ -186,11 +255,23 @@ impl Plain {
 pub(crate) const K: [usize; 6] = [0, 1, 63, 64, 65, 130];
 
 /// Test 7: `matrix::reduce` over `Gf2` with `PACK_FORCED` on and off, on
-/// plain rounds of each K of `K`, sparse and dense tails, with the
+/// plain rounds of each K of `K`, sparse and dense tails, and on a round
+/// whose reducer rows form a chain (`Plain::chain`), whose walk takes each
+/// early pivot's reduced row after the next one's, with the
 /// back-substitution and without: one outcome. A round of K = 0 reduces
 /// every row to zero.
 #[test]
 fn packed_plain_rounds() {
+    let chain = Plain::chain(0x9fe0, 120, 70, 24);
+    for full in [false, true] {
+        let sparse = forced(false, || chain.reduce(full, &mut budget())).unwrap();
+        let packed = forced(true, || chain.reduce(full, &mut budget())).unwrap();
+        assert!(
+            packed.packed.is_some(),
+            "a chain, full {full}: the round packs"
+        );
+        assert_eq!(outcome(&packed), outcome(&sparse), "a chain, full {full}");
+    }
     for (i, &k) in K.iter().enumerate() {
         for seed in 0..6u64 {
             for density in [1, 4] {
@@ -223,7 +304,8 @@ fn packed_plain_rounds() {
 /// reduction shows: a reducer row that sets its column's pivot after the
 /// first reductant in signature order, a reducer row reduced as a
 /// reductant, and a reducer row dropped for its signature.
-fn cases(reduction: &Reduction<Gf2>, given: usize) -> [bool; 3] {
+/// `unshared_rounds_eight_threads_packed_tests.rs` takes it too.
+pub(crate) fn cases(reduction: &Reduction<Gf2>, given: usize) -> [bool; 3] {
     let at = |r: RowId| reduction.taken.iter().position(|&q| q == r).unwrap();
     let first = reduction
         .taken
@@ -256,6 +338,12 @@ fn cases(reduction: &Reduction<Gf2>, given: usize) -> [bool; 3] {
     [late, !reduced.is_empty(), dropped]
 }
 
+/// The shapes of test 8's signature rounds: elements, reducer rows,
+/// reductants, and the tail's copies.
+/// `unshared_rounds_eight_threads_packed_tests.rs` takes them too.
+pub(crate) const SHAPES: [(usize, usize, usize, usize); 3] =
+    [(8, 16, 8, 4), (12, 24, 16, 6), (20, 48, 32, 12)];
+
 /// Test 8: `matrix::reduce_sig` over `Gf2` with `PACK_FORCED` on and off
 /// on random signature rounds with tails: one outcome; among the rounds a
 /// reducer row set after the first reductant, a reducer row reduced as a
@@ -264,9 +352,7 @@ fn cases(reduction: &Reduction<Gf2>, given: usize) -> [bool; 3] {
 fn packed_signature_rounds() {
     let mut seen = [false; 3];
     for seed in 0..24u64 {
-        for (elements, reducers, reductants, tail) in
-            [(8, 16, 8, 4), (12, 24, 16, 6), (20, 48, 32, 12)]
-        {
+        for (elements, reducers, reductants, tail) in SHAPES {
             for long in [false, true] {
                 let round = Round::random(
                     Gf2::new(),
@@ -415,7 +501,7 @@ fn the_entries_a_packed_round_spends() {
         )
     })
     .unwrap();
-    let monomials = |r: &matrix::Reduced<Gf2>| -> Vec<MonoId> {
+    let monomials = |r: &Reduced<Gf2>| -> Vec<MonoId> {
         r.cols.iter().map(|x| matrix.monomials[x.index()]).collect()
     };
     let made: Vec<Vec<MonoId>> = reduction.made.iter().map(monomials).collect();

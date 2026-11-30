@@ -5,11 +5,9 @@
 //! split's least return the basis the exact checker certifies
 //! (`iterations/0156-gf2-split-rest-time/plan.md`, _Test code_, 1 to 4).
 
-use crate::gf2_bound_losses_tests::{certified, systems};
+use crate::gf2_wide_round_time_tests::lowered_calls;
 use crate::pairs::{SPLIT_LEAST, SPLIT_TAKE};
-use crate::split_piece_time_tests::{D, World, monomials, outcome, reported, step};
-use crate::systems::cubics;
-use crate::{CheckerMode, MonomialOrder};
+use crate::split_piece_time_tests::{D, World, monomials, step};
 
 /// The lowered splits of test 4, the most pairs a selection takes whole
 /// and the pairs a split takes, each with room for a repeat between them.
@@ -104,45 +102,9 @@ fn the_first_split_keeps_its_least() {
     step(&mut w, "5 within the least after 4", 5, t, l - t);
 }
 
-/// Test 4: gf2-split-rest-time.1 and .2 in calls. Over GF(2), in grevlex,
-/// the boolean systems and the edge cases of `gf2_bound_losses_tests` and
-/// cubic systems on 8 to 10 variables, with the signatures off and on, and
-/// with cofactors and the exact checker: every call under each split of
-/// `LOWERED` returns the basis the exact checker certifies, and with the
-/// checker on it is certified.
+/// Test 4: gf2-split-rest-time.1 and .2 in calls, the calls of
+/// `gf2_wide_round_time_tests::lowered_calls` under each split of `LOWERED`.
 #[test]
 fn lowered_rests_over_gf2_leave_every_basis() {
-    let mut texts = systems(true);
-    texts.extend((8..=10usize).map(|n| {
-        let m = 2 * n;
-        (format!("cubics({n}, {m})"), cubics(n, m, 0x1575 + n as u64))
-    }));
-    for (i, (name, text)) in texts.iter().enumerate() {
-        let seed = 0x1576 ^ i as u64;
-        let want = certified(name, text, seed);
-        for bounds in LOWERED {
-            for signatures in [false, true] {
-                let mut params = reported(MonomialOrder::Grevlex, seed);
-                params.signatures = signatures;
-                let got = outcome(text, &params, Some(bounds))
-                    .unwrap_or_else(|| panic!("{name}, {bounds:?}: the call failed"));
-                assert_eq!(
-                    got.basis.as_deref(),
-                    Some(want.as_str()),
-                    "{name}, {bounds:?}, signatures {signatures}"
-                );
-            }
-            let mut params = reported(MonomialOrder::Grevlex, seed);
-            params.cofactors = true;
-            params.checker = Some(CheckerMode::Exact);
-            let got = outcome(text, &params, Some(bounds))
-                .unwrap_or_else(|| panic!("{name}, {bounds:?}, cofactors: the call failed"));
-            assert_eq!(got.certified, Some(true), "{name}, {bounds:?}: certified");
-            assert_eq!(
-                got.basis.as_deref(),
-                Some(want.as_str()),
-                "{name}, {bounds:?}, cofactors"
-            );
-        }
-    }
+    lowered_calls(&LOWERED, 0x1575, 0x1576);
 }

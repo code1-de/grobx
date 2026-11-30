@@ -291,11 +291,12 @@ fn check_hashes<M: Format>(seed: u64, per: usize) {
                     "interned on {n}: {e:?}"
                 );
             }
+            let mut words = vec![M::Word::default(); table.format().words()];
             let degree = table
-                .form_quotient(ids[0], ids[1], ids[2])
+                .form_quotient_words(ids[0], ids[1], ids[2], &mut words)
                 .unwrap_or_else(|o| panic!("{draw:?}: {o:?}"));
             let formed = table
-                .intern_formed(degree, &mut b)
+                .intern_words(&words, degree, &mut b)
                 .unwrap_or_else(|limit| panic!("{draw:?}: {limit:?}"));
             assert_eq!(exponents(&table, formed), want, "formed on {n}: {draw:?}");
             assert_eq!(

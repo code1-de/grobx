@@ -25,30 +25,46 @@ pub(crate) fn bounds() -> Vec<Option<u64>> {
 /// 9 to 13, m = n + 2 and m = 2n, by name, and where `edge` holds the
 /// edge cases on x, y, z.
 pub(crate) fn systems(edge: bool) -> Vec<(String, String)> {
+    systems_up_to(13, edge)
+}
+
+/// The systems of `systems` with n at most `last`.
+pub(crate) fn systems_up_to(last: usize, edge: bool) -> Vec<(String, String)> {
     let mut systems = Vec::new();
-    for n in 9..=13usize {
+    for n in 9..=last {
         for m in [n + 2, 2 * n] {
-            let seed = 0xb0b0 + (n * 32 + m) as u64;
-            systems.push((format!("boolean({n}, {m}, {seed:#x})"), boolean(n, m, seed)));
+            systems.push(system(n, m));
         }
     }
     if edge {
-        for (k, gens) in EDGE.iter().enumerate() {
-            systems.push((format!("edge case {k}"), format!("x,y,z\n2\n{gens}\n")));
-        }
+        systems.extend(edge_cases());
     }
     systems
 }
 
-/// The basis of the call of `text` with cofactors and signatures off,
-/// which the exact checker certifies.
+/// The system `boolean(n, m, seed)` of `systems`, by name, with the seed
+/// `systems` gives it.
+fn system(n: usize, m: usize) -> (String, String) {
+    let seed = 0xb0b0 + (n * 32 + m) as u64;
+    (format!("boolean({n}, {m}, {seed:#x})"), boolean(n, m, seed))
+}
+
+/// The edge cases on x, y, z of `systems`, by name.
+pub(crate) fn edge_cases() -> impl Iterator<Item = (String, String)> {
+    EDGE.iter()
+        .enumerate()
+        .map(|(k, gens)| (format!("edge case {k}"), format!("x,y,z\n2\n{gens}\n")))
+}
+
+/// The basis of the call of `text` with signatures off, which the exact
+/// checker certifies. `symbolic_threads_batch_tests.rs` takes it too.
 pub(crate) fn certified(name: &str, text: &str, seed: u64) -> String {
     let mut params = reported(seed, false);
-    params.cofactors = true;
-    params.checker = Some(CheckerMode::Exact);
-    let outcome = groebner(text, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    assert_eq!(outcome.certified, Some(true), "{name}: certified");
-    outcome.basis.unwrap()
+    params.options.checker = Some(CheckerMode::Exact);
+    // An outcome under the exact checker: it certified.
+    groebner(text, &params)
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+        .basis
 }
 
 /// What the report of a call under a forced bound shows: the `outworked`
@@ -85,8 +101,8 @@ pub(crate) fn halts(case: &str, lines: &[Line], forced: Option<u64>) -> Halts {
 
 /// Test 1: gf2-bound-losses.1, .3, .4, .5, .7. Over GF(2), on test 1's
 /// systems under each forced bound, the call returns the basis that the
-/// call with cofactors and signatures off returns certified by the exact
-/// checker. Every `outworked` line names the forced units as its `bound`
+/// call with signatures off returns certified by the exact checker. Every
+/// `outworked` line names the forced units as its `bound`
 /// and the row work as its `work`. Among the calls, one halts by the
 /// projection, its `work` at most its `bound`; one past the bound; and one
 /// carries after its start over, which moves its elements by the map. At a

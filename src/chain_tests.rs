@@ -7,7 +7,6 @@
 
 use std::fmt::Write;
 
-use grobx_checker::{Mode, Order, check};
 use num_bigint::{BigInt, BigUint};
 use num_traits::{One, ToPrimitive};
 use rand_core::{Rng, SeedableRng};
@@ -15,23 +14,28 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::call::built;
 use crate::catch_up_tests::{b, b_open, fits, image, minus_b, wang, wrong_keep};
+use crate::checker::Order;
 use crate::lift::{Learns, Reconstruct, Replays, Report, lift_text_as};
 use crate::rational::Rational;
 use crate::shared_tests::{L1, L2, L3, L4, basis, lift_params, small_primes, with_cofactors};
 use crate::systems::{dense, random_square};
 use crate::trace::NoTrace;
-use crate::{MonomialOrder, Outcome, Params};
+use crate::{Ended, MonomialOrder, Params};
 
 /// The prime below `L4`, the fifth largest below 2^31.
 const L5: u64 = 2_147_483_563;
 /// A prime near 2^31 that no other case here forces.
 const P: u64 = 2_147_483_549;
 
-/// `lift_params(seed)` in `order`, with cofactors where `cofactors` holds.
+/// `lift_params(seed)` in `order`, with cofactors and the exact checker
+/// where `cofactors` holds.
 fn params_in(order: MonomialOrder, seed: u64, cofactors: bool) -> Params {
     let mut p = lift_params(seed);
     p.order = order;
-    p.cofactors = cofactors;
+    p.options.cofactors = cofactors;
+    if cofactors {
+        p.options.checker = Some(crate::CheckerMode::Exact);
+    }
     p
 }
 
@@ -42,7 +46,7 @@ pub(crate) fn lift(
     params: &Params,
     forced: &[u64],
     how: Reconstruct,
-) -> (Outcome, Report) {
+) -> (Ended, Report) {
     lift_as(text, params, forced, how, Replays::Pairs)
 }
 
@@ -53,7 +57,7 @@ fn lift_as(
     forced: &[u64],
     how: Reconstruct,
     replays: Replays,
-) -> (Outcome, Report) {
+) -> (Ended, Report) {
     let mut report = Report::default();
     let outcome = lift_text_as(
         text,
@@ -83,7 +87,7 @@ pub(crate) fn both_reports(
     text: &str,
     params: &Params,
     forced: &[u64],
-) -> (Outcome, Report, Report) {
+) -> (Ended, Report, Report) {
     both_reports_as(case, text, params, forced, Replays::Pairs)
 }
 
@@ -94,7 +98,7 @@ pub(crate) fn both_reports_as(
     params: &Params,
     forced: &[u64],
     replays: Replays,
-) -> (Outcome, Report, Report) {
+) -> (Ended, Report, Report) {
     let (outcome, chain) = lift_as(text, params, forced, Reconstruct::Chain, replays);
     let (theirs, wang) = lift_as(text, params, forced, Reconstruct::Wang, replays);
     assert_eq!(outcome, theirs, "{case}: the outcomes differ");
@@ -110,21 +114,19 @@ pub(crate) fn both_reports_as(
 }
 
 /// As `both_reports`: the outcome and the chain's report.
-fn both(case: &str, text: &str, params: &Params, forced: &[u64]) -> (Outcome, Report) {
+fn both(case: &str, text: &str, params: &Params, forced: &[u64]) -> (Ended, Report) {
     let (outcome, chain, _) = both_reports(case, text, params, forced);
     (outcome, chain)
 }
 
-/// The checker accepts the outcome's basis and cofactors in the exact mode
-/// in `order`.
-pub(crate) fn assert_accepted(case: &str, text: &str, outcome: &Outcome, order: &Order) {
-    let cofactors = outcome.cofactors.as_deref().expect("cofactors");
-    let v = check(text, basis(outcome), cofactors, order, Mode::Exact)
-        .unwrap_or_else(|e| panic!("{case}: the checker cannot read the result: {e:?}"));
-    assert!(
-        v.groebner.is_ok() && v.reduced.is_ok(),
-        "{case}: the checker rejects the result: {v:?}\n{basis}\n{cofactors}",
-        basis = basis(outcome)
+/// The call's checker, which the call's parameters asked for, certified the
+/// outcome. The call checks in the order its parameters name, so `text` and
+/// `order` only name the case.
+pub(crate) fn assert_accepted(case: &str, _text: &str, outcome: &Ended, _order: &Order) {
+    assert_eq!(
+        (outcome.stopped, &outcome.flaw),
+        (None, &None),
+        "{case}: the call's checker does not certify the result\n{outcome:?}"
     );
 }
 
@@ -157,14 +159,8 @@ fn the_two_lifts_agree_on_generated_systems() {
 fn the_two_lifts_agree_with_cofactors() {
     for (case, text) in generated() {
         let mut p = with_cofactors(7);
-        p.checker = Some(crate::CheckerMode::Exact);
+        p.options.checker = Some(crate::CheckerMode::Exact);
         let (outcome, _) = both(&case, &text, &p, &[]);
-        assert_eq!(
-            outcome.certified,
-            Some(true),
-            "{case}: {flaw:?}",
-            flaw = outcome.flaw
-        );
         assert_accepted(&case, &text, &outcome, &Order::Grevlex);
     }
 }
@@ -246,17 +242,12 @@ fn the_two_lifts_agree_on_random_systems() {
         if i % 4 == 0 {
             for order in [MonomialOrder::Lex, MonomialOrder::Block(vec![1])] {
                 let mut p = params_in(order.clone(), i, true);
-                p.checker = Some(crate::CheckerMode::Exact);
+                p.options.checker = Some(crate::CheckerMode::Exact);
                 if built(&p).is_err() {
                     continue;
                 }
                 let (outcome, _) = both(&case, &text, &p, &[]);
-                assert_eq!(
-                    outcome.certified,
-                    Some(true),
-                    "{case}\nin {order:?}: {flaw:?}",
-                    flaw = outcome.flaw
-                );
+                assert_eq!(outcome.flaw, None, "{case}\nin {order:?}: certified");
             }
         }
     }

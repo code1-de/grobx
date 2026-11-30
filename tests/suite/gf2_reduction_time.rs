@@ -6,11 +6,10 @@
 
 use std::time::{Duration, Instant};
 
-use grobx::Stop;
-use grobx_checker::Mode;
+use grobx::{Error, Stop};
 
 use crate::common::systems::{boolean, random_sparse};
-use crate::common::{P, assert_accepted, params, run, with_bases, with_cofactors};
+use crate::common::{P, checked, params, run, with_bases};
 use crate::orders::assert_canonical;
 use crate::report::{of, report};
 
@@ -25,35 +24,28 @@ pub(crate) const EDGE: [(&str, &str, &str); 7] = with_bases([
     "[x,\nz^2+y,\ny*z+1,\ny^2+z]:\n",
 ]);
 
-/// The parameters of a call under `seed`, with cofactors where `cofactors`
-/// holds, signatures as `signatures` says.
-fn params_with(seed: u64, signatures: bool, cofactors: bool) -> grobx::Params {
-    let mut p = if cofactors {
-        with_cofactors(seed)
-    } else {
-        params(seed)
-    };
-    p.signatures = signatures;
+/// The parameters of a call under `seed`, with the exact checker where
+/// `checker` holds, signatures as `signatures` says.
+fn params_with(seed: u64, signatures: bool, checker: bool) -> grobx::Params {
+    let mut p = if checker { checked(seed) } else { params(seed) };
+    p.options.signatures = signatures;
     p
 }
 
 /// Test 1: the edge cases over GF(2), signatures on and off, with and
-/// without cofactors: each basis canonical and as written, and each with
-/// cofactors accepted by the checker in the exact mode.
+/// without the checker: each basis canonical and as written, and each with
+/// the checker certified by it.
 #[test]
 fn the_edge_cases_over_gf2() {
     for (case, generators, want) in EDGE {
         let text = format!("x,y,z\n2\n{generators}\n");
         for signatures in [true, false] {
-            for cofactors in [true, false] {
-                let outcome = run(&text, &params_with(0x9f2a, signatures, cofactors));
-                let basis = outcome.basis.as_deref().unwrap();
-                let name = format!("{case}, signatures {signatures}, cofactors {cofactors}");
+            for checker in [true, false] {
+                let outcome = run(&text, &params_with(0x9f2a, signatures, checker));
+                let basis = outcome.basis.as_str();
+                let name = format!("{case}, signatures {signatures}, checker {checker}");
                 assert_canonical(&name, &text, basis, "grevlex");
                 assert_eq!(basis, want, "{name}");
-                if cofactors {
-                    assert_accepted(&name, &text, &outcome, Mode::Exact);
-                }
             }
         }
     }
@@ -67,7 +59,7 @@ fn a_characteristic_of_two() {
     for written in ["2", "02", "0002"] {
         let text = format!("x,y,z\n{written}\nx*y+z,\ny^2+x+1,\nz^2+y\n");
         let mut p = params(0x9f2b);
-        p.report = true;
+        p.options.report = true;
         let outcome = run(&text, &p);
         let lines = report(&outcome);
         let read = of(&lines, "read");
@@ -78,7 +70,7 @@ fn a_characteristic_of_two() {
         for line in runs {
             assert_eq!(line.value("field"), "gf2", "{written}: {line:?}");
         }
-        let basis = outcome.basis.unwrap();
+        let basis = outcome.basis;
         match &first {
             None => first = Some(basis),
             Some(b) => assert_eq!(&basis, b, "{written}"),
@@ -96,10 +88,10 @@ fn systems() -> Vec<(usize, usize, u64)> {
         .collect()
 }
 
-/// Test 3: the boolean systems over GF(2): with cofactors, signatures on
-/// and off, accepted by the checker in the exact mode; without cofactors,
-/// whose rounds reduce in packed rows, signatures on and off, the basis of
-/// the calls with them.
+/// Test 3: the boolean systems over GF(2): with the exact checker,
+/// signatures on and off, certified by it; without the checker, whose
+/// rounds reduce in packed rows, signatures on and off, the basis of the
+/// calls with it.
 #[test]
 fn boolean_systems() {
     for (n, m, seed) in systems() {
@@ -107,13 +99,8 @@ fn boolean_systems() {
         let name = format!("boolean({n}, {m}, {seed:#x})");
         let mut bases = Vec::new();
         for signatures in [true, false] {
-            for cofactors in [true, false] {
-                let outcome = run(&text, &params_with(seed, signatures, cofactors));
-                if cofactors {
-                    let case = format!("{name}, signatures {signatures}");
-                    assert_accepted(&case, &text, &outcome, Mode::Exact);
-                }
-                bases.push(outcome.basis.unwrap());
+            for checker in [true, false] {
+                bases.push(run(&text, &params_with(seed, signatures, checker)).basis);
             }
         }
         assert!(
@@ -136,12 +123,20 @@ const LATE: Duration = Duration::from_millis(250);
 fn a_deadline_over_gf2() {
     let text = boolean(24, 48, 0x9f50);
     let mut p = params(0x9f50);
-    p.deadline = Some(DEADLINE);
+    p.options.deadline = Some(DEADLINE);
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).expect("the call runs");
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline));
-    assert_eq!(outcome.basis, None);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert!(
         took < DEADLINE + LATE,
         "returned {late:?} past the deadline",
@@ -160,7 +155,7 @@ const PACKED_WORDS_MOST: u64 = 512;
 #[test]
 fn the_round_lines_name_packed() {
     let mut p = params(0x9f60);
-    p.report = true;
+    p.options.report = true;
     // A round of this system passes the bounds of gf2-reduction-time.21 and
     // .22, which the rounds of boolean(8, 16, 0x9f60) lie below (log 0125-4),
     // and those of boolean(17, 21, 0x9f63) since the plain run enters by

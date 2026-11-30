@@ -2,9 +2,13 @@
 //! limbs, each with its chain denominator's index, and the view through
 //! which every reader takes a numerator.
 
+use std::ops::Range;
+
 use num_bigint::{BigInt, Sign};
 
-use crate::limbs::{big, bits};
+use crate::Stop;
+use crate::blocks;
+use crate::limbs::{big, bits, is_negative};
 use crate::rational::{Radix, Residue};
 
 /// A numerator: its sign and its magnitude on limbs, least significant
@@ -87,23 +91,25 @@ impl Numerators {
 
     // q-teardown-stop-latency.9 design-checked -- a numerator the reconstruction makes is pushed as its 64-bit digits copied onto the vector, its BigInt freed by the caller at once, not written onto the vector by the reconstruction, whose arithmetic is num-bigint's (not measured)
     /// Appends n over the chain denominator of index `den`, which is no
-    /// less than the last numerator's: its 64-bit digits and its record.
-    pub(crate) fn push(&mut self, n: &BigInt, den: u32) {
+    /// less than the last numerator's: its 64-bit digits and its record. A
+    /// stop where `blocks::room` refuses the vectors' growth, nothing then
+    /// appended.
+    pub(crate) fn push(&mut self, n: &BigInt, den: u32) -> Result<(), Stop> {
         debug_assert!(
             self.terms.last().is_none_or(|t| t.den <= den),
             "the index {den} falls"
         );
+        blocks::room_for(&self.limbs, n.magnitude().iter_u64_digits().len())?;
+        blocks::room_for(&self.terms, 1)?;
         self.limbs.extend(n.magnitude().iter_u64_digits());
         let end = self.limbs.len();
         debug_assert!(
             self.terms.last().map_or(0, |t| t.end) == end || self.limbs[end - 1] != 0,
             "no zero limb at the top"
         );
-        let negative = match n.sign() {
-            Sign::Minus => true,
-            Sign::NoSign | Sign::Plus => false,
-        };
+        let negative = is_negative(n);
         self.terms.push(Term { end, den, negative });
+        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -169,6 +175,25 @@ impl<'a> Run<'a> {
             start = t.end;
             (n, t.den)
         })
+    }
+
+    /// The run's numerators at `terms`, the start of their limbs the end of
+    /// the numerator before.
+    pub(crate) fn range(self, terms: Range<usize>) -> Run<'a> {
+        debug_assert!(
+            terms.start <= terms.end && terms.end <= self.terms.len(),
+            "{terms:?} of {len}",
+            len = self.terms.len()
+        );
+        let start = match terms.start {
+            0 => self.start,
+            k => self.terms[k - 1].end,
+        };
+        Run {
+            limbs: self.limbs,
+            start,
+            terms: &self.terms[terms],
+        }
     }
 
     /// The run in runs of `size`, at least 1, the last shorter where `size`

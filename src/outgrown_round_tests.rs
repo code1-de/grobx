@@ -33,7 +33,7 @@ fn the_early_round_reads_by_the_plain_runs_mode() {
         // One element fewer than the least: the early test stays, the run
         // stays, and the count is read once.
         calls.set(0);
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         assert!(
             !after(&mut h, true, false, (least - 1, 0, 0), &calls),
             "{mode}"
@@ -44,7 +44,7 @@ fn the_early_round_reads_by_the_plain_runs_mode() {
         // The least with no zero: the zero test hands over before the
         // count.
         calls.set(0);
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         assert!(after(&mut h, true, false, (least, 0, 0), &calls), "{mode}");
         assert_eq!(h.tests().early, Some(true), "{mode}");
         assert_eq!(calls.get(), 0, "{mode}: no count read");
@@ -55,7 +55,7 @@ fn the_early_round_reads_by_the_plain_runs_mode() {
         let share = DIVISIBLE.n * least / DIVISIBLE.d;
         assert!(
             !after(
-                &mut Handover::new(combines),
+                &mut Handover::new(combines, EARLY_ZEROS),
                 true,
                 false,
                 (least, quarter, share),
@@ -65,7 +65,7 @@ fn the_early_round_reads_by_the_plain_runs_mode() {
         );
         assert!(
             after(
-                &mut Handover::new(combines),
+                &mut Handover::new(combines, EARLY_ZEROS),
                 true,
                 false,
                 (least, quarter, share + 1),
@@ -77,7 +77,7 @@ fn the_early_round_reads_by_the_plain_runs_mode() {
 
         // An early round below the least, then one at the least with no
         // zero: the early round decided at the first, and the second stays.
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         assert!(
             !after(&mut h, true, false, (least - 1, 0, 0), &calls),
             "{mode}"
@@ -102,7 +102,7 @@ fn the_outgrown_test_reads_every_round_that_made_one() {
     let calls = Cell::new(0);
     for combines in [true, false] {
         calls.set(0);
-        let mut h = Handover::new(combines);
+        let mut h = Handover::new(combines, EARLY_ZEROS);
         assert!(!after(&mut h, false, false, (0, 0, 0), &calls));
         assert_eq!(
             calls.get(),
@@ -115,7 +115,7 @@ fn the_outgrown_test_reads_every_round_that_made_one() {
             for (divisible, hands) in [(least, true), (least - 1, false)] {
                 let case = format!("combines {combines}: {divisible} of {made} divisible");
                 calls.set(0);
-                let mut h = Handover::new(combines);
+                let mut h = Handover::new(combines, EARLY_ZEROS);
                 assert_eq!(
                     after(&mut h, false, false, (made, made, divisible), &calls),
                     hands,

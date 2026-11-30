@@ -27,6 +27,7 @@ use crate::order::Grevlex;
 use crate::rebuilt_reducer_tests::{TIMES, reported};
 use crate::report_tests::Line;
 use crate::shared_tests::{below, report, rng};
+use crate::sort::RUN;
 use crate::substitute::{INDICES, KEY_LANES, KEY_LIMIT, keyed, substitute};
 use crate::table::Table;
 use crate::{MonomialOrder, Outcome, Params};
@@ -159,14 +160,15 @@ fn a_long_sum_keeps_its_generator() {
     }
 }
 
-/// `a_longer_substitute_keeps_its_generator` over `field`, with `INDICES` at `keys`.
-fn longer_substitute_in<F: Field>(field: &F, p: u64, keys: bool) {
+/// `a_longer_substitute_keeps_its_generator` over `field`, with `INDICES` at `keys`, on the
+/// pivot generator and g that `generators` writes.
+fn longer_substitute_in<F: Field>(field: &F, p: u64, keys: bool, generators: &str) {
     INDICES.set(keys);
     let mut table = Table::new(
         Dense8::new(3),
         &mut Xoshiro256PlusPlus::seed_from_u64(0x0169),
     );
-    let before = read_into(field, &mut table, &format!("x,y,z\n{p}\nx-y-z,\nx^2-1\n"));
+    let before = read_into(field, &mut table, &format!("x,y,z\n{p}\n{generators}\n"));
     let got = substitute(
         field,
         &mut table,
@@ -176,7 +178,7 @@ fn longer_substitute_in<F: Field>(field: &F, p: u64, keys: bool) {
     );
     INDICES.set(true);
     let got = got.unwrap();
-    let name = format!("over {p}, keys {keys}");
+    let name = format!("over {p}, keys {keys}, {generators}");
     assert_eq!(
         terms_of(field, &table, &got.generators[1]),
         terms_of(field, &table, &before[1]),
@@ -190,12 +192,75 @@ fn longer_substitute_in<F: Field>(field: &F, p: u64, keys: bool) {
 }
 
 /// The pivot x of value y + z and g = x² − 1, whose substitute y² + 2yz + z² − 1 holds more terms
-/// than g: over GF(2) and 65521, with the keys and with the words, g stays as read.
+/// than g, and the pivot x of value y and g = xz + 1, whose substitute yz + 1 holds as many: over
+/// GF(2) and 65521, with the keys and with the words, g stays as read.
 #[test]
 fn a_longer_substitute_keeps_its_generator() {
     for keys in [true, false] {
-        longer_substitute_in(&Gf2::new(), 2, keys);
-        longer_substitute_in(&Gf31::new(65521).unwrap(), 65521, keys);
+        for generators in ["x-y-z,\nx^2-1", "x-y,\nx*z+1"] {
+            longer_substitute_in(&Gf2::new(), 2, keys, generators);
+            longer_substitute_in(&Gf31::new(65521).unwrap(), 65521, keys, generators);
+        }
+    }
+}
+
+/// The units a substitution of x by 0 into h + x spends, h the first `terms` monomials of degree
+/// at most `KEY_LANES` in y1 to y34, with `INDICES` at `keys`: h is the substitute.
+fn units_of_substituting(terms: usize, keys: bool) -> u64 {
+    const VARIABLES: u32 = 34;
+    // A monomial's factors as indices in non-decreasing order, 0 the factor 1.
+    let monomials = (0..=VARIABLES).flat_map(|a| {
+        (a..=VARIABLES).flat_map(move |b| {
+            (b..=VARIABLES).flat_map(move |c| (c..=VARIABLES).map(move |d| [a, b, c, d]))
+        })
+    });
+    let h: Vec<String> = monomials
+        .skip(1)
+        .take(terms)
+        .map(|factors| {
+            let named: Vec<String> = factors
+                .iter()
+                .filter(|&&i| i > 0)
+                .map(|i| format!("y{i}"))
+                .collect();
+            named.join("*")
+        })
+        .collect();
+    assert_eq!(h.len(), terms, "the monomials of degree 1 to 4");
+    let names: Vec<String> = (1..=VARIABLES).map(|i| format!("y{i}")).collect();
+    let text = format!(
+        "x,{names}\n65521\nx,\n{h}+x\n",
+        names = names.join(","),
+        h = h.join("+")
+    );
+    let field = Gf31::new(65521).unwrap();
+    INDICES.set(keys);
+    let mut table = Table::new(
+        Dense8::new(VARIABLES as usize + 1),
+        &mut Xoshiro256PlusPlus::seed_from_u64(0x016a),
+    );
+    let before = read_into(&field, &mut table, &text);
+    let mut budget = Budget::unbounded();
+    let got = substitute(&field, &mut table, &Grevlex, before, &mut budget);
+    INDICES.set(true);
+    let got = got.unwrap();
+    assert_eq!(got.generators[1].len(), terms, "the substitute is h");
+    assert_eq!([got.changed, got.stayed], [1, 0], "keys {keys}");
+    budget.spent()
+}
+
+/// call-stop-latency.25: a substitute and a summand spend their units `RUN` terms at a time, and
+/// what is left after, so that the term that completes the second run spends more, not less. Both
+/// counts lie past `RUN`, up to which `sort_runs` spends units and past which it only checks.
+#[test]
+fn a_run_of_terms_spends_its_units() {
+    for keys in [true, false] {
+        let below = units_of_substituting(2 * RUN - 1, keys);
+        let at = units_of_substituting(2 * RUN, keys);
+        assert!(
+            at > below,
+            "keys {keys}: {at} units at two runs, {below} below"
+        );
     }
 }
 
@@ -306,12 +371,12 @@ fn calls_return_what_they_return_with_the_words() {
     for (name, text) in &texts {
         for signatures in [false, true] {
             let mut params = reported(MonomialOrder::Grevlex);
-            params.signatures = signatures;
+            params.options.signatures = signatures;
             let keys = with_keys(text, &params, true);
             let words = with_keys(text, &params, false);
             let off = call(text, &params, false);
             let name = format!("{name}, signatures {signatures}");
-            assert!(keys.basis.is_some(), "{name}: a basis");
+            assert!(!keys.basis.is_empty(), "{name}: a basis");
             assert_eq!(
                 keys.basis, words.basis,
                 "{name}: the keys' basis and the words'"

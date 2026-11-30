@@ -16,12 +16,19 @@ doctest = false
 [dependencies]
 grobx = { path = "..", default-features = false }
 
+# The fake FLINT of grobx's tests of the bridge, which the FLINT calls' tests take.
+[dev-dependencies]
+num-bigint = "0.5"
+num-integer = "0.1"
+num-traits = "0.2"
+
 # The core's features, passed on: a build without one leaves it out of the
 # core (`../Cargo.toml`, `[features]`).
 [features]
-default = ["cofactors", "checker"]
+default = ["cofactors", "checker", "threads"]
 cofactors = ["grobx/cofactors"]
 checker = ["cofactors", "grobx/checker"]
+threads = ["grobx/threads"]
 
 [lints]
 workspace = true

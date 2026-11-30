@@ -16,9 +16,8 @@ use crate::budget::PROBE;
 use crate::cyclic_gap_tests::{Random, alone, long, short, with_rest};
 use crate::field::Gf31;
 use crate::halt::Halt;
-use crate::matrix::{
-    BLOCK, Combine, FIRST, GROUP_ROWS, Pivot, Reduction, STREAK, zero_combinations,
-};
+use crate::id::Pivot;
+use crate::matrix::{BLOCK, Combine, FIRST, GROUP_ROWS, Reduction, STREAK, zero_combinations};
 use crate::shared_tests::{budget, passed_after, rows};
 
 /// The primes that take tests of two combinations: below 2^16 and the

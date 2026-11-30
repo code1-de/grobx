@@ -4,17 +4,29 @@
 //! record certifies its cofactors (`iterations/0140-q-teardown-stop-latency/plan.md`, _Test code_,
 //! `q_teardown_tests.rs`).
 
+use std::fmt::Write;
 use std::num::NonZeroUsize;
 
-use grobx_checker::{Mode, Order, check};
+use sha2::{Digest, Sha256};
 
 use crate::budget::Site;
 use crate::call_stop_sites_tests::{Case, stops_at};
+use crate::chain_tests::assert_accepted;
+use crate::checker::Order;
 use crate::lift::{Report, lift_text};
 use crate::shared_tests::{L1, U1, U2};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::{dense, random_square, random_system};
-use crate::{MonomialOrder, Outcome, Params, Threads, digest};
+use crate::{MonomialOrder, Outcome, Params, Threads};
+
+/// SHA-256 of the text, 64 lowercase hex digits.
+fn digest(text: &str) -> String {
+    let mut hex = String::with_capacity(64);
+    for b in Sha256::digest(text.as_bytes()) {
+        write!(hex, "{b:02x}").expect("writing to a String cannot fail");
+    }
+    hex
+}
 
 /// The seed of every call.
 const SEED: u64 = 1;
@@ -310,20 +322,18 @@ fn cases() -> Vec<(String, String, &'static str)> {
 fn params(order: &str, cofactors: bool) -> Params {
     let order: MonomialOrder = order.parse().expect("a name of the family");
     let mut params = Params::new(order, Threads::Count(NonZeroUsize::new(1).unwrap()), SEED);
-    params.cofactors = cofactors;
+    params.options.cofactors = cofactors;
+    #[cfg(feature = "checker")]
+    if cofactors {
+        params.options.checker = Some(crate::CheckerMode::Exact);
+    }
     params
 }
 
-/// The outcome of `text`'s call in the order named, with cofactors where `cofactors`, which must
-/// hold a basis.
+/// The outcome of `text`'s call in the order named, with cofactors where `cofactors`.
 fn outcome(name: &str, text: &str, order: &str, cofactors: bool) -> Outcome {
-    let outcome = crate::groebner(text, &params(order, cofactors))
-        .unwrap_or_else(|e| panic!("{name} in {order}: the call failed: {e}"));
-    assert!(
-        outcome.basis.is_some() && outcome.stopped.is_none(),
-        "{name} in {order}: no basis: {outcome:?}"
-    );
-    outcome
+    crate::groebner(text, &params(order, cofactors))
+        .unwrap_or_else(|e| panic!("{name} in {order}: the call failed or stopped: {e}"))
 }
 
 /// The most decimal digits of an integer in `text`.
@@ -332,23 +342,6 @@ fn longest_integer(text: &str) -> usize {
         .map(str::len)
         .max()
         .unwrap_or(0)
-}
-
-/// Whether the exact checker certifies `outcome` of `text` in grevlex: Err with why not.
-fn certified(text: &str, outcome: &Outcome) -> Result<(), String> {
-    let (Some(basis), Some(cofactors)) = (outcome.basis.as_deref(), outcome.cofactors.as_deref())
-    else {
-        return Err(format!("no basis or no cofactors: {outcome:?}"));
-    };
-    let v = check(text, basis, cofactors, &Order::Grevlex, Mode::Exact)
-        .map_err(|e| format!("the checker cannot read the result: {e:?}"))?;
-    if v.groebner.is_ok() && v.reduced.is_ok() {
-        Ok(())
-    } else {
-        Err(format!(
-            "the checker rejects the result: {v:?}\n{basis}\n{cofactors}"
-        ))
-    }
 }
 
 /// Test 1: with cofactors each case's basis text and cofactor text are those the code wrote
@@ -373,7 +366,7 @@ fn texts_unchanged() {
             "the cases' order"
         );
         let with = outcome(name, text, order, true);
-        let basis = with.basis.as_deref().unwrap_or_default();
+        let basis = with.basis.as_str();
         let cofactors = with
             .cofactors
             .as_deref()
@@ -390,8 +383,7 @@ fn texts_unchanged() {
         );
         let without = outcome(name, text, order, false);
         assert_eq!(
-            without.basis.as_deref(),
-            Some(basis),
+            without.basis, basis,
             "{name} in {order}: the basis text without cofactors"
         );
         wide_basis |= longest_integer(basis) >= WIDE_DIGITS;
@@ -412,8 +404,9 @@ fn texts_unchanged() {
 fn the_checker_certifies() {
     let mut failures = Vec::new();
     for (name, text, order) in cases().iter().filter(|(_, _, order)| *order == "grevlex") {
-        if let Err(e) = certified(text, &outcome(name, text, order, true)) {
-            failures.push(format!("{name}: {e}"));
+        // The parameters ask for the checker: an outcome is certified.
+        if let Err(e) = crate::groebner(text, &params(order, true)) {
+            failures.push(format!("{name}: {e:?}"));
         }
     }
     let joined = failures.join("\n");
@@ -483,8 +476,6 @@ fn a_dropped_lifting_leaves_the_result() {
             report.learned.len() > 1 || !report.misfit.is_empty(),
             "{forced:?}: no record dropped and no misfit: {report:?}"
         );
-        if let Err(e) = certified(&text, &got) {
-            panic!("{forced:?}: {e}");
-        }
+        assert_accepted(&format!("{forced:?}"), &text, &got, &Order::Grevlex);
     }
 }

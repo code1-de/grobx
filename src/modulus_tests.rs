@@ -8,17 +8,21 @@
 
 use std::collections::BTreeSet;
 
-use grobx_checker::{Mode, Order, check};
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rand_core::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::call::built;
+use crate::chain_tests::assert_accepted;
+use crate::checker::Order;
+use crate::cofactors::DerivationImage;
+use crate::derivation_lift::Lifted;
 use crate::field::{Field, Gf64, is_prime_64};
 use crate::id::MonoId;
 use crate::lift::{
-    LEADS_SKEWED, Learns, Primes, Reconstruct, Replays, Report, lift_text, lift_text_as,
+    DERIVATION_SKEWED, LEADS_SKEWED, Learns, Primes, Reconstruct, Replays, Report, lift_text,
+    lift_text_as,
 };
 use crate::mixed_radix_tests::{converted, from_limbs};
 use crate::rational::{Crt, Radix};
@@ -28,7 +32,7 @@ use crate::shared_tests::{
 };
 use crate::systems::{dense, random_square};
 use crate::trace::NoTrace;
-use crate::{Outcome, Params};
+use crate::{Ended, Params};
 
 /// The least prime past 2^31, 2^32, and 2^62, beside `PAST_61` and
 /// `BELOW_62`.
@@ -41,7 +45,7 @@ const WIDE: std::ops::Range<u64> = 1 << 61..1 << 62;
 
 /// The lift of `text` with the primes `forced` first: its outcome, which
 /// must hold a basis, and its report.
-fn lift(text: &str, params: &Params, forced: &[u64]) -> (Outcome, Report) {
+fn lift(text: &str, params: &Params, forced: &[u64]) -> (Ended, Report) {
     let mut report = Report::default();
     let outcome = lift_text(text, params, forced.to_vec(), &mut report)
         .unwrap_or_else(|e| panic!("the lift failed: {e:?}\non\n{text}"));
@@ -50,24 +54,6 @@ fn lift(text: &str, params: &Params, forced: &[u64]) -> (Outcome, Report) {
         "the lift stopped: {outcome:?}\n{report:?}"
     );
     (outcome, report)
-}
-
-/// The checker accepts the lift's outcome over Q in grevlex, in the exact
-/// mode.
-fn assert_accepted(case: &str, text: &str, outcome: &Outcome) {
-    let cofactors = outcome.cofactors.as_deref().expect("cofactors");
-    let v = check(
-        text,
-        basis(outcome),
-        cofactors,
-        &Order::Grevlex,
-        Mode::Exact,
-    )
-    .unwrap_or_else(|e| panic!("{case}: the checker cannot read the result: {e:?}"));
-    assert!(
-        v.groebner.is_ok() && v.reduced.is_ok(),
-        "{case}: the checker rejects the result: {v:?}"
-    );
 }
 
 // --- the primes ---
@@ -218,7 +204,7 @@ fn steps_at_wide_primes() {
         for (x, images) in xs.iter().zip(&mut images) {
             images.push((x % BigUint::from(p)).to_u64().unwrap());
         }
-        crt.push(step);
+        crt.push(step).expect("no ceiling refuses a test's room");
         let mp = crt.modulus().clone();
         assert_eq!(mp, &m * BigUint::from(p));
         for (x, images) in xs.iter().zip(&images) {
@@ -323,6 +309,79 @@ fn a_replay_whose_leads_differ() {
     assert_eq!(paired.basis, plain.basis, "paired: {pair_report:?}");
 }
 
+/// derivation.14: a replay whose derivation is not the record's first replay's
+/// (`DERIVATION_SKEWED`) is a misfit. Alone at W2, after W1, the lift goes on; the pair at
+/// (W3, `PAST_61`), after the one at (W1, W2), is a misfit at both primes, which drops the record.
+/// Both give the basis and its derivation.
+#[test]
+fn a_replay_whose_derivation_differs() {
+    // The constant takes more primes than one pair gives.
+    let text = format!(
+        "x,y\n0\nx-2*y,\ny^2-{constant}\n",
+        constant = "7".repeat(60)
+    );
+    let mut params = lift_params(1);
+    params.options.derivation = true;
+    let (plain, _) = lift(&text, &params, &[L1]);
+    DERIVATION_SKEWED.set(vec![W2]);
+    let mut report = Report::default();
+    let alone = lift_text_as(
+        &text,
+        &params,
+        vec![L1, W1, W2],
+        Reconstruct::Chain,
+        Replays::Alone,
+        Learns::Alone,
+        &mut NoTrace,
+        &mut report,
+    );
+    DERIVATION_SKEWED.set(vec![W3]);
+    let (paired, pair_report) = lift(&text, &params, &[L1, W1, W2, W3, PAST_61]);
+    DERIVATION_SKEWED.set(Vec::new());
+    let alone = alone.unwrap_or_else(|e| panic!("the lift alone failed: {e:?}"));
+    assert_eq!(report.misfit, vec![W2], "{report:?}");
+    assert_eq!(report.learned, vec![L1], "{report:?}");
+    assert_eq!(alone.basis, plain.basis, "alone: {report:?}");
+    assert_eq!(alone.derivation, plain.derivation, "alone: {report:?}");
+    assert_eq!(pair_report.misfit[..2], [W3, PAST_61], "{pair_report:?}");
+    assert_eq!(pair_report.learned.len(), 2, "{pair_report:?}");
+    assert_eq!(paired.basis, plain.basis, "paired: {pair_report:?}");
+    assert_eq!(
+        paired.derivation, plain.derivation,
+        "paired: {pair_report:?}"
+    );
+    assert!(plain.derivation.is_some(), "the call asks for it");
+}
+
+/// derivation.14, `Lifted::misfits`: without a lifting only a replay without a derivation is a
+/// misfit; with one, also a replay with other steps, sources, multipliers, or basis steps.
+#[test]
+fn the_misfits_of_a_derivation() {
+    let image = |ends: u32, source: u64, exponent: u32, step: u32| DerivationImage {
+        ends: vec![ends],
+        sources: vec![source],
+        exponents: vec![exponent],
+        coefs: vec![1],
+        basis: vec![step],
+    };
+    let first = image(1, 0, 0, 0);
+    assert!(Lifted::misfits(None, None));
+    assert!(!Lifted::misfits(None, Some(&first)));
+    let mut slot = None;
+    Lifted::take(&mut slot, image(1, 0, 0, 0), &[W1]).unwrap();
+    let lifted = slot.as_ref();
+    assert!(Lifted::misfits(lifted, None));
+    assert!(!Lifted::misfits(lifted, Some(&first)));
+    for other in [
+        image(2, 0, 0, 0),
+        image(1, 1, 0, 0),
+        image(1, 0, 1, 0),
+        image(1, 0, 0, 1),
+    ] {
+        assert!(Lifted::misfits(lifted, Some(&other)));
+    }
+}
+
 /// q-lift.21, .25 at the verification: its prime, forced after the two replays, divides a
 /// denominator of the input and is skipped at its read, or one of the lifted basis and is
 /// skipped before its run; the verification runs at the next prime.
@@ -341,6 +400,17 @@ fn a_verification_prime_of_a_denominator() {
         );
         assert_eq!(basis(&outcome), expected, "{text}");
     }
+}
+
+/// The verification at a prime that divides a lifted coefficient: over 65521, forced after the two
+/// replays, x − 65521·y − 3 loses its term in y, the verification passes over it, and the constant
+/// behind it still compares.
+#[test]
+fn a_coefficient_that_vanishes_at_the_verification() {
+    let text = "x,y\n0\nx-65521*y-3,\ny^2-2\n";
+    let (outcome, report) = lift(text, &lift_params(1), &[L1, W1, W2, 65521]);
+    assert_eq!(report.verified, vec![(65521, true)], "{report:?}");
+    assert_eq!(basis(&outcome), "[x-65521*y-3,\ny^2-2]:\n");
 }
 
 /// q-lift.18 at a wide prime: over W1 the first element loses its term in
@@ -379,6 +449,6 @@ fn narrow_and_wide_replays_mix() {
         let (outcome, report) = lift(&text, &tracked, &forced);
         assert_eq!(report.combined[..4], [L2, W1, L3, W2], "{case}: {report:?}");
         assert_eq!(basis(&outcome), basis(&plain), "{case}, cofactors");
-        assert_accepted(&case, &text, &outcome);
+        assert_accepted(&case, &text, &outcome, &Order::Grevlex);
     }
 }

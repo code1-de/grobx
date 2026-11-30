@@ -69,12 +69,12 @@ fn reads(segment: &[Line]) -> bool {
 /// cofactors.
 fn certified(text: &str, params: &Params, name: &str) -> Option<String> {
     let mut params = params.clone();
-    params.cofactors = true;
-    params.checker = Some(CheckerMode::Exact);
+    params.options.cofactors = true;
+    params.options.checker = Some(CheckerMode::Exact);
     built(&params).ok()?;
+    // An outcome of the exact checker: it certified.
     let outcome = crate::groebner(text, &params).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-    assert_eq!(outcome.certified, Some(true), "{name}: certified");
-    Some(outcome.basis.unwrap_or_else(|| panic!("{name}: a basis")))
+    Some(outcome.basis)
 }
 
 /// Test 1, gf2-echelon-losses.1, .3, .4: calls over GF(2) in grevlex with
@@ -162,7 +162,7 @@ fn the_signature_run_takes_its_echelon() {
 /// systems with linear generators and on the edge cases over x, y, z, in
 /// grevlex with the signatures off and on: the segment of every run that
 /// reads a nonzero generator holds an `echelon` line, and the basis is the
-/// call's with `Params::echelon` off.
+/// call's with `Options::echelon` off.
 #[test]
 fn other_fields_keep_their_echelon() {
     let mut runs = 0;
@@ -191,7 +191,7 @@ fn other_fields_keep_their_echelon() {
                 let params = reported(1, signatures);
                 let (basis, lines) = call(&text, &params, None);
                 let mut off = params.clone();
-                off.echelon = false;
+                off.options.echelon = false;
                 let (want, _) = call(&text, &off, None);
                 assert_eq!(basis, want, "{name}: the basis");
                 for segment in segments(&lines) {

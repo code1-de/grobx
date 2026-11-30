@@ -281,7 +281,7 @@ fn params(order: &str, signatures: bool) -> Params {
         1,
     );
     p.order = order.parse().unwrap();
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
@@ -321,8 +321,7 @@ fn learn_cut(name: &str, text: &str, params: &Params) -> (Outcome, Record, Count
     let mut counts = Counts::default();
     let mut recording = crate::trace::Recording::cutting();
     let outcome = crate::call::groebner(text, params, &mut counts, &mut recording)
-        .unwrap_or_else(|e| panic!("{name}: the learn failed: {e:?}\n{text}"));
-    assert!(outcome.basis.is_some(), "{name}: the learn stopped");
+        .unwrap_or_else(|e| panic!("{name}: the learn failed or stopped: {e:?}\n{text}"));
     let record = recording.finish(params.order.clone());
     (outcome, record, counts)
 }
@@ -331,11 +330,7 @@ fn learn_cut(name: &str, text: &str, params: &Params) -> (Outcome, Record, Count
 fn replay(name: &str, text: &str, params: &Params, record: &Record) -> (Outcome, Counts) {
     let mut counts = Counts::default();
     let outcome = crate::replay(text, params, record, &mut counts)
-        .unwrap_or_else(|e| panic!("{name}: the replay failed: {e:?}\n{text}"));
-    assert!(
-        outcome.stopped.is_none() && outcome.basis.is_some(),
-        "{name}: the replay stopped: {outcome:?}"
-    );
+        .unwrap_or_else(|e| panic!("{name}: the replay failed or stopped: {e:?}\n{text}"));
     (outcome, counts)
 }
 
@@ -343,7 +338,6 @@ fn basis(text: &str, params: &Params) -> String {
     crate::groebner(text, params)
         .unwrap_or_else(|e| panic!("{e:?}\n{text}"))
         .basis
-        .expect("a basis")
 }
 
 #[test]
@@ -356,7 +350,7 @@ fn cut_records_replay_the_basis() {
                     let name = format!("{name} over {p}, {order}, signatures {signatures}");
                     let params = params(order, signatures);
                     let (learned, record, learn_counts) = learn_cut(&name, &text, &params);
-                    let basis_text = learned.basis.as_deref().unwrap();
+                    let basis_text = learned.basis.as_str();
                     skipped += record.skipped();
                     let (own, counts) = replay(&name, &text, &params, &record);
                     assert_eq!(own.basis, learned.basis, "{name}: over its own prime");
@@ -373,11 +367,7 @@ fn cut_records_replay_the_basis() {
                     for q in OTHER {
                         let there = over(&text, q);
                         let (other, _) = replay(&name, &there, &params, &record);
-                        assert_eq!(
-                            other.basis.as_deref(),
-                            Some(basis(&there, &params).as_str()),
-                            "{name}: over {q}"
-                        );
+                        assert_eq!(other.basis, basis(&there, &params), "{name}: over {q}");
                     }
                 }
             }
@@ -395,14 +385,14 @@ fn cut_replays_track_cofactors() {
             // A record a replay with cofactors fits: the echelon off
             // (input-redundancy-time.8).
             let mut learn = params("grevlex", signatures);
-            learn.echelon = false;
+            learn.options.echelon = false;
             let (_, record, _) = learn_cut(&name, &text, &learn);
             let there = over(&text, OTHER[0]);
             let mut checked = params("grevlex", signatures);
-            checked.cofactors = true;
-            checked.checker = Some(CheckerMode::Exact);
+            checked.options.cofactors = true;
+            checked.options.checker = Some(CheckerMode::Exact);
+            // `replay` returned an outcome of the exact checker: it certified.
             let (with, _) = replay(&name, &there, &checked, &record);
-            assert_eq!(with.certified, Some(true), "{name}: {with:?}");
             let (without, _) = replay(&name, &there, &params("grevlex", signatures), &record);
             assert_eq!(with.basis, without.basis, "{name}");
         }

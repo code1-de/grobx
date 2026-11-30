@@ -28,7 +28,7 @@ use crate::shared_tests::{
 };
 use crate::text::Header;
 use crate::trace::{NoLearner, NoTrace, Record};
-use crate::{Error, Outcome, Params};
+use crate::{Ended, Error, Params};
 
 /// The replay of `record` over `text` in `field`: from or into the shape
 /// `kept` holds where `kept` is Some, the full replay where it is None.
@@ -44,7 +44,6 @@ pub(crate) fn replay<F: Field>(
     let mut budget = Budget::new(Instant::now(), params).unwrap();
     image_in(
         field,
-        text,
         params,
         Some(record),
         &named,
@@ -69,7 +68,7 @@ pub(crate) fn alone(text: &str, params: &Params, record: &Record, p: u64) -> Ima
 
 /// The lift of `text` with the primes `forced` first, its replays as
 /// `replays` says: its outcome, which must hold a basis.
-fn lift(text: &str, params: &Params, forced: &[u64], replays: Replays) -> Outcome {
+fn lift(text: &str, params: &Params, forced: &[u64], replays: Replays) -> Ended {
     let mut report = Report::default();
     let outcome = lift_text_as(
         text,

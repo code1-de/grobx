@@ -5,19 +5,18 @@
 
 use std::time::{Duration, Instant};
 
-use grobx::Stop;
-use grobx_checker::Mode;
+use grobx::{Error, Stop};
 
-use crate::common::{EDGE_BASES, P, P31, assert_accepted, dense, params, run, with_cofactors};
+use crate::common::{EDGE_BASES, P, P31, checked, dense, params, run, run_certified};
 use crate::orders::assert_canonical;
 use crate::q::accepted_q;
 
 /// Test 7: the edge cases over 65521, 2^31 − 1, and ℚ in grevlex, with
-/// signatures off and on. With no cofactors and signatures off the plain
+/// signatures off and on. With no checker and signatures off the plain
 /// run combines rows, with signatures on the signature run computes, and
-/// each basis is the call's with cofactors, which the checker accepts
-/// in the exact mode; over 65521 both are as written, and over ℚ the
-/// basis is the accepted one of `accepted_q`.
+/// each basis is the call's with the exact checker, which certifies it;
+/// over 65521 both are as written, and over ℚ the basis is the accepted
+/// one of `accepted_q`.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
@@ -26,14 +25,13 @@ fn the_edge_cases() {
             for signatures in [false, true] {
                 let name = format!("{case} over {p}, signatures {signatures}");
                 let mut plain = params(0x62e0);
-                plain.signatures = signatures;
-                let combined = run(&text, &plain).basis.unwrap();
-                let mut tracked = with_cofactors(0x62e0);
-                tracked.signatures = signatures;
-                let outcome = run(&text, &tracked);
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
+                plain.options.signatures = signatures;
+                let combined = run(&text, &plain).basis;
+                let mut tracked = checked(0x62e0);
+                tracked.options.signatures = signatures;
+                let outcome = run_certified(&text, &tracked);
                 assert_canonical(&name, &text, &combined, "grevlex");
-                assert_eq!(Some(&combined), outcome.basis.as_ref(), "{name}");
+                assert_eq!(combined, outcome.basis, "{name}");
                 if p == P {
                     assert_eq!(combined, want, "{name}");
                 }
@@ -43,7 +41,7 @@ fn the_edge_cases() {
         let accepted = accepted_q(&format!("{case} over ℚ"), &text, "grevlex");
         for signatures in [false, true] {
             let mut plain = params(0x62e1);
-            plain.signatures = signatures;
+            plain.options.signatures = signatures;
             assert_eq!(
                 run(&text, &plain).basis,
                 accepted.basis,
@@ -61,12 +59,20 @@ fn a_deadline_stops_a_long_call() {
     const DEADLINE: Duration = Duration::from_millis(300);
     let text = dense(8, 3, P, 1);
     let mut p = params(1);
-    p.deadline = Some(DEADLINE);
+    p.options.deadline = Some(DEADLINE);
     let start = Instant::now();
-    let outcome = grobx::groebner(&text, &p).expect("the call runs");
+    let got = grobx::groebner(&text, &p);
     let took = start.elapsed();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline), "cubic-8");
-    assert_eq!(outcome.basis, None, "cubic-8");
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "cubic-8: {got:?}"
+    );
     assert!(
         took < DEADLINE + Duration::from_secs(1),
         "cubic-8: returned {late:?} past the deadline",

@@ -252,23 +252,12 @@ fn counting_sort_as_stable() {
     }
 }
 
-/// Test 6, instance-read-peak.5: a parsed term keeps its factors' end, its
-/// monomial, its line, and its sign; a line from `MINUS` on is
-/// `Error::Size`; and through a text, the signs of 200 terms, every third a
-/// minus, and the line of a term whose degree passes `Dense32` read back.
+/// Test 6, instance-read-peak.5: a parsed term takes 12 bytes; and through
+/// a text, the signs of 200 terms, every third a minus, read back, and a
+/// term whose degree passes `Dense32` names its generator.
 #[test]
-fn terms_keep_line_and_sign() {
-    for (end, line, negative) in [(0, 1, false), (7, 1, true), (u32::MAX, (1 << 31) - 1, true)] {
-        let t = text::Term::new(end, MonoId::at(5), line, negative).unwrap();
-        assert_eq!(
-            (t.end, t.monomial, t.line(), t.negative()),
-            (end, MonoId::at(5), line, negative)
-        );
-    }
-    for line in [1usize << 31, u32::MAX as usize, usize::MAX] {
-        let got = text::Term::new(0, MonoId::at(0), line, false).map(|_| ());
-        assert_eq!(got, Err(Error::Size), "line {line}");
-    }
+fn terms_keep_sign() {
+    assert_eq!(size_of::<text::Term>(), 12);
     let terms: Vec<String> = (1..=200)
         .map(|i| format!("{sign}{i}*x^{i}", sign = if i % 3 == 0 { "-" } else { "+" }))
         .collect();
@@ -281,7 +270,7 @@ fn terms_keep_line_and_sign() {
     let past = u64::from(<Dense32 as Format>::MAX_DEGREE);
     let got = read(&format!("x,y\n65521\nx+y,\n\nx*y+x^{past}*y\n"));
     assert!(
-        matches!(got, Err(Error::Overflow { line: Some(5) })),
+        matches!(&got, Err(Error::Overflow { at: Some(at) }) if at.index == 1),
         "{got:?}"
     );
 }
@@ -308,10 +297,10 @@ fn edge_cases_and_stops() {
             ("v1-v300*1-v7,v7*v1^2*v300+v300*v7^2", None),
         ] {
             let text = format!("{names}\n{p}\n{gens}\n");
+            // `checked` returns only an outcome the exact checker certified.
             let out = checked(&text);
-            assert_eq!(out.certified, Some(true), "{text}: {out:?}");
             if let Some(want) = want {
-                assert_eq!(out.basis.as_deref(), Some(want), "{text}");
+                assert_eq!(out.basis, want, "{text}");
             }
         }
     }

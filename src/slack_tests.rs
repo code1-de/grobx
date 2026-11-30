@@ -50,17 +50,17 @@ fn append(cols: &mut Columns, range: Range<usize>) {
 #[test]
 fn make_room_reserves_past_its_bound_alone() {
     let mut empty = Columns::new();
-    make_room(&mut empty, 10);
+    make_room(&mut empty, 10).expect("room with no ceiling");
     assert_eq!(empty.capacity(), 0, "10 entries of none");
 
     let mut below = columns(RESERVE_PAST - 6);
     let capacity = below.capacity();
-    make_room(&mut below, 6);
+    make_room(&mut below, 6).expect("room with no ceiling");
     assert_eq!(below.capacity(), capacity, "RESERVE_PAST entries exactly");
     assert!(intact(&below));
 
     let mut past = columns(RESERVE_PAST - 6);
-    make_room(&mut past, 7);
+    make_room(&mut past, 7).expect("room with no ceiling");
     assert!(
         past.capacity() >= RESERVATION,
         "one entry past RESERVE_PAST"
@@ -69,7 +69,7 @@ fn make_room_reserves_past_its_bound_alone() {
     assert!(intact(&past), "the entries moved unchanged");
 
     let mut first = Columns::new();
-    make_room(&mut first, RESERVE_PAST + 1);
+    make_room(&mut first, RESERVE_PAST + 1).expect("room with no ceiling");
     assert!(
         first.capacity() >= RESERVATION,
         "a first row that passes alone"
@@ -77,15 +77,15 @@ fn make_room_reserves_past_its_bound_alone() {
     assert_eq!(first.len(), 0, "the reservation holds no column");
 
     let mut long = Columns::new();
-    make_room(&mut long, RESERVATION + 1);
+    make_room(&mut long, RESERVATION + 1).expect("room with no ceiling");
     assert!(
         long.capacity() > RESERVATION,
         "a row longer than RESERVATION"
     );
 
     let (pointer, capacity) = (past.words().as_ptr(), past.capacity());
-    make_room(&mut past, 1000);
-    make_room(&mut past, RESERVE_PAST);
+    make_room(&mut past, 1000).expect("room with no ceiling");
+    make_room(&mut past, RESERVE_PAST).expect("room with no ceiling");
     assert_eq!(past.words().as_ptr(), pointer, "a reservation held");
     assert_eq!(past.capacity(), capacity, "a reservation held");
 }
@@ -100,7 +100,7 @@ fn the_reservation_holds_its_columns_in_place() {
     let mut cols = Columns::new();
     let mut pointer = None;
     while cols.len() + ROW <= RESERVATION {
-        make_room(&mut cols, ROW);
+        make_room(&mut cols, ROW).expect("room with no ceiling");
         let start = cols.len();
         append(&mut cols, start..start + ROW);
         if cols.len() > RESERVE_PAST {
@@ -115,7 +115,7 @@ fn the_reservation_holds_its_columns_in_place() {
     }
     assert!(pointer.is_some(), "the rows passed RESERVE_PAST");
     assert!(intact(&cols));
-    make_room(&mut cols, ROW);
+    make_room(&mut cols, ROW).expect("room with no ceiling");
     let start = cols.len();
     append(&mut cols, start..start + ROW);
     assert!(cols.len() > RESERVATION);

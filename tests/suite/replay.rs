@@ -3,16 +3,13 @@
 //! record and against the checker; the records that do not fit; the edge
 //! cases and the bounds (plan.md, _Test code_).
 
-use std::num::NonZeroU32;
 use std::time::Duration;
 
 use grobx::trace::{NoTrace, Record};
 use grobx::{Cancel, CheckerMode, Error, MonomialOrder, Outcome, Params, Stop};
-use grobx_checker::Mode;
 
 use crate::common::{
-    P, P31, PRIMES, TRACE_REPLAY_EDGE, assert_accepted, degree_bound, dense, dense_systems, params,
-    points, random_system, with,
+    P, P31, PRIMES, TRACE_REPLAY_EDGE, bounded, dense, dense_systems, params, random_system, with,
 };
 use crate::large::over;
 
@@ -21,30 +18,21 @@ const OTHER: [u64; 3] = [2_147_483_647, 2_147_483_629, 1_073_741_827];
 
 /// The record of a learn run that returns a basis, and its outcome.
 fn learn(name: &str, text: &str, params: &Params) -> (Outcome, Record) {
-    let (outcome, record) = grobx::learn(text, params, &mut NoTrace)
-        .unwrap_or_else(|e| panic!("{name}: learn failed: {e:?}\n{text}"));
-    assert!(outcome.basis.is_some(), "{name}: the learn run stopped");
-    (
-        outcome,
-        record.unwrap_or_else(|| panic!("{name}: no record")),
-    )
+    grobx::learn(text, params, &mut NoTrace)
+        .unwrap_or_else(|e| panic!("{name}: learn failed or stopped: {e:?}\n{text}"))
 }
 
 /// The outcome of a replay that must fit and must not be stopped.
 fn replay(name: &str, text: &str, params: &Params, record: &Record) -> Outcome {
-    let outcome = grobx::replay(text, params, record, &mut NoTrace)
-        .unwrap_or_else(|e| panic!("{name}: the replay failed: {e:?}\n{text}"));
-    assert!(
-        outcome.stopped.is_none() && outcome.basis.is_some(),
-        "{name}: the replay stopped: {outcome:?}"
-    );
-    outcome
+    grobx::replay(text, params, record, &mut NoTrace)
+        .unwrap_or_else(|e| panic!("{name}: the replay failed or stopped: {e:?}\n{text}"))
 }
 
 /// The basis of a run without a record.
 fn basis(text: &str) -> String {
-    let outcome = grobx::groebner(text, &params(1)).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
-    outcome.basis.expect("the run returns a basis")
+    grobx::groebner(text, &params(1))
+        .unwrap_or_else(|e| panic!("{e:?}\n{text}"))
+        .basis
 }
 
 /// The tiny instance, the dense systems, and random systems over every
@@ -113,8 +101,8 @@ fn a_replay_over_other_primes_returns_the_basis_of_a_run() {
                 let there = over(&text, p);
                 let replayed = replay(&name, &there, &with(2, signatures, false), &record);
                 assert_eq!(
-                    replayed.basis.as_deref(),
-                    Some(basis(&there).as_str()),
+                    replayed.basis,
+                    basis(&there),
                     "{name}: the replay's basis differs from a run's"
                 );
             }
@@ -132,7 +120,7 @@ fn a_record_of_another_ideal_does_not_fit() {
                 let there = over(text, p);
                 assert_ne!(
                     leads(&basis(&there)),
-                    leads(learned.basis.as_deref().unwrap()),
+                    leads(&learned.basis),
                     "{name}: the same leading monomials"
                 );
                 misfit(&name, &there, &record);
@@ -153,29 +141,24 @@ fn the_checker_accepts_a_replay() {
     for (name, text) in cases {
         for signatures in [false, true] {
             let name = format!("{name}, signatures {signatures}");
-            // A record a replay with cofactors fits: the echelon off
+            // A record a replay with the checker fits: the echelon off
             // (input-redundancy-time.8).
             let mut learn_params = with(1, signatures, false);
-            learn_params.echelon = false;
+            learn_params.options.echelon = false;
             let (_, record) = learn(&name, &text, &learn_params);
             let there = over(&text, P31);
-            let outcome = replay(&name, &there, &with(3, signatures, true), &record);
-            let k = points(P31, degree_bound(&there, &outcome));
-            let mode = Mode::Cheap {
-                points: NonZeroU32::new(k).unwrap(),
-                seed: 0x7e9a ^ name.len() as u64,
-            };
-            assert_accepted(&name, &there, &outcome, mode);
+            let mut checked = with(3, signatures, false);
+            checked.options.checker = Some(bounded());
+            replay(&name, &there, &checked, &record);
         }
     }
     let tiny = "x,y\n65521\nx^2+y,\nx*y+1\n";
     let mut learn_params = with(1, true, false);
-    learn_params.echelon = false;
+    learn_params.options.echelon = false;
     let (_, record) = learn("tiny", tiny, &learn_params);
     let mut exact = with(1, true, false);
-    exact.checker = Some(CheckerMode::Exact);
-    let outcome = replay("tiny", &over(tiny, P31), &exact, &record);
-    assert_eq!(outcome.certified, Some(true), "{outcome:?}");
+    exact.options.checker = Some(CheckerMode::Exact);
+    replay("tiny", &over(tiny, P31), &exact, &record);
 }
 
 /// The step of a misfit, or a panic.
@@ -252,11 +235,7 @@ fn the_edge_cases() {
             for p in [P, P31] {
                 let there = over(text, p);
                 let replayed = replay(&name, &there, &with(1, signatures, false), &record);
-                assert_eq!(
-                    replayed.basis.as_deref(),
-                    Some(basis(&there).as_str()),
-                    "{name}, over {p}"
-                );
+                assert_eq!(replayed.basis, basis(&there), "{name}, over {p}");
             }
         }
     }
@@ -270,19 +249,21 @@ fn the_bounds_stop_a_replay() {
     let mut cancelled = with(1, true, false);
     let cancel = Cancel::new();
     cancel.set();
-    cancelled.cancel = Some(cancel);
+    cancelled.options.cancel = Some(cancel);
     let mut late = with(1, true, false);
-    late.deadline = Some(Duration::ZERO);
+    late.options.deadline = Some(Duration::ZERO);
     let mut small = with(1, true, false);
-    small.memory = Some(1);
+    small.options.memory = Some(1);
     for (params, why) in [
         (cancelled, Stop::Cancel),
         (late, Stop::Deadline),
         (small, Stop::Memory),
     ] {
-        let outcome = grobx::replay(&there, &params, &record, &mut NoTrace).unwrap();
-        assert_eq!(outcome.stopped, Some(why));
-        assert_eq!(outcome.basis, None);
+        let got = grobx::replay(&there, &params, &record, &mut NoTrace);
+        assert!(
+            matches!(got, Err(Error::Stopped { stop, .. }) if stop == why),
+            "{why:?}: {got:?}"
+        );
     }
 }
 

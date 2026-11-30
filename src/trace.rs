@@ -10,12 +10,13 @@
 //! depends on (`cut`), and their replays skip the others.
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, PROBE, Site};
 use crate::columns::by_width;
 use crate::field::Field;
 pub use crate::id::RowSource;
-use crate::id::{Column, ElementId, MonoId, RowId};
-use crate::matrix::{Matrix, Pivot, Reduction};
+use crate::id::{Column, ElementId, MonoId, Pivot, RowId};
+use crate::matrix::{Matrix, Reduction};
 use crate::module::Module;
 use crate::monomial::Format;
 use crate::narrow::Narrow;
@@ -29,10 +30,12 @@ use crate::table::Table;
 /// What a run tells its trace, for every matrix it reduces: the rounds'
 /// and the inter-reduction's.
 pub trait Trace {
-    // gfp-unsolved.6 cited-checked:berthomieu-2021 §4.3, Remark 4 -- with the tracer the probabilistic linear algebra cannot be used in the learn run, since it could not detect which specific rows reduce to zero; berthomieu-2022a §3.4, Tracer over Q -- once nothing more is learned, probabilistic linear algebra accelerates the step
+    // gfp-unsolved.6 cited-checked: berthomieu-2021 §4.3, Remark 4 -- with the tracer the probabilistic linear algebra cannot be used in the learn run, since it could not detect which specific rows reduce to zero; berthomieu-2022a §3.4, Tracer over Q -- once nothing more is learned, probabilistic linear algebra accelerates the step
     /// Whether the trace listens. A run whose trace listens reduces each
-    /// row of its matrices on its own, so that `counted` names rows. True
-    /// unless a trace says otherwise.
+    /// row of its matrices on its own, so that `counted` names rows. A call
+    /// over Q whose trace listens replays on the call's thread alone, and
+    /// one whose trace does not replays on its workers too, whose matrices
+    /// such a trace does not hear. True unless a trace says otherwise.
     const LISTENS: bool = true;
     /// A matrix is built: the source of each row, in row order.
     fn matrix(&mut self, rows: &[RowSource]);
@@ -298,7 +301,7 @@ impl Learner for Recording {
         f: impl FnOnce(bool) -> Result<(Step, Option<Reach>), Stop>,
     ) -> Result<(), Stop> {
         let (step, reach) = f(self.cuts)?;
-        // trace-replay.9 cited-checked:berthomieu-2022a §3.4 (1) -- the first modular computation learns which F4 matrices give new information for the basis
+        // trace-replay.9 cited-checked: berthomieu-2022a §3.4 (1) -- the first modular computation learns which F4 matrices give new information for the basis
         if !step.reductees.is_empty() {
             self.record.steps.push(step);
             if let Some(reach) = reach {
@@ -326,10 +329,13 @@ impl Learner for Recording {
     }
 }
 
-/// The exponents of the monomial `id`, one per variable.
-fn exponents<M: Format>(table: &Table<M>, id: MonoId, out: &mut Vec<u32>) {
+/// The exponents of the monomial `id`, one per variable; a stop where
+/// `blocks::room` refuses their room.
+fn exponents<M: Format>(table: &Table<M>, id: MonoId, out: &mut Vec<u32>) -> Result<(), Stop> {
+    blocks::room_for(out, table.format().variables())?;
     // result-time.1 design-checked -- the writers of a result read a monomial's exponents from its whole words, lane after lane, not one variable at a time through `exponent` (log 0033-1, 0042-1)
     table.exponents(id, out);
+    Ok(())
 }
 
 /// The inputs' part of the record, from the generators the run takes: as
@@ -355,7 +361,7 @@ pub(crate) fn inputs<F: Field, M: Format, O: Order<M>, D: Module>(
         leads.extend(chunk.iter().map(|g| {
             (!g.is_zero()).then(|| {
                 let mut e = Vec::new();
-                exponents(table, g.lead(), &mut e);
+                table.exponents(g.lead(), &mut e);
                 e
             })
         }));
@@ -395,7 +401,7 @@ fn sort_by_entering<F: Field, M: Format, O: Order<M>>(
     )
 }
 
-// trace-replay.2 cited-checked:berthomieu-2021 §4.3 -- store all polynomials and multiples that generate the matrix, then remove those reduced to zero and the reducers only needed for them
+// trace-replay.2 cited-checked: berthomieu-2021 §4.3 -- store all polynomials and multiples that generate the matrix, then remove those reduced to zero and the reducers only needed for them
 // call-stop-latency.27 design-checked -- the learn's record, its inputs, steps, reaches, cut, and rewrites, spends a unit per row, entry, and exponent it visits and the sorts' own, as it goes, not unspent between the round's spends (log 0138-6)
 /// The step of the matrix `m` after its reduction, and its reach where
 /// `reach` holds. `by_lead` as in `inputs`, for the new elements. Spent at
@@ -415,7 +421,9 @@ pub(crate) fn step<F: Field, M: Format, O: Order<M>>(
 ) -> Result<(Step, Option<Reach>), Stop> {
     let n = table.format().variables();
     let made = &reduction.made;
+    blocks::room_of::<bool>(m.rows.len())?;
     let mut needed = vec![false; m.rows.len()];
+    blocks::room_of::<RowId>(made.len())?;
     let mut stack: Vec<RowId> = Vec::with_capacity(made.len());
     for r in made {
         needed[r.row.index()] = true;
@@ -430,6 +438,7 @@ pub(crate) fn step<F: Field, M: Format, O: Order<M>>(
                 match reduction.pivot[c.column()] {
                     Pivot::Row(q) if !needed[q.index()] => {
                         needed[q.index()] = true;
+                        blocks::room_for(&stack, 1)?;
                         stack.push(q);
                     }
                     Pivot::Row(_) | Pivot::None | Pivot::New(_) => {}
@@ -439,7 +448,7 @@ pub(crate) fn step<F: Field, M: Format, O: Order<M>>(
         });
         budget.spend(1 + entries, Site::Trace)?;
     }
-    // trace-replay.16 cited-checked:demin-2024 §4.4 -- the apply stage mirrors the F4 computation without the redundant rows, and caches the order of rows and columns in the matrices; parisse-2013 §4, step 8, independently -- care must be taken to keep row ordering when learning is active
+    // trace-replay.16 cited-checked: demin-2024 §4.4 -- the apply stage mirrors the F4 computation without the redundant rows, and caches the order of rows and columns in the matrices; parisse-2013 §4, step 8, independently -- care must be taken to keep row ordering when learning is active
     // The needed rows in the order the reduction took them. Where it names
     // none, it set every pivot row first, in row order, and then reduced
     // the counted rows in the order of `made`.
@@ -447,17 +456,33 @@ pub(crate) fn step<F: Field, M: Format, O: Order<M>>(
         for r in made {
             needed[r.row.index()] = false;
         }
-        let pivots = (0..m.rows.len())
-            .map(RowId::at)
-            .filter(|r| needed[r.index()]);
-        pivots.chain(made.iter().map(|r| r.row)).collect()
+        let upper = m.rows.len() + made.len();
+        blocks::room_of::<RowId>(upper)?;
+        let mut taken = Vec::with_capacity(upper);
+        taken.extend(
+            (0..m.rows.len())
+                .map(RowId::at)
+                .filter(|r| needed[r.index()]),
+        );
+        taken.extend(made.iter().map(|r| r.row));
+        taken
     } else {
-        let taken = reduction.taken.iter().copied();
-        taken.filter(|r| needed[r.index()]).collect()
+        blocks::room_of::<RowId>(reduction.taken.len())?;
+        let mut taken = Vec::with_capacity(reduction.taken.len());
+        taken.extend(
+            reduction
+                .taken
+                .iter()
+                .copied()
+                .filter(|r| needed[r.index()]),
+        );
+        taken
     };
     // Each row's place in the step: its row in the replay's matrix.
+    blocks::room_of::<RowId>(m.rows.len())?;
     let mut index = vec![RowId::NONE; m.rows.len()];
     budget.spend(made.len() + 2 * m.rows.len(), Site::Trace)?;
+    blocks::room_of::<ElementId>(taken.len())?;
     let mut elements = Vec::with_capacity(taken.len());
     let mut multipliers = Vec::new();
     for (j, chunk) in taken.chunks(RUN).enumerate() {
@@ -465,21 +490,24 @@ pub(crate) fn step<F: Field, M: Format, O: Order<M>>(
             let row = m.rows[r.index()];
             index[r.index()] = RowId::at(j * RUN + i);
             elements.push(row.element);
-            exponents(table, row.multiplier, &mut multipliers);
+            exponents(table, row.multiplier, &mut multipliers)?;
         }
         budget.spend(chunk.len() * (PROBE + n), Site::Trace)?;
     }
+    blocks::room_of::<RowId>(made.len())?;
     let reductees = made.iter().map(|r| index[r.row.index()]).collect();
     let lead = |k: u32| m.monomials[made[k as usize].cols[0].index()];
+    blocks::room_of::<u32>(made.len() * n)?;
     let mut leads = Vec::with_capacity(made.len() * n);
     for start in (0..made.len()).step_by(RUN) {
         let end = (start + RUN).min(made.len());
         for k in start..end {
-            exponents(table, lead(k.narrow()), &mut leads);
+            exponents(table, lead(k.narrow()), &mut leads)?;
         }
         // Each made row's place and its lead's exponents.
         budget.spend((end - start) * (1 + PROBE + n), Site::Trace)?;
     }
+    blocks::room_of::<u32>(made.len())?;
     let mut entered: Vec<u32> = (0..made.len().narrow()).collect();
     if by_lead {
         // As `enter` in f4.rs sorts the new elements, stably.
@@ -514,6 +542,7 @@ fn pivots<F: Field>(
     index: &[RowId],
     budget: &mut Budget,
 ) -> Result<Reach, Stop> {
+    blocks::room_of::<u32>(taken.len() + 1)?;
     let mut start = Vec::with_capacity(taken.len() + 1);
     let mut rows: Vec<u32> = Vec::new();
     start.push(0);
@@ -534,6 +563,7 @@ fn pivots<F: Field>(
                 // and the pivot row of its own leading column is the row
                 // itself.
                 if i.index() != k {
+                    blocks::room_for(&rows, 1)?;
                     rows.push(i.index().narrow());
                 }
             }
@@ -575,6 +605,7 @@ pub(crate) fn cut(
         first.push(ids);
         ids += s.entered.len();
     }
+    blocks::room_of::<bool>(ids)?;
     let mut needed = vec![false; ids];
     let min = match output {
         Output::Basis(min) => min,
@@ -588,6 +619,7 @@ pub(crate) fn cut(
     let last = record.steps.len().checked_sub(1);
     for (s, (step, reach)) in record.steps.iter_mut().zip(reach).enumerate().rev() {
         let counted = step.reductees.len();
+        blocks::room_of::<usize>(counted)?;
         let mut id = vec![0; counted];
         for (i, &j) in step.entered.iter().enumerate() {
             id[j as usize] = first[s] + i;
@@ -596,12 +628,14 @@ pub(crate) fn cut(
             Output::Constant => Some(s) == last,
             Output::Basis(_) => false,
         };
+        blocks::room_of::<bool>(step.elements.len())?;
         let mut kept = vec![false; step.elements.len()];
         let mut stack = Vec::new();
         for (j, &r) in step.reductees.iter().enumerate() {
             let one = constant && step.leads[j * n..(j + 1) * n].iter().all(|&e| e == 0);
             if (needed[id[j]] || one) && !kept[r.index()] {
                 kept[r.index()] = true;
+                blocks::room_for(&stack, 1)?;
                 stack.push(r.index());
             }
         }
@@ -613,6 +647,7 @@ pub(crate) fn cut(
             for &q in reached {
                 if !kept[q as usize] {
                     kept[q as usize] = true;
+                    blocks::room_for(&stack, 1)?;
                     stack.push(q as usize);
                 }
             }
@@ -638,6 +673,7 @@ pub(crate) fn cut(
 fn rewrite(step: &mut Step, kept: &[bool], n: usize, budget: &mut Budget) -> Result<(), Stop> {
     debug_assert_eq!(step.entered.len(), step.reductees.len(), "a whole step");
     debug_assert_eq!(step.leads.len(), step.reductees.len() * n, "a whole step");
+    blocks::room_of::<RowId>(kept.len())?;
     let mut place = vec![RowId::NONE; kept.len()];
     budget.spend(kept.len(), Site::Trace)?;
     let mut elements = Vec::new();
@@ -647,7 +683,9 @@ fn rewrite(step: &mut Step, kept: &[bool], n: usize, budget: &mut Budget) -> Res
             let r = j * RUN + i;
             if k {
                 place[r] = RowId::at(elements.len());
+                blocks::room_for(&elements, 1)?;
                 elements.push(step.elements[r]);
+                blocks::room_for(&multipliers, n)?;
                 multipliers.extend_from_slice(&step.multipliers[r * n..(r + 1) * n]);
             }
         }
@@ -655,8 +693,11 @@ fn rewrite(step: &mut Step, kept: &[bool], n: usize, budget: &mut Budget) -> Res
     }
     let counted = step.reductees.len();
     let stays = step.reductees.iter().filter(|r| kept[r.index()]).count();
+    blocks::room_of::<RowId>(stays)?;
     let mut reductees = Vec::with_capacity(stays);
+    blocks::room_of::<u32>(step.leads.len())?;
     let mut leads = vec![0; step.leads.len()];
+    blocks::room_of::<u32>(counted)?;
     let mut position = vec![0u32; counted];
     budget.spend(2 * counted + leads.len(), Site::Trace)?;
     let mut skipped = stays;

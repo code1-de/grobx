@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use grobx::Stop;
+use grobx::{Error, Stop};
 
 use crate::common::{self, ORDERS, params_in};
 use crate::q::{accepted_q, finished_q};
@@ -154,32 +154,29 @@ fn edge_cases_over_q() {
         for (order, want) in ORDERS.iter().zip(c.bases) {
             let Some(want) = want else { continue };
             let mut plain = params_in(order, 0x0de7);
-            plain.signatures = false;
+            plain.options.signatures = false;
             let outcomes = if *order == "grevlex" {
                 vec![
                     Some(accepted_q(c.name, &c.text, order)),
                     Some(common::run(&c.text, &plain)),
                 ]
             } else {
-                plain.deadline = Some(deadline);
-                let other = grobx::groebner(&c.text, &plain)
-                    .unwrap_or_else(|e| panic!("{name} in {order}: {e:?}", name = c.name));
-                if other.basis.is_none() {
-                    assert_eq!(
-                        other.stopped,
-                        Some(Stop::Deadline),
-                        "{name} in {order}",
-                        name = c.name
-                    );
-                    eprintln!(
-                        "{name} in {order}, signatures off: stopped by the deadline",
-                        name = c.name
-                    );
-                }
-                vec![
-                    finished_q(c.name, &c.text, order, deadline),
-                    other.basis.is_some().then_some(other),
-                ]
+                plain.options.deadline = Some(deadline);
+                let other = match grobx::groebner(&c.text, &plain) {
+                    Ok(other) => Some(other),
+                    Err(Error::Stopped {
+                        stop: Stop::Deadline,
+                        ..
+                    }) => {
+                        eprintln!(
+                            "{name} in {order}, signatures off: stopped by the deadline",
+                            name = c.name
+                        );
+                        None
+                    }
+                    Err(e) => panic!("{name} in {order}: {e:?}", name = c.name),
+                };
+                vec![finished_q(c.name, &c.text, order, deadline), other]
             };
             for (k, outcome) in outcomes.into_iter().enumerate() {
                 calls += 1;
@@ -187,8 +184,8 @@ fn edge_cases_over_q() {
                 finished += 1;
                 let plain = if k == 1 { ", signatures off" } else { "" };
                 assert_eq!(
-                    outcome.basis.as_deref(),
-                    Some(want),
+                    outcome.basis,
+                    want,
                     "{name} in {order}{plain}",
                     name = c.name
                 );

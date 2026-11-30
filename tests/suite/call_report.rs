@@ -16,17 +16,18 @@ use crate::common::{
     EDGE_GENERATORS, Listening, P, P31, dense, params, params_in, random_square, reported,
 };
 use crate::report::{
-    Line, assert_stage_times, assert_stats, of, report as lines_of, untimed, without_report,
+    Line, assert_stage_times, assert_stats, of, report as lines_of, stopped_report, untimed,
+    without_report,
 };
 
 /// The outcome of `text` under `params`, which ask for the report, and
 /// the same call's outcome without it: the two agree but for the report,
 /// which the first holds and the second does not.
 fn both(text: &str, params: &Params) -> (Outcome, Vec<Line>) {
-    assert!(params.report);
+    assert!(params.options.report);
     let on = grobx::groebner(text, params).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     let mut off_params = params.clone();
-    off_params.report = false;
+    off_params.options.report = false;
     let off = grobx::groebner(text, &off_params).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     assert_eq!(off.report, None, "a call that did not ask holds a report");
     assert_eq!(
@@ -38,32 +39,35 @@ fn both(text: &str, params: &Params) -> (Outcome, Vec<Line>) {
     (on, lines)
 }
 
-/// The fields of the `call` line but `threads`, `echelon`, and `cpu`, read
-/// back against `params`.
+/// The fields of the `call` line but `threads`, `echelon`, `cpu`, `cpu-id`,
+/// and `simd`, read back against `params`.
 fn assert_call_line(line: &Line, params: &Params, entry: &str, trace: &str) {
     let on = |b: bool| if b { "on" } else { "off" };
     assert_eq!(line.kind, "call");
     assert_eq!(line.value("entry"), entry);
     assert_eq!(line.value("order"), params.order.to_string());
-    assert_eq!(line.num("seed"), params.seed);
-    assert_eq!(line.value("signatures"), on(params.signatures));
-    assert_eq!(line.value("cofactors"), on(params.cofactors));
-    assert_eq!(line.value("cancel"), on(params.cancel.is_some()));
+    assert_eq!(line.num("seed"), params.options.seed);
+    assert_eq!(line.value("signatures"), on(params.options.signatures));
+    assert_eq!(line.value("cofactors"), on(params.options.cofactors));
+    assert_eq!(line.value("cancel"), on(params.options.cancel.is_some()));
     assert_eq!(line.value("trace"), trace);
-    match params.deadline {
+    assert_eq!(line.value("os"), std::env::consts::OS);
+    assert_eq!(line.num("bits"), u64::from(usize::BITS));
+    match params.options.deadline {
         None => assert_eq!(line.value("deadline"), "none"),
         Some(d) => assert_eq!(line.num("deadline"), d.as_millis() as u64),
     }
-    match params.memory {
+    match params.options.memory {
         None => assert_eq!(line.value("memory"), "none"),
         Some(m) => assert_eq!(line.num("memory"), m),
     }
-    match params.checker {
+    match params.options.checker {
         None => assert_eq!(line.value("checker"), "off"),
         Some(CheckerMode::Exact) => assert_eq!(line.value("checker"), "exact"),
-        Some(CheckerMode::Cheap { points }) => {
-            assert_eq!(line.value("checker"), "cheap");
-            assert_eq!(line.num("points"), u64::from(points.get()));
+        Some(CheckerMode::Bounded(bound)) => {
+            assert_eq!(line.value("checker"), "bounded");
+            let error: f64 = line.value("error").parse().expect("the bound is a float");
+            assert_eq!(error.to_bits(), bound.error().to_bits());
         }
     }
 }
@@ -78,7 +82,7 @@ fn the_edge_cases() {
         let text = format!("x,y,z\n{P}\n{generators}\n");
         for signatures in [true, false] {
             let mut p = reported(params(0xca11));
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             let (outcome, lines) = both(&text, &p);
             let name = format!("{case}, signatures {signatures}");
             assert_call_line(&lines[0], &p, "groebner", "off");
@@ -89,7 +93,7 @@ fn the_edge_cases() {
             );
             assert_stats(&lines, &outcome.stats);
             assert_stage_times(&lines);
-            let basis = outcome.basis.as_deref().unwrap();
+            let basis = outcome.basis.as_str();
             if basis == "[1]:\n" {
                 assert_eq!(of(&lines, "constant").len(), 1, "{name}");
             }
@@ -130,7 +134,7 @@ fn generated_instances() {
     for (name, text) in instances() {
         for signatures in [true, false] {
             let mut p = reported(params(0x7e57));
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             let (outcome, lines) = both(&text, &p);
             assert_stats(&lines, &outcome.stats);
             assert_stage_times(&lines);
@@ -176,7 +180,7 @@ fn generated_instances() {
             }
             let ran = of(&lines, "ran");
             let last = ran.last().unwrap();
-            let elements = outcome.basis.as_deref().unwrap().matches(",\n").count() as u64 + 1;
+            let elements = outcome.basis.matches(",\n").count() as u64 + 1;
             assert_eq!(last.num("elements"), elements, "{name}: {last:?}");
             if signatures && last.value("outcome") == "basis" && ran.len() == 1 {
                 for key in [
@@ -213,25 +217,22 @@ fn the_widths() {
     ] {
         for signatures in [true, false] {
             let mut p = reported(params(1));
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             let (outcome, lines) = both(text, &p);
             assert_stats(&lines, &outcome.stats);
         }
     }
     let (outcome, lines) = both("x,y\n65521\nx^8-1,\ny^16-1\n", &{
         let mut p = params_in("lex", 1);
-        p.report = true;
+        p.options.report = true;
         p
     });
-    assert_eq!(
-        outcome.basis.as_deref(),
-        Some("[y^16+65520,\nx^8+65520]:\n")
-    );
+    assert_eq!(outcome.basis, "[y^16+65520,\nx^8+65520]:\n");
     assert_stats(&lines, &outcome.stats);
 
     let got = grobx::groebner("x\n65521\nx^2147483648-1\n", &reported(params(1)));
     assert!(
-        matches!(got, Err(Error::Overflow { line: Some(3) })),
+        matches!(&got, Err(Error::Overflow { at: Some(at) }) if at.index == 0),
         "{got:?}"
     );
 }
@@ -243,7 +244,7 @@ fn the_widths() {
 fn lex_and_block() {
     let lex = |seed| {
         let mut p = params_in("lex", seed);
-        p.report = true;
+        p.options.report = true;
         p
     };
     for text in [dense(3, 3, P, 1), "x,y,z\n65521\nx*y,\ny*z\n".to_string()] {
@@ -257,7 +258,7 @@ fn lex_and_block() {
     }
 
     let mut p = params_in("block:1", 5);
-    p.report = true;
+    p.options.report = true;
     let (outcome, lines) = both(&dense(3, 3, P, 2), &p);
     assert_stats(&lines, &outcome.stats);
     assert!(
@@ -274,7 +275,7 @@ fn lex_and_block() {
 fn the_call_line_names_the_entry_and_the_trace() {
     let text = dense(4, 3, P, 1);
     let mut params = reported(params(0x30de));
-    params.signatures = false;
+    params.options.signatures = false;
     let heard = grobx::groebner_with(&text, &params, &mut Listening).unwrap();
     let lines = lines_of(&heard);
     assert_call_line(&lines[0], &params, "groebner", "listens");
@@ -301,9 +302,8 @@ fn learn_and_replay() {
         let text = dense(4, 3, p, 1);
         for signatures in [true, false] {
             let mut params = reported(params(0x1ea2));
-            params.signatures = signatures;
+            params.options.signatures = signatures;
             let (learned, record) = grobx::learn(&text, &params, &mut NoTrace).unwrap();
-            let record = record.expect("a record");
             let lines = lines_of(&learned);
             assert_stats(&lines, &learned.stats);
             assert!(of(&lines, "run")[0].is("run", &[("role", "learn")]));
@@ -316,7 +316,7 @@ fn learn_and_replay() {
             assert_eq!(runs.len(), 1, "{runs:?}");
             assert!(runs[0].is("run", &[("role", "replay")]), "{runs:?}");
             let mut off = params.clone();
-            off.report = false;
+            off.options.report = false;
             let without = grobx::replay(&text, &off, &record, &mut NoTrace).unwrap();
             assert_eq!(without_report(&replayed), without, "over {p}");
         }
@@ -331,29 +331,38 @@ fn learn_and_replay() {
 fn bounds_stop_the_call() {
     let text = dense(8, 3, P, 1);
     let mut p = reported(params(0xb0d));
-    p.deadline = Some(Duration::from_millis(50));
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(
-        outcome.stopped,
-        Some(Stop::Deadline),
-        "{stats:?}",
-        stats = outcome.stats
-    );
-    let lines = lines_of(&outcome);
+    p.options.deadline = Some(Duration::from_millis(50));
+    let error = grobx::groebner(&text, &p).unwrap_err();
+    let stats = match &error {
+        Error::Stopped {
+            stop: Stop::Deadline,
+            stats,
+            ..
+        } => stats,
+        other => panic!("the deadline did not stop the call: {other:?}"),
+    };
+    let lines = stopped_report(&error);
     assert_call_line(&lines[0], &p, "groebner", "off");
-    assert_stats(&lines, &outcome.stats);
+    assert_stats(&lines, stats);
     let last = *of(&lines, "ran").last().unwrap();
     assert!(last.is("ran", &[("outcome", "stop")]), "{last:?}");
 
     let cancel = Cancel::new();
     cancel.set();
     let mut p = reported(params(0xb0d));
-    p.cancel = Some(cancel);
-    let outcome = grobx::groebner(&text, &p).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Cancel));
-    let lines = lines_of(&outcome);
+    p.options.cancel = Some(cancel);
+    let error = grobx::groebner(&text, &p).unwrap_err();
+    let stats = match &error {
+        Error::Stopped {
+            stop: Stop::Cancel,
+            stats,
+            ..
+        } => stats,
+        other => panic!("the cancel did not stop the call: {other:?}"),
+    };
+    let lines = stopped_report(&error);
     assert_call_line(&lines[0], &p, "groebner", "off");
-    assert_stats(&lines, &outcome.stats);
+    assert_stats(&lines, stats);
     assert!(
         lines.iter().all(|l| l.kind != "round"),
         "a round before the first check"
@@ -361,30 +370,31 @@ fn bounds_stop_the_call() {
 }
 
 /// Test 13: cofactors and the exact checker on a dense cubic system over 65521:
-/// the run names its cofactors, and the basis text, the cofactor text, and
-/// the checker each write their line after the last run's `ran`, with the
-/// texts' lengths.
+/// the run names its cofactors, and the basis text, the cofactor text, the
+/// derivation text the call asks for, and the checker each write their
+/// line after the last run's `ran`, with the texts' lengths.
 #[test]
 fn cofactors_and_the_checker() {
     let mut p = reported(params(0xc0f));
-    p.cofactors = true;
-    p.checker = Some(CheckerMode::Exact);
+    p.options.cofactors = true;
+    p.options.derivation = true;
+    p.options.checker = Some(CheckerMode::Exact);
     let (outcome, lines) = both(&dense(4, 3, P, 1), &p);
-    assert_eq!(outcome.certified, Some(true));
     assert_call_line(&lines[0], &p, "groebner", "off");
     assert_stats(&lines, &outcome.stats);
     let run = &of(&lines, "run")[0];
     assert!(run.is("run", &[("cofactors", "on")]), "{run:?}");
     let n = lines.len();
-    let tail: Vec<&str> = lines[n - 5..].iter().map(|l| l.kind.as_str()).collect();
-    assert_eq!(tail, ["ran", "text", "text", "check", "end"], "{lines:?}");
-    let basis = &lines[n - 4];
-    assert!(basis.is("text", &[("kind", "basis")]), "{basis:?}");
+    let tail: Vec<&str> = lines[n - 6..].iter().map(|l| l.kind.as_str()).collect();
     assert_eq!(
-        basis.num("bytes"),
-        outcome.basis.as_deref().unwrap().len() as u64
+        tail,
+        ["ran", "text", "text", "text", "check", "end"],
+        "{lines:?}"
     );
-    let cofactors = &lines[n - 3];
+    let basis = &lines[n - 5];
+    assert!(basis.is("text", &[("kind", "basis")]), "{basis:?}");
+    assert_eq!(basis.num("bytes"), outcome.basis.len() as u64);
+    let cofactors = &lines[n - 4];
     assert!(
         cofactors.is("text", &[("kind", "cofactors")]),
         "{cofactors:?}"
@@ -393,6 +403,12 @@ fn cofactors_and_the_checker() {
         cofactors.num("bytes"),
         outcome.cofactors.as_deref().unwrap().len() as u64
     );
+    let derivation = &lines[n - 3];
+    assert!(
+        derivation.is("text", &[("kind", "derivation")]),
+        "{derivation:?}"
+    );
+    assert!(derivation.num("bytes") > 0, "{derivation:?}");
     let check = &lines[n - 2];
     assert!(
         check.is("check", &[("mode", "exact"), ("verdict", "certified")]),
@@ -409,7 +425,7 @@ fn cofactors_and_the_checker() {
 fn the_report_off() {
     let text = dense(4, 3, P, 1);
     let p = params(9);
-    assert!(!p.report, "Params::new leaves the report off");
+    assert!(!p.options.report, "Params::new leaves the report off");
     assert_eq!(grobx::groebner(&text, &p).unwrap().report, None);
     assert_eq!(
         grobx::groebner_with(&text, &p, &mut Listening)
@@ -419,7 +435,7 @@ fn the_report_off() {
     );
     let (learned, record) = grobx::learn(&text, &p, &mut NoTrace).unwrap();
     assert_eq!(learned.report, None);
-    let replayed = grobx::replay(&text, &p, &record.unwrap(), &mut NoTrace).unwrap();
+    let replayed = grobx::replay(&text, &p, &record, &mut NoTrace).unwrap();
     assert_eq!(replayed.report, None);
     for (_, text) in instances() {
         for seed in [2, u64::MAX] {

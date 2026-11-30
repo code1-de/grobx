@@ -8,27 +8,35 @@
 use std::cell::Cell;
 use std::cell::LazyCell;
 use std::cmp::Ordering;
+use std::sync::Mutex;
 
-use crate::budget::{Budget, PROBE, Site};
+use crate::blocks;
+use crate::budget::{Budget, PROBE, Site, Spend};
 use crate::cofactors::Cofactors;
+use crate::crew::lock;
 use crate::divisors::Divisors;
 use crate::field::Field;
 use crate::halt::Halt;
 use crate::id::{ElementId, MonoId, RowId, RowSource};
-use crate::matrix::{self, Buffers, Combine, Matrix, Modes, Reduced, Reduction};
+use crate::matrix::{self, Buffers, Combine, Inter, Matrix, Modes, Reduction};
 use crate::module::Module;
 use crate::monomial::{Format, Overflow};
 use crate::narrow::{self, Narrow};
 use crate::order::Order;
-use crate::pairs::{self, NewPairs, Pair, PairSet};
+use crate::pairs::{self, Batch, NewPairs, Pair, PairSet};
 use crate::poly::{Basis, Elements, Poly};
 use crate::queue::Queue;
 use crate::report::{Opt, Round, RoundMode, Secs, Stage};
 use crate::shape::{Built, Shaping, Taken};
-use crate::sig::{self, Base, BaseDivisors, Pairs, Sig, Signatures, Triangle};
+use crate::sig::{
+    self, Base, BaseDivisors, Formed, Pairs, Quotient, Searched, Sig, Signatures, Triangle,
+};
 use crate::sort::{RUN, sort_runs};
+use crate::sweep::Reduced;
 use crate::table::{Limit, Live, Table, monomial_units, search_units};
+use crate::tasks::{self, Work};
 use crate::trace::{self, Learner, Output, Record, Step, Trace};
+use crate::waves;
 use crate::{Stats, Stop};
 
 // f4-gfp.25 practice-checked: monomorphization -- the trace and the cofactor tracking are type parameters of run, and their empty implementations zero-sized types with empty methods, not a runtime flag tested at each hook
@@ -38,11 +46,13 @@ use crate::{Stats, Stop};
 /// inter-reduced (`matrix::reduce`). Where neither the trace nor the
 /// learner listens, no cofactors are tracked, and p is at least 46341, the
 /// rows of a round's matrix are reduced in random combinations, whose
-/// coefficients `seed` draws. Where the learner listens, the trace does
+/// coefficients `draws` draws. Where the learner listens, the trace does
 /// not, no cofactors are tracked, and p is above 3, the rows are reduced
 /// each on its own
 /// and tested for rows that reduce to zero (`matrix::reduce`), the tests'
-/// coefficients drawn by `seed`. The budget is checked at the start, at the start of every round,
+/// coefficients drawn by `draws`. Where `draws` is None the run draws
+/// nothing: it neither combines rows, nor tests them, nor takes sketches,
+/// and every row is reduced on its own (`Options::exact_reduction`). The budget is checked at the start, at the start of every round,
 /// and before the inter-reduction, and wherever the ticks or the units
 /// of work of a matrix, or of the cofactors' composition, reach a full
 /// check (`budget::Budget`). `stats` counts the rounds as their
@@ -62,7 +72,7 @@ use crate::{Stats, Stop};
 /// makes a constant.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the field, table, order, and generators of the run, the cofactors, trace, budget, counts, and learner it borrows, and its seed, none of which belongs with another"
+    reason = "the field, table, order, and generators of the run, the cofactors, trace, budget, counts, and learner it borrows, and its draws, none of which belongs with another"
 )]
 pub(crate) fn run<F, M, O, D, C, T, L>(
     field: &F,
@@ -74,7 +84,7 @@ pub(crate) fn run<F, M, O, D, C, T, L>(
     budget: &mut Budget,
     stats: &mut Stats,
     learner: &mut L,
-    seed: u64,
+    draws: Option<u64>,
 ) -> Result<Elements<F, D, C::Element>, Halt>
 where
     F: Field,
@@ -102,7 +112,7 @@ where
     budget.mark(Stage::Enter);
     report_enter(budget, elements, plain.pairs.len() as u64);
     rounds(
-        field, table, order, plain, cof, trace, budget, stats, learner, seed,
+        field, table, order, plain, cof, trace, budget, stats, learner, draws,
     )
 }
 
@@ -111,7 +121,7 @@ where
 /// states them, the rounds numbered from 1.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the field, table, order, and state of the run, the cofactors, trace, budget, counts, and learner it borrows, and its seed, none of which belongs with another"
+    reason = "the field, table, order, and state of the run, the cofactors, trace, budget, counts, and learner it borrows, and its draws, none of which belongs with another"
 )]
 fn rounds<F, M, O, D, C, T, L>(
     field: &F,
@@ -123,7 +133,7 @@ fn rounds<F, M, O, D, C, T, L>(
     budget: &mut Budget,
     stats: &mut Stats,
     learner: &mut L,
-    seed: u64,
+    draws: Option<u64>,
 ) -> Result<Elements<F, D, C::Element>, Halt>
 where
     F: Field,
@@ -134,10 +144,14 @@ where
     T: Trace,
     L: Learner,
 {
-    let mut combine = combines::<F, M, C, T, L>().then(|| Combine::new(seed));
-    let combined = plain_combines::<F, M, C, T, L>(field.characteristic());
+    let mut combine = draws
+        .filter(|_| rules_zero::<F, M, C, T, L>())
+        .map(Combine::new);
+    let combined = draws.is_some() && plain_combines::<F, M, C, T, L>(field.characteristic());
     // learn-zero-time.5 design-checked -- the tests' coefficients come from a Combine seeded by the run's seed, the draw of the plain run's combinations, which a learn run does not take, not a draw of their own from the call's generator (not measured)
-    let mut tests = learn_tests::<F, M, C, T, L>().then(|| Combine::new(seed));
+    let mut tests = draws
+        .filter(|_| learn_tests::<F, M, C, T, L>())
+        .map(Combine::new);
     // A run that combines rows chooses a mode per round (`matrix::reduce`).
     let mut modes = combined.then(Modes::new);
     let mut bufs: Buffers<F> = Buffers::new();
@@ -177,7 +191,7 @@ where
         let d = selected[0].sugar;
         let rows = pair_rows(table, &plain.basis, &selected, budget)?;
         budget.mark(Stage::Select);
-        let m = matrix::build(table, &plain.basis, order, rows, &mut bufs, budget)?;
+        let m = waves::build(table, &plain.basis, order, rows, &mut bufs, budget)?;
         trace.matrix(&m.rows);
         // call-report.22 design-checked -- the trace's hook of the matrix before its reduction counts into the report's record stage, not into reduce (not measured)
         budget.mark(Stage::Record);
@@ -213,7 +227,7 @@ where
         // f4-gfp.22 design-checked -- a constant element ends the run with the basis {1}, not running until no pair is left (not measured)
         if let Some(one) = constant_made(&mut made, &m, table, cof, budget)? {
             learner.output(Output::Constant, budget)?;
-            budget.end_round(Some(plain.pairs.len()));
+            budget.end_round(Some(plain.pairs.len()), 0);
             report_constant(budget, round);
             return Ok(one);
         }
@@ -231,9 +245,9 @@ where
                 .count();
             plain.pairs.note_piece(selected.len(), new.len(), fallen);
         }
-        plain.enter(table, order, cof, budget, new, 0)?;
+        let update_fanned = plain.enter(table, order, cof, budget, new, 0)?;
         budget.mark(Stage::Update);
-        budget.end_round(Some(plain.pairs.len()));
+        budget.end_round(Some(plain.pairs.len()), update_fanned);
         bufs.keep(m);
         // dead-monomial-peak.6 design-checked -- the run compacts only where the trace does not listen, as a trace that listens hears each row's multiplier by its id in one numbering for the run, not under every trace (not measured)
         // dead-monomial-peak.7 design-checked -- the plain run compacts, a call's, a learn's, and one that goes on from a carry, in every order, and the signature run, the replays, and the inter-reduction keep their tables, not the signature run's table compacted too, whose signatures, rules, and queues hold ids of it (not measured)
@@ -254,12 +268,14 @@ where
 /// sugar and its cofactors.
 pub(crate) type Sugared<F, D, E> = Vec<(Poly<F, D>, u32, E)>;
 
-/// The plain run's state between its rounds: the basis, its pairs and the
-/// update's buffers, and every element's sugar.
+/// The plain run's state between its rounds: the basis, its pairs, the
+/// update's buffers and the batch's, and every element's sugar.
 struct Plain<F: Field, M: Format, D: Module> {
     basis: Basis<F, D>,
     pairs: PairSet<M::Word>,
     new_pairs: NewPairs<M::Word>,
+    // gf2-pair-update-threads.18 design-checked -- the batch's buffers live in the plain run and go back where the run gives back the update's buffers, not buffers made per enter nor kept through a release (not measured)
+    batch: Batch<M::Word>,
     /// Every element's sugar, by its index in the basis.
     sugar: Vec<u32>,
 }
@@ -271,6 +287,7 @@ impl<F: Field, M: Format, D: Module> Plain<F, M, D> {
             basis: Basis::new(),
             pairs: PairSet::new(table.format().words()),
             new_pairs: NewPairs::new(),
+            batch: Batch::new(),
             sugar: Vec::new(),
         }
     }
@@ -282,7 +299,12 @@ impl<F: Field, M: Format, D: Module> Plain<F, M, D> {
     /// decreasing leading monomial, and over GF(2) by increasing. Their
     /// cofactors go into the tracking. The update leaves out the pairs whose
     /// sugar is at most `covered`, and spends `budget` (`pairs::update`);
-    /// the sort spends at `Site::Enter` as `sort_by_places` spends.
+    /// the sort spends at `Site::Enter` as `sort_by_places` spends. Where
+    /// the enter batches on the call's threads (`pairs::batches`), its
+    /// updates run as a batch over the call's crew (`pairs::update_all`),
+    /// spawned at its first use (`Budget::crew`), `Halt::Threads` where the
+    /// system refuses a helper. The parts the call's helpers ran, 0 where
+    /// the enter did not batch.
     fn enter<O: Order<M>, C: Cofactors<F, M>>(
         &mut self,
         table: &Table<M>,
@@ -291,7 +313,7 @@ impl<F: Field, M: Format, D: Module> Plain<F, M, D> {
         budget: &mut Budget,
         elements: Sugared<F, D, C::Element>,
         covered: u32,
-    ) -> Result<(), Halt> {
+    ) -> Result<u64, Halt> {
         // call-stop-latency.15 design-checked -- the pair rows, the columns' permutation and merge, the kept matrix's moves, the decode loops, the entering sort, the sugars, the monic inputs, and push_min spend per element, term, or entry visited, as they go, not unspent between the round's spends (not measured)
         let elements = sort_by_places(
             elements,
@@ -299,6 +321,33 @@ impl<F: Field, M: Format, D: Module> Plain<F, M, D> {
             budget,
             Site::Enter,
         )?;
+        if pairs::batches(budget.threads().get(), elements.len()) {
+            let crew = budget.crew()?;
+            let mut polys = Vec::with_capacity(elements.len());
+            let mut tracked = Vec::with_capacity(elements.len());
+            for (h, sugar, element) in elements {
+                self.sugar.push(sugar);
+                polys.push(h);
+                tracked.push(element);
+            }
+            let parts = pairs::update_all(
+                table,
+                order,
+                &mut self.basis,
+                &mut self.pairs,
+                &self.sugar,
+                polys,
+                &mut self.new_pairs,
+                &mut self.batch,
+                covered,
+                Some(&crew),
+                budget,
+            )?;
+            for element in tracked {
+                cof.push(element);
+            }
+            return Ok(parts);
+        }
         for (h, sugar, element) in elements {
             self.sugar.push(sugar);
             pairs::update(
@@ -314,19 +363,20 @@ impl<F: Field, M: Format, D: Module> Plain<F, M, D> {
             )?;
             cof.push(element);
         }
-        Ok(())
+        Ok(0)
     }
 
     // f4-gfp.49 design-checked -- inside a matrix a memory check gives back nothing of the run's own and between rounds the run shrinks its growable arrays, not the dense row dropped inside a matrix and allocated again for the next row (not measured)
     /// Gives back what the run can rebuild between two rounds: the slack of
-    /// its table, its basis, and its pairs, and the update's buffers. The
-    /// matrices' work lists are gone by then, and the run gives its matrix
-    /// buffers back beside these (`Buffers::release`).
+    /// its table, its basis, and its pairs, and the update's buffers and
+    /// the batch's. The matrices' work lists are gone by then, and the run
+    /// gives its matrix buffers back beside these (`Buffers::release`).
     fn release(&mut self, table: &mut Table<M>) {
         table.shrink_to_fit();
         self.basis.shrink_to_fit();
         self.pairs.shrink_to_fit();
         self.new_pairs.release();
+        self.batch.release();
     }
 }
 
@@ -404,7 +454,7 @@ pub(crate) struct Carried<F: Field, D: Module, E> {
 /// the entry before the rounds'.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the field, table, order, and carry of the run, the cofactors, trace, budget, counts, and learner it borrows, and its seed, none of which belongs with another"
+    reason = "the field, table, order, and carry of the run, the cofactors, trace, budget, counts, and learner it borrows, and its draws, none of which belongs with another"
 )]
 pub(crate) fn run_carried<F, M, O, D, C, T, L>(
     field: &F,
@@ -416,7 +466,7 @@ pub(crate) fn run_carried<F, M, O, D, C, T, L>(
     budget: &mut Budget,
     stats: &mut Stats,
     learner: &mut L,
-    seed: u64,
+    draws: Option<u64>,
 ) -> Result<Elements<F, D, C::Element>, Halt>
 where
     F: Field,
@@ -450,7 +500,7 @@ where
     budget.mark(Stage::Enter);
     report_enter(budget, elements, plain.pairs.len() as u64);
     rounds(
-        field, table, order, plain, cof, trace, budget, stats, learner, seed,
+        field, table, order, plain, cof, trace, budget, stats, learner, draws,
     )
 }
 
@@ -717,14 +767,22 @@ fn count<F: Field>(stats: &mut Stats, reduction: &Reduction<F>) {
 
 // gfp-unsolved.6 cited-checked: berthomieu-2021 §4.3, Remark 4 -- with the tracer the probabilistic linear algebra cannot be used in the learn run, since it could not detect which specific rows reduce to zero; berthomieu-2022a §3.4, Tracer over Q -- once nothing more is learned, probabilistic linear algebra accelerates the step
 // gfp-unsolved.8 design-checked -- a run that tracks cofactors reduces each row on its own, not combinations with their cofactors tracked through a hook that begins an empty combination and adds its rows (log 0014-1)
-// signature-zero-time.10 design-checked -- the tests run where no cofactors are tracked, neither the trace nor the learner listens, and the field has one lane, not in a learn run as well (log 0049-1)
+// signature-zero-time.10 design-checked -- the tests run where neither the trace nor the learner listens and the field has one lane, not in a learn run as well (log 0049-1)
 // call-report.11 design-checked -- the run line names the reduction's mode and what decided it, from functions the engine decides by too, not the mode stated per round nor the engine writing a line of its own (not measured)
 /// Whether a run's hooks let it reduce rows in random combinations, the
-/// plain run (`matrix::combines_rows`), or rule them zero by tests, the
-/// signature run (`matrix::tests_rows`): neither the trace nor the learner
+/// plain run (`matrix::combines_rows`): neither the trace nor the learner
 /// listens, and no cofactors are tracked.
 pub(crate) fn combines<F: Field, M: Format, C: Cofactors<F, M>, T: Trace, L: Learner>() -> bool {
     !T::LISTENS && !L::LISTENS && !C::TRACKS
+}
+
+// derivation.11 design-checked -- a run that tracks rules rows zero by the tests and the sketches as a run that tracks nothing, since a row ruled zero makes no element and no step, and only the random combinations of rows stay off where it tracks (gfp-unsolved.8), not every probabilistic reduction off with the tracking (not measured)
+/// Whether a run's hooks let it rule rows zero by tests, the signature run
+/// (`matrix::tests_rows`) and the plain run, or by sketches over a field
+/// that packs: neither the trace nor the learner listens. A row ruled zero
+/// makes no element, so the tracking hears of it nothing.
+pub(crate) fn rules_zero<F: Field, M: Format, C: Cofactors<F, M>, T: Trace, L: Learner>() -> bool {
+    !T::LISTENS && !L::LISTENS
 }
 
 // learn-zero-time.1 invented-checked -- a learn run's plain run, where no cofactors are tracked, rules its rows zero by signature-zero-time.1's test of random combinations, the rows a test rules zero recorded as rows that reduced to zero, not each row reduced on its own (log 0063-1)
@@ -741,11 +799,11 @@ pub(crate) fn learn_tests<F: Field, M: Format, C: Cofactors<F, M>, T: Trace, L: 
 
 /// Whether the plain run under these hooks takes the sketches over a field
 /// that packs, GF(2), in its rounds whose rows are long enough
-/// (`matrix::reduce`): its hooks let it combine rows (`combines`), and the
-/// field packs (`Field::PACKS`).
+/// (`matrix::reduce`): its hooks let it rule rows zero (`rules_zero`), and
+/// the field packs (`Field::PACKS`).
 pub(crate) fn plain_sketches<F: Field, M: Format, C: Cofactors<F, M>, T: Trace, L: Learner>() -> bool
 {
-    combines::<F, M, C, T, L>() && F::PACKS
+    rules_zero::<F, M, C, T, L>() && F::PACKS
 }
 
 /// Whether the plain run under these hooks combines rows at p: its hooks
@@ -790,6 +848,10 @@ fn figures<F: Field>(
         reductions: reduction.reductions,
         bands: reduction.bands,
         packed: reduction.packed,
+        shared: reduction.shared,
+        fanned: reduction.fanned,
+        backsub_fanned: reduction.backsub_fanned,
+        update_fanned: 0,
         mode: reduction.mode,
         sketches: reduction.sketches,
         pending: None,
@@ -901,13 +963,16 @@ fn report_compact(budget: &mut Budget, round: u32, monomials: usize, kept: usize
 }
 
 /// The call report's line of the inter-reduction's matrix `m`, which made
-/// `elements` elements, its step opened before the matrix was built.
-fn report_inter(budget: &mut Budget, m: &Matrix, elements: usize) {
+/// `elements` elements and whose batches ran `fanned` band jobs on the
+/// call's helpers, its step opened before the matrix was built.
+fn report_inter(budget: &mut Budget, m: &Matrix, elements: usize, fanned: u64) {
     let counts = budget.counts();
     let Some(report) = budget.report() else {
         return;
     };
     let (subtracted, _) = report.grown(counts);
+    // final-inter-threads.7 design-checked -- the inter line names fanned=<n>, the band jobs the call's helpers ran in the last inter-reduction, after subtracted, where the call may use more than one thread, not no count of the jobs (not measured)
+    let fanned = Opt("fanned", report.on_threads(fanned));
     let [symbolic, encode, reduce, decode] =
         [Stage::Symbolic, Stage::Encode, Stage::Reduce, Stage::Decode]
             .map(|s| Secs(report.time(s)));
@@ -915,8 +980,8 @@ fn report_inter(budget: &mut Budget, m: &Matrix, elements: usize) {
         "inter",
         format_args!(
             " rows={rows} given={given} columns={columns} entries={entries} index={index} \
-             subtracted={subtracted} elements={elements} symbolic={symbolic} encode={encode} \
-             reduce={reduce} decode={decode}",
+             subtracted={subtracted}{fanned} elements={elements} symbolic={symbolic} \
+             encode={encode} reduce={reduce} decode={decode}",
             rows = m.rows.len(),
             given = m.given,
             columns = m.columns(),
@@ -977,7 +1042,7 @@ fn spares() -> bool {
 }
 
 // gf2-tails-time.4 cited-checked: makarim-2017 §4.1, via hauke-2022 §2.2 -- by numbering each update one tracks for every element between which two updates it was last tail-reduced, and an element of the current generation is tail-irreducible with respect to the current basis and needs no update
-// gf2-tails-time.5 cited-checked:makarim-2017 §4.1, via hauke-2022 §2.2 -- an element last tail-reduced at an earlier update is tail-irreducible with respect to the basis of that update, so only the elements joined since can reduce its tail
+// gf2-tails-time.5 cited-checked: makarim-2017 §4.1, via hauke-2022 §2.2 -- an element last tail-reduced at an earlier update is tail-irreducible with respect to the basis of that update, so only the elements joined since can reduce its tail
 // gf2-tails-time.6 design-checked -- the marks are a byte per monomial of the table, allocated zeroed for one inter-reduction and dropped after it, not an array the run keeps between its rounds, which would add to the rounds' peaks, nor the table's stamps, which the build's rounds take (log 0174-1, 0174-2)
 /// The members of `G_min` that hold a tail term the leading monomial of a
 /// member joined since `since` divides, in `G_min`'s order, and the marks
@@ -1152,7 +1217,7 @@ where
     }
     bufs.forget();
     let rows = unit_rows(table, &given, budget)?;
-    let m = matrix::build_searched(
+    let m = waves::build_searched(
         table,
         basis,
         order,
@@ -1162,9 +1227,10 @@ where
         |u| marks.get(u.index()) != Some(&IRREDUCIBLE),
     )?;
     cof.matrix(m.rows.len());
-    let made = matrix::inter_reduce(field, basis, &m, cof, budget, &mut Buffers::new())?;
+    // final-inter-threads.6 design-checked -- inter_reduce takes the call's crew itself where its caller passes spread, and returns Halt; the last inter-reduction passes it, the inter-reductions between the rounds do not, not every inter-reduction spread, those between the rounds too, nor the crew taken by the callers (not measured)
+    let made = matrix::inter_reduce(field, basis, &m, cof, budget, &mut Buffers::new(), false)?;
     budget.mark(Stage::Reduce);
-    for r in made {
+    for r in made.made {
         debug_assert!(r.row.index() < m.given, "a given row of G_min");
         let i = m.rows[r.row.index()].element;
         let mut poly = r.poly::<D>(&m, budget)?;
@@ -1257,11 +1323,11 @@ where
 {
     budget.open();
     let m = inter_matrix(table, order, basis, budget)?;
-    let made = inter_reduce(field, basis, &m, cof, trace, budget)?;
+    let inter = inter_reduce(field, basis, &m, cof, trace, budget)?;
     budget.mark(Stage::Reduce);
-    let elements = reduced_elements(table, order, &m, made, cof, budget)?;
+    let elements = reduced_elements(table, order, &m, inter.made, cof, budget)?;
     budget.mark(Stage::Decode);
-    report_inter(budget, &m, elements.len());
+    report_inter(budget, &m, elements.len(), inter.fanned);
     Ok(elements)
 }
 
@@ -1275,7 +1341,7 @@ pub(crate) fn inter_matrix<F: Field, M: Format, O: Order<M>, D: Module>(
 ) -> Result<Matrix, Halt> {
     let rows = unit_rows(table, basis.min(), budget)?;
     // rebuilt-reducer-time.11 design-checked -- the replays' builds and the inter-reduction's take no row of the matrix before, not the replays' rows kept too
-    matrix::build(table, basis, order, rows, &mut Buffers::new(), budget)
+    waves::build(table, basis, order, rows, &mut Buffers::new(), budget)
 }
 
 /// The rows of the elements `elements` by the unit monomial, which the
@@ -1297,8 +1363,8 @@ fn unit_rows<M: Format>(
 }
 
 /// The given rows of `m`, the inter-reduction's matrix of `G_min`, reduced
-/// (`matrix::inter_reduce`) with buffers of its own, and the matrix told
-/// to the trace.
+/// (`matrix::inter_reduce`) with buffers of its own, in batches over the
+/// call's crew where it spreads, and the matrix told to the trace.
 fn inter_reduce<F, M, D, C, T>(
     field: &F,
     basis: &Basis<F, D>,
@@ -1306,7 +1372,7 @@ fn inter_reduce<F, M, D, C, T>(
     cof: &mut C,
     trace: &mut T,
     budget: &mut Budget,
-) -> Result<Vec<Reduced<F>>, Halt>
+) -> Result<Inter<F>, Halt>
 where
     F: Field,
     M: Format,
@@ -1316,7 +1382,7 @@ where
 {
     trace.matrix(&m.rows);
     cof.matrix(m.rows.len());
-    let made = matrix::inter_reduce(field, basis, m, cof, budget, &mut Buffers::new())?;
+    let made = matrix::inter_reduce(field, basis, m, cof, budget, &mut Buffers::new(), true)?;
     trace.counted(&(0..m.given).map(RowId::at).collect::<Vec<RowId>>());
     Ok(made)
 }
@@ -1441,7 +1507,7 @@ pub(crate) const PAIR_WORK: u64 = 1;
 
 /// A share n/d of a count, which a part of it is compared with in
 /// integers: part·d against n·whole.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Share {
     pub(crate) n: usize,
     pub(crate) d: usize,
@@ -1467,9 +1533,25 @@ impl Share {
     }
 }
 
+// handover-eight-threads.1 tuned-checked -- the early round of a run no learner records hands over where it reduced fewer rows to zero than a third of the elements it made, not a quarter (early-handover-time.5, withdrawn), which kept powerflow-meshy8c4v2s1-p65521's early round, nor 3/8, which hands over what the third does on the tuning set and lies just below the share of a call that loses where it hands over, nor a half, under which two calls the thread list rules on one thread alone lose (log 0242-1, 0247-1, 0247-2)
 /// The share of its elements below which the rows an early round reduced
-/// to zero hand over (early-handover-time.5): a quarter.
-pub(crate) const EARLY_ZEROS: Share = Share { n: 1, d: 4 };
+/// to zero hand over where no learner records the run
+/// (handover-eight-threads.1): a third.
+pub(crate) const EARLY_ZEROS: Share = Share { n: 1, d: 3 };
+
+// handover-eight-threads.3 tuned-checked -- a learn run's early round hands over where it reduced fewer rows to zero than half the elements it made, not a third, the share of a run no learner records, nor a quarter, under either of which no learn run of the tuning set hands over, nor 3/5, which adds biomd-147-p0's early round at no gain past its calls' spread (log 0242-1, 0247-1, 0247-2)
+/// The share of its elements below which the rows a learn run's early
+/// round reduced to zero hand over (handover-eight-threads.3): a half.
+pub(crate) const LEARN_ZEROS: Share = Share { n: 1, d: 2 };
+
+// handover-eight-threads.2 design-checked -- a learn run's early round reads a share of its own, as every replay of the lift follows the learn run's record and pays for the path it took, not one share for every run (log 0242-1, 0247-1, 0247-2)
+// handover-eight-threads.4 design-checked -- the learn run is the one whose learner listens, not one whose trace listens, whose replays run in calls of their own (not measured)
+// handover-eight-threads.7 design-checked -- the shares hold on every thread count, not a share by the call's threads, as no call of the tuning set whose early round they hand over lost on one thread (log 0242-1, 0242-3, 0247-1, 0247-2)
+/// The zero share of the early round of a signature run under the
+/// learner `L`: `LEARN_ZEROS` where it listens, `EARLY_ZEROS` where not.
+pub(crate) fn early_zeros<L: Learner>() -> Share {
+    if L::LISTENS { LEARN_ZEROS } else { EARLY_ZEROS }
+}
 
 /// The share of its elements below which the rows the gap round reduced to
 /// zero hand over (handover-time.2): a half.
@@ -1509,6 +1591,11 @@ thread_local! {
     /// The test profile's least of the large-round test on this thread:
     /// Some(k) reads a round of k elements or more, None `LARGE`.
     pub(crate) static LARGE_LEAST: Cell<Option<usize>> = const { Cell::new(None) };
+    // handover-eight-threads.6 design-checked -- in the test profile a thread-local stands in for the early round's least, Some(k) reading a round of k elements or more in either mode, so that test code reaches the early round's share tests on systems that compute in milliseconds, not a parameter of the call (not measured)
+    /// The test profile's least of the early round's tests on this
+    /// thread: Some(k) reads a round of k elements or more, None
+    /// `EARLY_ROUND` or `EARLY_ROUND_ALONE` by the plain run's mode.
+    pub(crate) static EARLY_LEAST: Cell<Option<usize>> = const { Cell::new(None) };
     /// The test profile's least work of a carry on this thread: Some(w)
     /// carries a handover after w entries or more, None `CARRY_WORK`.
     pub(crate) static CARRY_LEAST: Cell<Option<u64>> = const { Cell::new(None) };
@@ -1538,6 +1625,22 @@ thread_local! {
 /// (dead-monomial-peak.4).
 pub(crate) const COMPACT_GROWTH: usize = 1 << 14;
 
+/// The fewest elements an early round makes for its tests to read it:
+/// `EARLY_ROUND` where the plain run after a handover would combine rows
+/// and `EARLY_ROUND_ALONE` where not, or in the test profile what
+/// `EARLY_LEAST` holds.
+fn early_least(combines: bool) -> usize {
+    #[cfg(test)]
+    if let Some(least) = EARLY_LEAST.get() {
+        return least;
+    }
+    if combines {
+        EARLY_ROUND
+    } else {
+        EARLY_ROUND_ALONE
+    }
+}
+
 /// The fewest elements a round makes for the large-round test to read it:
 /// `LARGE`, or in the test profile what `LARGE_LEAST` holds.
 fn large_least() -> usize {
@@ -1557,6 +1660,16 @@ fn carry_least() -> u64 {
         return least;
     }
     CARRY_WORK
+}
+
+/// Whether a coprime S-pair's Koszul signature is recorded by
+/// `Signatures::push_syzygy`: in the test profile where `KOSZUL_SEARCHED`
+/// holds, and else never.
+fn koszul_searched() -> bool {
+    #[cfg(test)]
+    return KOSZUL_SEARCHED.get();
+    #[cfg(not(test))]
+    false
 }
 
 /// The monomials a plain run's table interns between two compactions:
@@ -1590,6 +1703,9 @@ pub(crate) struct Handover {
     early: bool,
     /// The fewest elements the early round makes for its tests to read it.
     least: usize,
+    /// The share of its elements below which the rows the early round
+    /// reduced to zero hand over.
+    zeros: Share,
     /// What the tests read of the last round.
     tests: Tests,
 }
@@ -1615,18 +1731,17 @@ pub(crate) struct Tests {
 
 impl Handover {
     /// No round yet, for a run whose plain run after a handover combines
-    /// rows where `combines` (`plain_combines`): its early round's tests
+    /// rows where `combines` (`plain_combines`), and whose early round
+    /// hands over where it reduced fewer rows to zero than `zeros` of the
+    /// elements it made (`early_zeros`): its early round's tests
     /// read a round of `EARLY_ROUND` elements or more where `combines`,
     /// and of `EARLY_ROUND_ALONE` or more where not.
-    pub(crate) fn new(combines: bool) -> Handover {
+    pub(crate) fn new(combines: bool, zeros: Share) -> Handover {
         Handover {
             decided: false,
             early: false,
-            least: if combines {
-                EARLY_ROUND
-            } else {
-                EARLY_ROUND_ALONE
-            },
+            least: early_least(combines),
+            zeros,
             tests: Tests::default(),
         }
     }
@@ -1672,11 +1787,10 @@ impl Handover {
             if early && !self.early {
                 self.early = true;
                 // input-redundancy-time.7 design-checked -- the early round's tests read a round that reduced no row to zero, as one that reduced some, not only a round that reduced a row to zero (early-handover-time.4) (log 0068-1)
-                // early-handover-time.5 design-checked -- the early round hands over where it reduced fewer rows to zero than a quarter of the elements it made, not half of them (log 0054-1)
                 // early-handover-time.6 design-checked -- the early round hands over too where more than 6 in 10 of its elements are divisible, the gap round's share test (handover-time.3, .4) counted as handover-time.8 counts them, not by the zero test of early-handover-time.5 alone (log 0054-1)
                 // threshold-recheck.16 design-checked -- the early round hands over where more than 6 in 10 of its elements are divisible, the gap round's share (handover-time.4), not 5 or 7 in 10; neither moved the time past the margin on the tuning set (`LEARNINGS.md`, _The engine's constants measured again on the tuning set of iterations 0067 on_) (log 0054-1, 0074-2)
                 let hands = made >= self.least
-                    && (EARLY_ZEROS.below(zeros, made) || DIVISIBLE.above(read()?, made));
+                    && (self.zeros.below(zeros, made) || DIVISIBLE.above(read()?, made));
                 tests.early = Some(hands);
                 if hands {
                     break 'tests true;
@@ -1737,7 +1851,7 @@ impl Handover {
     }
 }
 
-// signature-pruning.1 cited-checked: lairez-2022 §5.7, Algorithm 8 and Theorem 62 -- a batch of signatures is reduced at a time, modulo AG^{<σ} and the batch's new elements; ars-2005 §1.4.f, independently, via albrecht-2010 §1 and §5 -- a version of F5 close to the form of F4, whose computations are done on sub-matrices
+// signature-pruning.1 cited-checked: lairez-2022 §5.7, Algorithm 8 -- a batch of signatures is reduced at a time, modulo AG^{<σ} and the batch's new elements
 /// As `run`, with the pairs pruned by signatures (plan.md of
 /// signature-pruning, _A round_): every element carries a signature, the
 /// pending work is a queue of signatures, and each round reduces the
@@ -1749,7 +1863,8 @@ impl Handover {
 /// degree by `EARLY` or more, and its gap round the first by g or more. Its
 /// early round's tests read a round of `EARLY_ROUND` elements or more where
 /// the plain run under these hooks at the field's prime would combine rows
-/// (`plain_combines`), and of `EARLY_ROUND_ALONE` or more where not. Its
+/// (`plain_combines`), and of `EARLY_ROUND_ALONE` or more where not, and
+/// its zero test takes the share `early_zeros` gives the run's learner. Its
 /// outgrown test reads every round that made an element, and its
 /// large-round test every round of `LARGE` elements or more. Its
 /// pair-work test reads the S-pairs the round's elements would form as they
@@ -1762,18 +1877,23 @@ impl Handover {
 /// the run starts out eliminating S-pairs by base divisors, which a memory
 /// release ends (signature-pair-time.8), and counts what became of every
 /// S-pair. The budget is checked where `run` checks it, and where the
-/// tick of an element entered reaches a full check. The rounds'
+/// tick of an element entered reaches a full check. Where the field packs
+/// and the budget bounds the row work, a round's reduction halts the run
+/// with `Halt::Outworked` once the row work passes the bound
+/// (`matrix::reduce_sig`). The rounds'
 /// matrices take their buffers in turn from the
 /// run's `matrix::Buffers`, which go back where the rounds end. Where
-/// neither the trace nor the learner listens, no cofactors are tracked,
-/// the field has one lane, and p is above 3 (`matrix::tests_rows`),
+/// neither the trace nor the learner listens (`rules_zero`), the field has
+/// one lane, and p is above 3 (`matrix::tests_rows`),
 /// a round's rows that reduce to zero are ruled zero by random
 /// combinations where they stand together (`matrix::reduce_sig`), whose
-/// coefficients `seed` draws. The call report gets its lines as in `run`,
+/// coefficients `draws` draws; where it is None every row is reduced on
+/// its own, and the early round's tests read rounds as where the plain run
+/// would not combine rows. The call report gets its lines as in `run`,
 /// and a line for each round a test of the `Handover` read.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the field, table, order, and generators of the run, the cofactors, trace, budget, counts, and learner it borrows, the handover, the S-pairs' fates, and the seed, none of which belongs with another"
+    reason = "the field, table, order, and generators of the run, the cofactors, trace, budget, counts, and learner it borrows, the handover, the S-pairs' fates, and the draws, none of which belongs with another"
 )]
 pub(crate) fn run_sig<F, M, O, D, C, T, L>(
     field: &F,
@@ -1787,7 +1907,7 @@ pub(crate) fn run_sig<F, M, O, D, C, T, L>(
     learner: &mut L,
     handover: Option<u32>,
     pairs: &mut Pairs,
-    seed: u64,
+    draws: Option<u64>,
 ) -> Result<SigEnd<F, D, C::Element>, Halt>
 where
     F: Field,
@@ -1806,7 +1926,9 @@ where
     learner.inputs(|| trace::inputs(table, order, &generators, false, false, budget))?;
     // learn-zero-time.3 design-checked -- a learn's signature run keeps no test, signature-zero-time.10 standing, while its plain run takes them (`run`), not the tests in the pair learn's signature run as well (log 0063-1)
     // signature-zero-time.11 design-checked -- the signature run's coefficients come from a Combine seeded by the call's combine draw, the plain run's, which after a handover builds its own from the same draw, not a draw of its own from the call's generator (not measured)
-    let mut combine = combines::<F, M, C, T, L>().then(|| Combine::new(seed));
+    let mut combine = draws
+        .filter(|_| rules_zero::<F, M, C, T, L>())
+        .map(Combine::new);
     let mut inputs = monic_inputs(field, generators, cof, budget)?;
     if let Some(one) = constant_input(&mut inputs, table, budget) {
         return Ok(SigEnd::Basis(one));
@@ -1817,6 +1939,7 @@ where
         queue: Queue::new(),
         triangle: pairs.bases.then(Triangle::new),
         bufs: Buffers::new(),
+        slots: Slots::new(table.format().words()),
     };
     // Inputs i < j have the Koszul signature lm(f_i)·lm(f_j)·e_j, which the
     // signatures test by the inputs' leading monomials (bivium-gap.1).
@@ -1837,7 +1960,11 @@ where
 
     let mut round = 0;
     // outgrown-round-size.5 design-checked -- the early round's least is fixed when the run's `Handover` is made, from the plain run's mode under the run's hooks and its prime, not read at every round's decision, nor from the hooks alone without the prime (not measured)
-    let mut decision = Handover::new(plain_combines::<F, M, C, T, L>(field.characteristic()));
+    // handover-eight-threads.5 design-checked -- the early round's share is fixed when the run's `Handover` is made, from the run's learner, as its least is (outgrown-round-size.5), not read at every round's decision (not measured)
+    let mut decision = Handover::new(
+        draws.is_some() && plain_combines::<F, M, C, T, L>(field.characteristic()),
+        early_zeros::<L>(),
+    );
     // The pending signatures taken since the last round, and those of them
     // that gave no reductant.
     let mut taken = (0, 0);
@@ -1852,7 +1979,7 @@ where
         budget.mark(Stage::Select);
         round += 1;
         let (degree, reductants) = (given[0].1.degree(table), given.len());
-        let (m, sigs) = matrix::build_sig(
+        let (m, sigs) = waves::build_sig(
             table,
             &run.basis,
             &run.sigs,
@@ -1902,7 +2029,7 @@ where
         let mut made = reduction.made;
         if let Some(one) = constant_made(&mut made, &m, table, cof, budget)? {
             learner.output(Output::Constant, budget)?;
-            budget.end_round(None);
+            budget.end_round(None, 0);
             report_constant(budget, round);
             return Ok(SigEnd::Basis(one));
         }
@@ -1911,7 +2038,7 @@ where
         let mut read = None;
         // handover-time.1 design-checked -- the signature run decides at its gap round once, the first round that makes an element whose signature's degree passes its leading monomial's by 4 or more, not at every such round, nor by the tests of the gap round at every such round (log 0038-1)
         if let Some(g) = handover {
-            let lead = |r: &matrix::Reduced<F>| m.monomials[r.cols[0].index()];
+            let lead = |r: &Reduced<F>| m.monomials[r.cols[0].index()];
             // The round's widest gap, 0 where it made no element, two
             // degrees read at random places a row.
             let mut widest = 0;
@@ -1941,7 +2068,7 @@ where
             read = Some((made.len(), zeros, widest));
             if handed {
                 budget.mark(Stage::Decode);
-                budget.end_round(None);
+                budget.end_round(None, 0);
                 report_handover(budget, round, &decision, read, true);
                 // signature-run-losses.1 design-checked -- at a handover where neither the trace nor the learner listens, no cofactors are tracked, and the signature run has subtracted `CARRY_WORK` entries or more, the plain run goes on from the signature run's elements and the handover round's, not from the input over again (gfp-unsolved.16), nor from the signature run's elements alone with the round reduced again (log 0112-1)
                 // The budget's count only grows.
@@ -1977,11 +2104,13 @@ where
         }
         budget.mark(Stage::Decode);
         // The rows were made in increasing signature order.
+        // sig-update-threads.10 design-checked -- the signature run's round line names the parts the call's helpers ran in the round's enters as update-fanned, the field that names the plain run's enter's, not a field of its own (not measured)
+        let mut fanned = 0;
         for (h, element, sig) in new {
-            run.enter(table, order, cof, budget, pairs, h, element, sig)?;
+            fanned += run.enter(table, order, cof, budget, pairs, h, element, sig)?;
         }
         budget.mark(Stage::Update);
-        budget.end_round(None);
+        budget.end_round(None, fanned);
         report_handover(budget, round, &decision, read, false);
         run.bufs.keep(m);
     }
@@ -2207,6 +2336,8 @@ where
             return Ok(None);
         }
         let columns = if keep.is_some() {
+            let entries: usize = made.iter().map(|r| r.cols.len()).sum();
+            blocks::room(entries * size_of::<MonoId>() + made.len() * size_of::<Vec<MonoId>>())?;
             made.iter().map(|r| r.cols.clone()).collect()
         } else {
             Vec::new()
@@ -2229,6 +2360,10 @@ where
             reductions: made.len() as u64,
             bands: false,
             packed: None,
+            shared: 0,
+            fanned: 0,
+            backsub_fanned: 0,
+            update_fanned: 0,
             mode: None,
             sketches: None,
             pending: None,
@@ -2243,7 +2378,7 @@ where
         // f4-gfp.22 design-checked -- a constant element ends the run with the basis {1}, not running until no pair is left (not measured)
         if let Some(one) = constant_made(&mut made, m, table, cof, budget)? {
             keep_step(keep.as_deref_mut(), owned, columns);
-            budget.end_round(None);
+            budget.end_round(None, 0);
             report_constant(budget, round);
             return Ok(Some(one));
         }
@@ -2259,7 +2394,7 @@ where
             bufs.keep(m);
         }
         budget.mark(Stage::Update);
-        budget.end_round(None);
+        budget.end_round(None, 0);
     }
 
     // round-memory-time.7 design-checked -- the buffers live for one run's rounds and go back where the rounds end, before the inter-reduction, not buffers that live for the call or for the thread (log 0051-1)
@@ -2287,12 +2422,12 @@ where
         Some(matrix) => matrix,
         None => &*owned.insert(inter_matrix(table, order, &basis, budget)?),
     };
-    let made = inter_reduce(field, &basis, m, cof, trace, budget)?;
+    let inter = inter_reduce(field, &basis, m, cof, trace, budget)?;
     budget.mark(Stage::Reduce);
     // q-replay-time.13 design-checked -- a replay from the shape does not check the rows its inter-reduction makes against the shape, not a check of those rows that starts the prime over in full where one differs (log 0022-2)
-    let reduced = reduced_elements(table, order, m, made, cof, budget)?;
+    let reduced = reduced_elements(table, order, m, inter.made, cof, budget)?;
     budget.mark(Stage::Decode);
-    report_inter(budget, m, reduced.len());
+    report_inter(budget, m, reduced.len(), inter.fanned);
     if let Some(built) = keep
         && let Some(mut matrix) = owned
     {
@@ -2402,6 +2537,7 @@ fn build_step<F: Field, M: Format, O: Order<M>, D: Module>(
     budget: &mut Budget,
 ) -> Result<(Matrix, Vec<MonoId>), Halt> {
     let n = table.format().variables();
+    blocks::room_of::<RowSource>(step.elements.len())?;
     let mut rows = Vec::with_capacity(step.elements.len());
     let multipliers = step.multipliers.chunks(RUN * n);
     for (elements, exponents) in step.elements.chunks(RUN).zip(multipliers) {
@@ -2463,10 +2599,19 @@ fn keep_step(
 /// test of coprimality.
 const PAIR: usize = 6 * PROBE;
 
+// sig-update-threads.8 tuned-checked -- an element's loop spreads over the call's crew where it has SIG_SPREAD_LEAST, 2^7, earlier elements or more, in pieces of SIG_PIECE, 2^7, earlier elements, not at 2^10, the plan's, which ran behind it over every field on eight threads, nor at 2^6, 2^8, or 2^9, none of which ran ahead of it past the noise over any field, and not in pieces of 2^4 to 2^6, which ran within the noise of 2^7 (log 0214-3)
+/// The fewest earlier elements a new element's loop over its S-pairs has
+/// for its assessment to spread over the call's crew (`SigRun::spreads`).
+pub(crate) const SIG_SPREAD_LEAST: usize = 1 << 7;
+
+/// The earlier elements a piece of a spread assessment holds (`Assess`).
+const SIG_PIECE: usize = 1 << 7;
+
 /// The state of a signature run: the basis, every element's signature with
 /// the known syzygy signatures, the pending signatures, the triangle of the
-/// base divisors, and the buffers of its matrices.
-struct SigRun<F: Field, D: Module> {
+/// base divisors, the buffers of its matrices, and the slots of its loops
+/// over a new element's S-pairs.
+struct SigRun<F: Field, M: Format, D: Module> {
     basis: Basis<F, D>,
     sigs: Signatures,
     queue: Queue,
@@ -2474,40 +2619,316 @@ struct SigRun<F: Field, D: Module> {
     triangle: Option<Triangle>,
     /// The buffers the run's matrices take in turn.
     bufs: Buffers<F>,
+    slots: Slots<M::Word>,
 }
 
-impl<F: Field, D: Module> SigRun<F, D> {
+// sig-update-threads.3 design-checked -- an element's loop over its S-pairs runs in two passes, the assessment, which reads the run as the loop found it and writes nothing but its slots, and the replay, on the call's thread in the order of the earlier elements, which does with each slot what the loop on one thread does with its S-pair, not the whole loop over the crew with the queue, the table's interning, and the known syzygy signatures behind locks, as the replay gives every count, unit, id, queued signature, and bit the loop on one thread gives, and the parts the assessment takes hold about four fifths of the loop (not measured)
+/// The S-pair of an earlier element with the new one, as the assessment
+/// found it (`Loop::assess`).
+#[derive(Clone, Copy, Debug)]
+enum Assessed {
+    /// A base divisor eliminates it.
+    Base(Base),
+    /// The two elements' (sig-lead ratio, index) are equal.
+    Equal,
+    /// Its signature passes the format; whether the two leads are coprime.
+    Overflow { coprime: bool },
+    /// Its signature, formed in the slot's words, and its syzygy test's
+    /// first part; whether the two leads are coprime, read where that part
+    /// found no divisor, as the replay alone reads it, and false elsewhere.
+    Formed {
+        formed: Formed,
+        searched: Searched,
+        coprime: bool,
+    },
+}
+
+// sig-update-threads.9 design-checked -- the slots and their words stand in a buffer of the run, grown to its longest loop and given back by its release, not a buffer made per element, as a loop of the large calls holds thousands of earlier elements (not measured)
+/// The slots of a new element's loop over its S-pairs: per earlier element
+/// its `Assessed` and the format's words, which hold its formed signature,
+/// the first slot alone where the loop runs on the call's thread; and the
+/// Koszul test's quotient of the call's thread.
+struct Slots<W> {
+    assessed: Vec<Assessed>,
+    words: Vec<W>,
+    quotient: Quotient<W>,
+}
+
+impl<W: Copy + Default> Slots<W> {
+    /// No slot, for a format of `words` words.
+    fn new(words: usize) -> Slots<W> {
+        Slots {
+            assessed: Vec::new(),
+            words: Vec::new(),
+            quotient: Quotient::new(words),
+        }
+    }
+
+    /// `count` slots or more, each of `words` words; a stop where
+    /// `blocks::room` refuses their room, the slots then as they were.
+    fn hold(&mut self, count: usize, words: usize) -> Result<(), Stop> {
+        if self.assessed.len() < count {
+            blocks::room_for(&self.assessed, count - self.assessed.len())?;
+            blocks::room_for(
+                &self.words,
+                (count * words).saturating_sub(self.words.len()),
+            )?;
+            self.assessed.resize(count, Assessed::Equal);
+            self.words.resize(count * words, W::default());
+        }
+        Ok(())
+    }
+
+    /// Gives the slots back.
+    fn release(&mut self) {
+        self.assessed = Vec::new();
+        self.words = Vec::new();
+    }
+}
+
+/// What the assessment of a new element's S-pairs reads: the run as the
+/// element's loop found it (`SigRun::enter`).
+struct Loop<'a, F: Field, M: Format, D: Module> {
+    table: &'a Table<M>,
+    basis: &'a Basis<F, D>,
+    sigs: &'a Signatures,
+    /// The new element's base divisors and the triangle, where the run
+    /// eliminates S-pairs by them.
+    bases: Option<(&'a BaseDivisors<M::Word>, &'a Triangle)>,
+    new: ElementId,
+    /// The new element's leading monomial.
+    lead: MonoId,
+}
+
+impl<F: Field, M: Format, D: Module> Loop<'_, F, M, D> {
+    // sig-update-threads.13 practice-checked: forced inlining -- the function is inlined always, not left to the compiler's choice with or without an `#[inline]` hint
+    /// The S-pair of the earlier element g with the new one: whether a base
+    /// divisor eliminates it (`BaseDivisors::eliminates`), its signature
+    /// formed in `out` (`sig::pair_into`), and its syzygy test's first part
+    /// (`Signatures::search_formed`), the member that answered the last yes
+    /// tested first where `hint` holds, the Koszul test's quotient in
+    /// `quotient`. It writes nothing of the run's and spends nothing.
+    #[inline(always)]
+    fn assess(
+        &self,
+        g: ElementId,
+        hint: bool,
+        out: &mut [M::Word],
+        quotient: &mut Quotient<M::Word>,
+    ) -> Assessed {
+        debug_assert!(
+            g < self.new,
+            "the earlier element {g} of {new}",
+            new = self.new
+        );
+        let (table, basis, sigs) = (self.table, self.basis, self.sigs);
+        if let Some((divisors, triangle)) = self.bases
+            // signature-pair-time.3 cited-checked: roune-2012 §3.5 and Appendix B.2, Theorems 18 and 19 -- the base divisor criterion is strictly weaker than the signature criterion, but it is faster to check; for yang1 the base divisors are a 35% performance improvement, and they eliminate 71% of the S-pairs
+            && let Some(base) = divisors.eliminates(table, basis, sigs, triangle, self.new, g)
+        {
+            return Assessed::Base(base);
+        }
+        let coprime = || table.coprime(basis.lead(g), self.lead);
+        // signature-pair-time.11 design-checked -- an S-pair a base divisor eliminates is not formed, so its signature passing the format's degree bound does not halt the run (not measured)
+        match sig::pair_into(table, basis, sigs, g, self.new, out) {
+            Ok(None) => Assessed::Equal,
+            Err(Overflow) => Assessed::Overflow { coprime: coprime() },
+            Ok(Some(formed)) => {
+                let searched = sigs.search_formed(table, &formed, out, hint, quotient);
+                // sig-update-threads.12 design-checked -- the assessment reads whether a formed S-pair's leads are coprime where its search found no divisor, not for every formed S-pair nor in the replay, so that the loop on one thread tests as many pairs as before and the crew's assessment takes the test off the call's thread (not measured)
+                Assessed::Formed {
+                    formed,
+                    searched,
+                    coprime: !searched.divides() && coprime(),
+                }
+            }
+        }
+    }
+}
+
+/// The assessment of a new element's S-pairs over the call's crew: piece k
+/// assesses the earlier elements from k·`size` on into its slots and their
+/// words (`Loop::assess`), its Koszul quotients in a scratch of its own, and
+/// spends nothing.
+struct Assess<'a, F: Field, M: Format, D: Module> {
+    over: Loop<'a, F, M, D>,
+    size: usize,
+    pieces: Vec<Mutex<Piece<'a, M::Word>>>,
+}
+
+/// A piece's slots and their words.
+type Piece<'a, W> = (&'a mut [Assessed], &'a mut [W]);
+
+impl<F: Field, M: Format, D: Module> Work for Assess<'_, F, M, D> {
+    fn count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn run<S: Spend>(&self, k: usize, _: &mut S) -> Result<(), Stop> {
+        debug_assert!(
+            k < self.count(),
+            "piece {k} of {count}",
+            count = self.count()
+        );
+        let mut piece = lock(&self.pieces[k]);
+        let (slots, words) = &mut *piece;
+        let w = self.over.table.format().words();
+        let mut quotient = Quotient::new(w);
+        let start = k * self.size;
+        for (i, (slot, out)) in slots.iter_mut().zip(words.chunks_exact_mut(w)).enumerate() {
+            *slot = self
+                .over
+                .assess(ElementId::at(start + i), false, out, &mut quotient);
+        }
+        Ok(())
+    }
+}
+
+/// What the replay of a new element's loop over its S-pairs writes: the
+/// signatures, the queue, the triangle where the run eliminates S-pairs by
+/// base divisors, and the counts of the S-pairs (`SigRun::enter`).
+struct Replay<'a> {
+    sigs: &'a mut Signatures,
+    queue: &'a mut Queue,
+    triangle: Option<&'a mut Triangle>,
+    pairs: &'a mut Pairs,
+    new: ElementId,
+}
+
+impl Replay<'_> {
+    // sig-update-threads.13 practice-checked: forced inlining -- the function is inlined always, not left to the compiler's choice with or without an `#[inline]` hint
+    /// Replays `slot`, the assessment of the S-pair of the earlier element g
+    /// with the new one, its formed signature in `words`, as the loop on one
+    /// thread does with the S-pair: counted in `pairs`; where a base divisor
+    /// eliminates it, its bit set; where its signature passes the format,
+    /// dropped where the leads are coprime and else the run's halt; and where
+    /// its signature is formed, its syzygy test completed on the known
+    /// syzygy signatures as they stand (`Signatures::settle_formed`), its bit
+    /// set where a known one or a Koszul signature of the inputs divides it,
+    /// and else the signature interned from `words` and entered among the
+    /// known syzygy signatures where the leads are coprime, queued where not.
+    /// Overflow at the halt; Size where the table is full; a stop where the
+    /// budget's check stops the call.
+    #[inline(always)]
+    fn apply<M: Format>(
+        &mut self,
+        table: &mut Table<M>,
+        g: ElementId,
+        slot: &Assessed,
+        words: &[M::Word],
+        budget: &mut Budget,
+    ) -> Result<(), Halt> {
+        let pairs = &mut *self.pairs;
+        pairs.considered += 1;
+        let (formed, searched, coprime) = match *slot {
+            Assessed::Base(base) => {
+                match base {
+                    Base::High => pairs.high += 1,
+                    Base::Low => pairs.low += 1,
+                }
+                if let Some(triangle) = &mut self.triangle {
+                    triangle.set(g, self.new);
+                }
+                return Ok(());
+            }
+            Assessed::Equal => {
+                pairs.equal += 1;
+                return Ok(());
+            }
+            // A Koszul signature the format cannot hold divides no
+            // signature it holds.
+            Assessed::Overflow { coprime: true } => {
+                pairs.overflow += 1;
+                return Ok(());
+            }
+            // gf2-monomial-time.9 design-checked -- an S-pair whose signature passes the format halts the signature run, and the call starts over in the next width, not the S-pair kept until its row is formed, as the plain run keeps a pair past the bound until its selection (log 0136-1, 0136-2)
+            Assessed::Overflow { coprime: false } => return Err(Halt::Overflow),
+            Assessed::Formed {
+                formed,
+                searched,
+                coprime,
+            } => (formed, searched, coprime),
+        };
+        // signature-pair-time.6 design-checked -- a pair's bit is set when its S-pair is made and a base divisor, the signature criterion, or coprime leading monomials eliminate it, the last where the format holds its signature; a queued S-pair keeps its bit unset (not measured)
+        // signature-pruning.6 cited-checked: eder-2017 §6.1, Lemma (syzygy criterion) -- if S is a syzygy signature and S divides T, T is one too; roune-2012 §B.1 -- it is better to eliminate an S-pair early, as it is created, than late, right before its reduction, since one eliminated late is stored and compared with other S-pairs in the meantime
+        // A coprime S-pair whose signature a known syzygy signature
+        // divides goes here too, and the known ones stay the same.
+        if self
+            .sigs
+            .settle_formed(table, &formed, words, &searched, budget)?
+        {
+            pairs.syzygy += 1;
+            if let Some(triangle) = &mut self.triangle {
+                triangle.set(g, self.new);
+            }
+            return Ok(());
+        }
+        // signature-pair-time.2 design-checked -- a formed signature is interned only where the run keeps it, queued or entered as a Koszul syzygy signature (log 0026-1)
+        let s = Sig {
+            monomial: table.intern_words(words, formed.degree, budget)?,
+            index: formed.index,
+        };
+        if coprime {
+            // signature-pruning.5 cited-checked: roune-2012 §3.3 -- with relatively prime lead terms the S-pair's signature is the Koszul syzygy's, the relatively prime criterion
+            // gfp-unsolved.14 cited-checked: roune-2012 Appendix B.1 -- an S-pair is eliminated early, when made, or late, right before its reduction; trying to eliminate them all every time new information comes in would take a lot of time
+            pairs.koszul += 1;
+            if let Some(triangle) = &mut self.triangle {
+                triangle.set(g, self.new);
+            }
+            // bivium-rest-gap.5, .6: the formed signature's search
+            // above found no divisor.
+            #[cfg(test)]
+            if KOSZUL_SEARCHED.get() {
+                self.sigs.push_syzygy(table, s, budget)?;
+                return Ok(());
+            }
+            self.sigs.push_coprime(table, s);
+            return Ok(());
+        }
+        pairs.queued += 1;
+        self.queue.push(table, s)?;
+        Ok(())
+    }
+}
+
+impl<F: Field, M: Format, D: Module> SigRun<F, M, D> {
     // f4-gfp.49 design-checked -- inside a matrix a memory check gives back nothing of the run's own and between rounds the run shrinks its growable arrays, not the dense row dropped inside a matrix and allocated again for the next row (not measured)
     /// Gives back what the run can rebuild between two rounds, the slack of
-    /// its growable arrays and its matrix buffers, and the triangle, which it
-    /// can do without.
-    fn release<M: Format>(&mut self, table: &mut Table<M>) {
+    /// its growable arrays, its matrix buffers, and its loops' slots, and the
+    /// triangle, which it can do without.
+    fn release(&mut self, table: &mut Table<M>) {
         table.shrink_to_fit();
         self.basis.shrink_to_fit();
         self.sigs.shrink_to_fit();
         self.queue.shrink_to_fit();
         self.bufs.release();
+        self.slots.release();
         // signature-pair-time.8 cited-checked: roune-2012 Appendix B.2 -- if the computer runs out of memory when using the base divisor technique, then it is possible to simply drop the triangle of bits and stop using the base divisor technique from that point onward
         self.triangle = None;
     }
 
     /// Enters the monic element `h` with the signature `sig` into the basis,
     /// its cofactors into the tracking, and the signatures of its S-pairs
-    /// into the queue, each S-pair counted in `pairs`. Overflow where a
-    /// signature that is no Koszul signature and that no base divisor
-    /// eliminates passes the format; Size where the basis or the table is
-    /// full. The S-pairs with the
-    /// earlier elements spend `PAIR` units and the format's words a pair at
-    /// `Site::SigEnter` after each `RUN`, the searches of the known syzygy
-    /// signatures their own at `Site::Antichain` and the tests against the
-    /// inputs' Koszul signatures theirs at `Site::Koszul`, and the entering
-    /// into the basis, the signatures, the triangle, and the base divisors
-    /// their own; a stop where the budget's check stops the call.
+    /// into the queue, each S-pair counted in `pairs`. Its loop over the
+    /// earlier elements assesses each S-pair (`Loop::assess`) and replays
+    /// the assessment in their order (`Replay::apply`): each in turn on the call's
+    /// thread, or every one first over the call's crew where the loop
+    /// spreads (`spreads`, `assess_all`). Overflow where a signature that is
+    /// no Koszul signature and that no base divisor eliminates passes the
+    /// format; Size where the basis or the table is full; Threads where the
+    /// system refuses a helper. The S-pairs with the earlier elements spend
+    /// `PAIR` units and the format's words a pair at `Site::SigEnter` after
+    /// each `RUN`, the searches of the known syzygy signatures their own at
+    /// `Site::Antichain` and the tests against the inputs' Koszul signatures
+    /// theirs at `Site::Koszul`, and the entering into the basis, the
+    /// signatures, the triangle, and the base divisors their own; a stop
+    /// where the budget's check stops the call. The parts the call's
+    /// helpers ran, 0 where the loop did not spread.
     #[allow(
         clippy::too_many_arguments,
         reason = "the table, order, cofactors, budget, and pairs the element enters, and the element with its cofactors and signature, none of which belongs with another"
     )]
-    fn enter<M: Format, O: Order<M>, C: Cofactors<F, M>>(
+    fn enter<O: Order<M>, C: Cofactors<F, M>>(
         &mut self,
         table: &mut Table<M>,
         order: &O,
@@ -2517,7 +2938,7 @@ impl<F: Field, D: Module> SigRun<F, D> {
         h: Poly<F, D>,
         element: C::Element,
         sig: Sig,
-    ) -> Result<(), Halt> {
+    ) -> Result<u64, Halt> {
         let lead = h.lead();
         let new = self.basis.push_min(table, h, budget)?.id;
         cof.push(element);
@@ -2535,81 +2956,119 @@ impl<F: Field, D: Module> SigRun<F, D> {
             }
             None => None,
         };
+        let earlier = new.index();
+        let w = table.format().words();
+        // sig-update-threads.6 design-checked -- the loop on one thread is the assessment with the hint, then the replay, per earlier element, not the loop as it stood for one thread beside the two passes, so that one code serves every thread count and the member that answered the last yes keeps the scan off where it divides (not measured)
+        let spread = Self::spreads(budget.threads().get(), earlier);
+        let fanned = if spread {
+            self.assess_all(table, divisors.as_ref(), new, lead, budget)?
+        } else {
+            self.slots.hold(1, w)?;
+            0
+        };
+        let SigRun {
+            basis,
+            sigs,
+            queue,
+            triangle,
+            slots,
+            ..
+        } = self;
+        let mut replay = Replay {
+            sigs,
+            queue,
+            triangle: triangle.as_mut(),
+            pairs,
+            new,
+        };
         // call-stop-latency.19 design-checked -- the entering of an element spends PAIR units and the format's words per earlier element it pairs, RUN pairs at a time, and the known syzygy signatures each test scans, as it goes, not one tick per element entered (signature-pruning.22) (log 0138-1, 0138-5)
-        let units = PAIR + table.format().words();
+        let units = PAIR + w;
         // signature-pruning.15 cited-checked: lairez-2022 §5.6.1, Algorithm 5, line 60 -- for h ∈ G: Q ← Q ∪ Σ(g, h) ∪ Σ(h, g)
-        for start in (0..new.index()).step_by(RUN) {
-            let end = (start + RUN).min(new.index());
+        for start in (0..earlier).step_by(RUN) {
+            let end = (start + RUN).min(earlier);
             for g in (start..end).map(ElementId::at) {
-                pairs.considered += 1;
-                if let (Some(divisors), Some(triangle)) = (&divisors, &mut self.triangle) {
-                    // signature-pair-time.3 cited-checked: roune-2012 §3.5 and Appendix B.2, Theorems 18 and 19 -- the base divisor criterion is strictly weaker than the signature criterion, but it is faster to check; for yang1 the base divisors are a 35% performance improvement, and they eliminate 71% of the S-pairs
-                    let base =
-                        divisors.eliminates(table, &self.basis, &self.sigs, triangle, new, g);
-                    if let Some(base) = base {
-                        match base {
-                            Base::High => pairs.high += 1,
-                            Base::Low => pairs.low += 1,
-                        }
-                        triangle.set(g, new);
-                        continue;
-                    }
-                }
-                // signature-pair-time.11 design-checked -- an S-pair a base divisor eliminates is not formed, so its signature passing the format's degree bound does not halt the run (not measured)
-                let formed = match sig::pair(table, &self.basis, &self.sigs, g, new) {
-                    Ok(Some(formed)) => formed,
-                    Ok(None) => {
-                        pairs.equal += 1;
-                        continue;
-                    }
-                    // A Koszul signature the format cannot hold divides no
-                    // signature it holds.
-                    Err(Overflow) if table.coprime(self.basis.lead(g), lead) => {
-                        pairs.overflow += 1;
-                        continue;
-                    }
-                    // gf2-monomial-time.9 design-checked -- an S-pair whose signature passes the format halts the signature run, and the call starts over in the next width, not the S-pair kept until its row is formed, as the plain run keeps a pair past the bound until its selection (log 0136-1, 0136-2)
-                    Err(Overflow) => return Err(Halt::Overflow),
-                };
-                // signature-pair-time.6 design-checked -- a pair's bit is set when its S-pair is made and a base divisor, the signature criterion, or coprime leading monomials eliminate it, the last where the format holds its signature; a queued S-pair keeps its bit unset (not measured)
-                // signature-pruning.6 cited-checked: eder-2017 §6.1, Lemma (syzygy criterion) -- if S is a syzygy signature and S divides T, T is one too; roune-2012 §B.1 -- it is better to eliminate an S-pair early, as it is created, than late, right before its reduction, since one eliminated late is stored and compared with other S-pairs in the meantime
-                // A coprime S-pair whose signature a known syzygy signature
-                // divides goes here too, and the known ones stay the same.
-                if self.sigs.is_syzygy_formed(table, &formed, budget)? {
-                    pairs.syzygy += 1;
-                    if let Some(triangle) = &mut self.triangle {
-                        triangle.set(g, new);
-                    }
+                if spread {
+                    let k = g.index();
+                    let words = &slots.words[k * w..(k + 1) * w];
+                    replay.apply(table, g, &slots.assessed[k], words, budget)?;
                     continue;
                 }
-                // signature-pair-time.2 design-checked -- a formed signature is interned only where the run keeps it, queued or entered as a Koszul syzygy signature (log 0026-1)
-                let s = Sig {
-                    monomial: table.intern_formed(formed.degree, budget)?,
-                    index: formed.index,
-                };
-                if table.coprime(self.basis.lead(g), lead) {
-                    // signature-pruning.5 cited-checked: roune-2012 §3.3 -- with relatively prime lead terms the S-pair's signature is the Koszul syzygy's, the relatively prime criterion
-                    // gfp-unsolved.14 cited-checked: roune-2012 Appendix B.1 -- an S-pair is eliminated early, when made, or late, right before its reduction; trying to eliminate them all every time new information comes in would take a lot of time
-                    pairs.koszul += 1;
-                    if let Some(triangle) = &mut self.triangle {
-                        triangle.set(g, new);
-                    }
-                    // bivium-rest-gap.5, .6: the formed signature's search
-                    // above found no divisor.
-                    #[cfg(test)]
-                    if KOSZUL_SEARCHED.get() {
-                        self.sigs.push_syzygy(table, s, budget)?;
-                        continue;
-                    }
-                    self.sigs.push_coprime(table, s);
-                    continue;
+                let out = &mut slots.words[..w];
+                let slot = Loop {
+                    table,
+                    basis,
+                    sigs: replay.sigs,
+                    bases: divisors.as_ref().zip(replay.triangle.as_deref()),
+                    new,
+                    lead,
                 }
-                pairs.queued += 1;
-                self.queue.push(table, s);
+                .assess(g, true, out, &mut slots.quotient);
+                replay.apply(table, g, &slot, out, budget)?;
             }
             budget.spend((end - start) * units, Site::SigEnter)?;
         }
-        Ok(())
+        Ok(fanned)
+    }
+
+    // sig-update-threads.2 design-checked -- each element's loop over the earlier elements spreads on its own, after its push, its triangle's row, and its base divisors, not the S-pairs of a round's elements spread at once, as an element's base test reads the triangle's bits that the loops of the elements before it set, and its base divisors are elements before it (not measured)
+    /// Whether an element's loop over `earlier` elements before it, on a
+    /// call of `threads` threads, assesses its S-pairs over the call's crew:
+    /// on more than one thread, where it reaches `SIG_SPREAD_LEAST` earlier
+    /// elements (`tasks::reaches`). Never where the test profile's
+    /// `KOSZUL_SEARCHED` holds, whose records drop known syzygy signatures,
+    /// so that the positions the assessment keeps would not name the
+    /// replay's members (sig-update-threads.4).
+    fn spreads(threads: usize, earlier: usize) -> bool {
+        threads > 1
+            && earlier > 0
+            && !koszul_searched()
+            && tasks::reaches(earlier, SIG_SPREAD_LEAST)
+    }
+
+    // sig-update-threads.1 cited-checked: eder-2012 §7.5 (2) a and b, and Remark 7.5.1 (3) -- the critical pair generation and the criteria checks of a signature-based algorithm are parts to run in threads of one process, steps that take a short time, come often, and mostly do not depend on each other
+    // sig-update-threads.7 design-checked -- the assessment spends no unit, and the replay spends the loop's units at the loop's sites in the loop's order, not the pieces' units spent after the task at Site::SigEnter as tasks::run spends a helper's, as the loop's units go to three sites and depend on the member that answered the last yes, which only the replay knows (not measured)
+    /// The assessment of every S-pair of the new element `new`, of leading
+    /// monomial `lead`, with the elements before it, over the call's crew
+    /// (`Assess`, `tasks::run`) in pieces of `SIG_PIECE` earlier elements:
+    /// slot g for the earlier element g, the base divisors `divisors` where
+    /// the run eliminates S-pairs by them. The call's thread ticks the budget
+    /// at `Site::SigEnter` while it waits for the helpers. The parts the
+    /// helpers ran; Threads where the system refuses a helper, a stop where
+    /// the budget's check stops the call.
+    fn assess_all(
+        &mut self,
+        table: &Table<M>,
+        divisors: Option<&BaseDivisors<M::Word>>,
+        new: ElementId,
+        lead: MonoId,
+        budget: &mut Budget,
+    ) -> Result<u64, Halt> {
+        let crew = budget.crew()?;
+        let (earlier, w) = (new.index(), table.format().words());
+        self.slots.hold(earlier, w)?;
+        let size = tasks::piece(SIG_PIECE);
+        let Slots {
+            assessed, words, ..
+        } = &mut self.slots;
+        let work = Assess {
+            over: Loop {
+                table,
+                basis: &self.basis,
+                sigs: &self.sigs,
+                bases: divisors.zip(self.triangle.as_ref()),
+                new,
+                lead,
+            },
+            size,
+            pieces: assessed[..earlier]
+                .chunks_mut(size)
+                .zip(words[..earlier * w].chunks_mut(size * w))
+                .map(Mutex::new)
+                .collect(),
+        };
+        // crew-tasks-at-once.10 design-checked -- the call report counts the helpers the assessment's task ran on, which tasks::run returns, not tasks::parts read again after the run, as after a short claim the crew's size counts helpers that did not run (not measured)
+        let helped = tasks::run(&work, &crew, Site::SigEnter, budget)?;
+        Ok(helped as u64)
     }
 
     /// Takes the pending signatures of least degree out of the queue: the
@@ -2622,7 +3081,7 @@ impl<F: Field, D: Module> SigRun<F, D> {
     /// unit per block of the basis's masks and `PROBE` units per candidate
     /// it tests (`table::search_units`), at `Site::Reducer`; a stop where the
     /// budget's check stops the call.
-    fn reductants<M: Format, O: Order<M>>(
+    fn reductants<O: Order<M>>(
         &mut self,
         table: &mut Table<M>,
         order: &O,

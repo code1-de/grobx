@@ -2,11 +2,9 @@
 //! plain run counts a fallen element's pairs one degree past their lcms'
 //! only until its pair set has grown past its bound returns the basis of
 //! the call with the signatures on, canonical, and over GF(p) the basis the
-//! exact checker accepts with cofactors; in lex and in `block:1` the exact
-//! checker accepts the call's basis
+//! exact checker certifies; in lex and in `block:1` the exact checker
+//! certifies the call's basis
 //! (`iterations/0111-fallen-pair-losses/plan.md`, _Test code_, 1 and 2).
-
-use grobx_checker::Mode;
 
 use crate::common::{EDGE_GENERATORS, FALLING_SEEDS, P, params_in, signatures_in};
 use crate::cooper_rest_gap::{PRIMES, falling};
@@ -74,9 +72,8 @@ fn vanishing_at_one(instance: &str, p: u64) -> String {
 /// The basis text of `instance` in grevlex.
 fn basis_of(case: &str, instance: &str) -> String {
     grobx::groebner(instance, &params_in("grevlex", 0xfa11))
-        .unwrap_or_else(|e| panic!("{case}: {e:?}\n{instance}"))
+        .unwrap_or_else(|e| panic!("{case}: no basis: {e:?}\n{instance}"))
         .basis
-        .unwrap_or_else(|| panic!("{case}: no basis\n{instance}"))
 }
 
 /// The reduced basis of `instance` in grevlex, given back as an instance
@@ -98,9 +95,10 @@ fn its_basis(case: &str, instance: &str) -> String {
 fn same_q(case: &str, instance: &str) -> String {
     let basis = |signatures: bool| {
         grobx::groebner(instance, &signatures_in("grevlex", signatures, 0x5e1f))
-            .unwrap_or_else(|e| panic!("{case}, signatures {signatures}: {e:?}\n{instance}"))
+            .unwrap_or_else(|e| {
+                panic!("{case}, signatures {signatures}: no basis: {e:?}\n{instance}")
+            })
             .basis
-            .unwrap_or_else(|| panic!("{case}, signatures {signatures}: no basis\n{instance}"))
     };
     let off = basis(false);
     assert_eq!(off, basis(true), "{case}: signatures on\n{instance}");
@@ -140,7 +138,6 @@ fn the_edge_cases() {
                 &format!("{case} over {P}"),
                 &format!("x,y,z\n{P}\n{generators}\n"),
                 order,
-                Mode::Exact,
             );
         }
     }

@@ -102,6 +102,17 @@ Grobx := module()
         StringTools:-SubstituteAll(s, "grobx: ", "")
     end proc;
 
+    # The seed of a call: the one given, or the one grobx drew, which `message` holds as its line
+    # "seed N". A stop's or a rejection's error names it, so that the call can be run again.
+    Seed := proc(seed, message)
+        local drawn;
+        if seed <> FAIL then
+            return convert(seed, string);
+        end if;
+        drawn := select(l -> StringTools:-IsPrefix("seed ", l), StringTools:-Split(message, "\n"));
+        `if`(drawn = [], "not written", drawn[1][6 .. -1])
+    end proc;
+
     Basis := proc(F::{list, set}, T,
                   {characteristic::nonnegint := 0,
                    output::identical(basis, extended) := basis,
@@ -109,7 +120,7 @@ Grobx := module()
                    seed::{nonnegint, identical(FAIL)} := FAIL,
                    deadline::{nonnegint, identical(infinity)} := infinity,
                    memory::{nonnegint, identical(infinity)} := infinity,
-                   checker::{identical(false, exact), posint} := false}, $)
+                   checker::{identical(false), numeric} := false}, $)
         local order, vars, n, i, f, new, forward, back, text, verbose, dir, instance, basis, cofactors,
               report, err, argv, status, message, stops, G, C, s;
         order, vars := OrderOf(T);
@@ -138,8 +149,8 @@ Grobx := module()
         if memory <> infinity and memory >= 2^64 then
             error "Grobx:-Basis takes a memory ceiling below 2^64 bytes, not %1", memory;
         end if;
-        if type(checker, posint) and checker >= 2^32 then
-            error "Grobx:-Basis takes the checker's points below 2^32, not %1", checker;
+        if type(checker, numeric) and not (checker >= 0 and checker < 1) then
+            error "Grobx:-Basis takes the checker's error bound in [0, 1), not %1", checker;
         end if;
 
         new := [seq(cat(`_grobx`, i), i = 1 .. n)];
@@ -173,7 +184,8 @@ Grobx := module()
                 argv := [op(argv), "--memory", convert(memory, string)];
             end if;
             if checker <> false then
-                argv := [op(argv), "--checker", convert(checker, string)];
+                # A fraction such as 1/10 reaches grobx as a float, which it reads.
+                argv := [op(argv), "--checker", convert(evalf(checker), string)];
             end if;
             if output = extended then
                 argv := [op(argv), "--cofactors", cofactors];
@@ -188,9 +200,10 @@ Grobx := module()
                 stops := table(["stopped: deadline" = "the deadline", "stopped: memory" = "the memory ceiling",
                                 "stopped: cancel" = "an interrupt"]);
                 s := select(l -> assigned(stops[l]), StringTools:-Split(message, "\n"));
-                error "Grobx:-Basis: %1 stopped the call", `if`(s = [], message, stops[s[1]]);
+                error "Grobx:-Basis: %1 stopped the call (seed %2)", `if`(s = [], message, stops[s[1]]),
+                      Seed(seed, message);
             elif status = 3 then
-                error "Grobx:-Basis: the checker rejected the basis: %1", message;
+                error "Grobx:-Basis: the checker rejected the basis (seed %2): %1", message, Seed(seed, message);
             elif status = 2 then
                 error "grobx: %1", message;
             elif status <> 0 then

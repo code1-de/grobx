@@ -99,6 +99,9 @@ fn execute(mut run: Run) -> u8 {
     let Ok(cofactors) = create(run.cofactors.as_deref()) else {
         return ERROR;
     };
+    let Ok(derivation) = create(run.derivation.as_deref()) else {
+        return ERROR;
+    };
     // call-report.25 design-checked -- the report's file is created with the other output files before the call (cli.17), not created after the call returns an outcome (not measured)
     // error-report.2 design-checked -- where the call returns an error, the report's file stays, ending in the error line, not removed (not measured)
     let Ok(report) = create(run.report.as_deref()) else {
@@ -108,7 +111,13 @@ fn execute(mut run: Run) -> u8 {
         return ERROR;
     };
     if run.drawn {
-        say(&format!("seed {seed}", seed = run.params.seed));
+        say(&format!("seed {seed}", seed = run.params.options.seed));
+    }
+    if run.floored {
+        say(&format!(
+            "warning: the checker's seed of {bits} bits keeps no error bound below 2^-{bits}: the checker rules exactly",
+            bits = u8::BITS as usize * grobx::ErrorBound::SEED_BYTES
+        ));
     }
     // A call that never returns, killed or hung, leaves its report so far.
     if let (Some(file), Some(path)) = (&report, &run.report) {
@@ -116,15 +125,15 @@ fn execute(mut run: Run) -> u8 {
             return ERROR;
         }
         match file.try_clone() {
-            Ok(clone) => run.params.report_sink = Some(grobx::ReportSink::new(clone)),
+            Ok(clone) => run.params.options.report_sink = Some(grobx::ReportSink::new(clone)),
             Err(e) => {
                 say(&format!("{path}: {e}", path = path.display()));
                 return ERROR;
             }
         }
     }
-    run.params.cancel = Some(cancel);
-    let outcome = match grobx::groebner(&text, &run.params) {
+    run.params.options.cancel = Some(cancel);
+    let outcome = match grobx_cli::ending(grobx::groebner(&text, &run.params), &run.params) {
         Ok(outcome) => outcome,
         // cli.16 practice-checked: GNU error message format (program: file: message) -- an error the crate returns is written as the input's name and the error's Display, not with the error's variant first (not measured)
         Err(e) => {
@@ -132,6 +141,7 @@ fn execute(mut run: Run) -> u8 {
             return ERROR;
         }
     };
+    // A stopped or rejected call ends with none of the three (cli.14).
     if let Some(basis) = &outcome.basis {
         let written = match output.as_ref().zip(run.output.as_ref()) {
             Some((file, path)) => write(file, path, basis),
@@ -142,6 +152,12 @@ fn execute(mut run: Run) -> u8 {
         }
     }
     if let (Some(file), Some(path), Some(text)) = (&cofactors, &run.cofactors, &outcome.cofactors)
+        && write(file, path, text).is_err()
+    {
+        return ERROR;
+    }
+    if let (Some(file), Some(path), Some(text)) =
+        (&derivation, &run.derivation, &outcome.derivation)
         && write(file, path, text).is_err()
     {
         return ERROR;
@@ -165,10 +181,10 @@ fn execute(mut run: Run) -> u8 {
             return ERROR;
         }
     }
-    if let Some(line) = grobx_cli::diagnostic(&outcome) {
-        say(&line);
+    if let Some(line) = &outcome.diagnostic {
+        say(line);
     }
-    grobx_cli::status(&outcome)
+    outcome.status
 }
 
 /// Creates the file at `path` where there is one: `Err` once it has said

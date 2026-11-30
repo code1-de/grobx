@@ -33,9 +33,13 @@ impl Sig {
         table: &Table<M>,
         order: &O,
     ) -> Ordering {
-        table
-            .cmp(order, self.monomial, other.monomial)
-            .then(self.index.cmp(&other.index))
+        let m = self.monomial;
+        cmp_formed(
+            (table.monomial(m), table.degree(m), self.index),
+            other,
+            table,
+            order,
+        )
     }
 
     /// self divides other: the same index, and the monomial divides.
@@ -61,6 +65,27 @@ impl Sig {
     pub(crate) fn degree<M: Format>(self, table: &Table<M>) -> u32 {
         table.degree(self.monomial)
     }
+}
+
+/// Schreyer's order (`Sig::cmp`) between the signature of the monomial of
+/// words `words` and degree `degree`, which the table need not hold, at
+/// index `index`, and `other`.
+pub(crate) fn cmp_formed<M: Format, O: Order<M>>(
+    (words, degree, index): (&[M::Word], u32, u32),
+    other: Sig,
+    table: &Table<M>,
+    order: &O,
+) -> Ordering {
+    let m = other.monomial;
+    order
+        .cmp(
+            table.format(),
+            words,
+            degree,
+            table.monomial(m),
+            table.degree(m),
+        )
+        .then(index.cmp(&other.index))
 }
 
 // signature-pruning.21 practice-checked: cross-multiplication -- sig-lead ratios are compared as s_a·l_b against s_b·l_a, formed in scratch words and never interned, not each ratio stored as a Laurent monomial
@@ -123,12 +148,9 @@ struct Antichain {
 }
 
 impl Antichain {
-    // table-read-time.9 design-checked -- the formed signature's factors, the reducer search's entries, the known syzygy signatures' ids, and the plain run's divisor search keep their bounds checks, not read unchecked as well (log 0045-1)
     // call-stop-latency.20 design-checked -- the signature run's searches, the antichain's, the reducer's, the reductant's, the base divisors', and the signatures' pushes, take the budget and spend a unit per member visited, not unspent (log 0138-5)
-    /// Whether a member divides the monomial of words `m` and mask `mask`.
-    /// The search spends a unit per block of the members' masks it may test
-    /// and `PROBE` units per member it tests (`table::search_units`) at
-    /// `Site::Antichain`; a stop where the budget's check stops the call.
+    /// Whether a member divides the monomial of words `m` and mask `mask`:
+    /// the search `settle` completes where nothing of it ran before.
     fn divides<M: Format>(
         &mut self,
         table: &Table<M>,
@@ -136,22 +158,87 @@ impl Antichain {
         mask: u32,
         budget: &mut Budget,
     ) -> Result<bool, Stop> {
-        let not_m = !mask;
+        self.settle(table, m, mask, &UNSEARCHED, budget)
+    }
+
+    /// Whether the member that answered the last yes divides the monomial
+    /// of words `m` and mask `mask`: `Hint::Skipped` where its position lies
+    /// past the list or its mask does not pass, and else what its test gave.
+    fn hint<M: Format>(&self, table: &Table<M>, m: &[M::Word], mask: u32) -> Hint {
+        let last = self.last;
+        if last < self.masks.len() && self.masks[last] & !mask == 0 {
+            Hint::Tested(table.format().divides(table.monomial(self.ids[last]), m))
+        } else {
+            Hint::Skipped
+        }
+    }
+
+    // table-read-time.9 design-checked -- the formed signature's factors, the reducer search's entries, the known syzygy signatures' ids, and the plain run's divisor search keep their bounds checks, not read unchecked as well (log 0045-1)
+    /// The first member at or past position `from` that divides the
+    /// monomial of words `m` and mask `mask`, in the order `find_passing`
+    /// tests the members, which is theirs; and the members it tested.
+    fn scan<M: Format>(
+        &self,
+        table: &Table<M>,
+        m: &[M::Word],
+        mask: u32,
+        from: usize,
+    ) -> (Option<usize>, usize) {
+        debug_assert!(
+            from <= self.ids.len(),
+            "a scan from {from} of {len} members",
+            len = self.ids.len()
+        );
         let format = table.format();
-        let (ids, masks) = (&self.ids, &self.masks);
+        let ids = &self.ids[from..];
         // call-stop-latency.71 design-checked -- a search by find_passing spends PROBE units per candidate its test ran on beside its blocks of masks, the candidates counted in the test's closure, not the blocks alone (.14), as on few variables most masks pass and each candidate's test reads its words at a random place (log 0138-8)
         let mut tested = 0;
-        let mut divides = |k: usize| {
+        let found = find_passing(&self.masks[from..], mask, |k| {
             tested += 1;
             format.divides(table.monomial(ids[k]), m)
+        });
+        (found.map(|k| from + k), tested)
+    }
+
+    // sig-update-threads.4 design-checked -- the assessment scans the known syzygy signatures of the index as they stood when the loop began and keeps the first divisor and the members tested, and the replay tries the member that answered the last yes and scans the members added since, not a search of the whole list by the replay, as a loop appends to the list alone, so that its answers, its last yes, and its units are the loop's on one thread (not measured)
+    // sig-update-threads.13 practice-checked: forced inlining -- the function is inlined always, not left to the compiler's choice with or without an `#[inline]` hint
+    /// Whether a member divides the monomial of words `m` and mask `mask`,
+    /// the search `searched` that began on the list as it stood
+    /// (`Signatures::search_formed`) completed on the list as it stands,
+    /// which the members since were appended to: first the member that
+    /// answered the last yes where `searched` did not test it, then the
+    /// divisor `searched` found, or else a scan of the members past those it
+    /// scanned. The whole search spends a unit per block of the members'
+    /// masks and `PROBE` units per member it tested (`table::search_units`)
+    /// at `Site::Antichain`, and a divisor a scan found answers the last
+    /// yes; a stop where the budget's check stops the call.
+    #[inline(always)]
+    fn settle<M: Format>(
+        &mut self,
+        table: &Table<M>,
+        m: &[M::Word],
+        mask: u32,
+        searched: &Searched,
+        budget: &mut Budget,
+    ) -> Result<bool, Stop> {
+        let hint = match searched.hint {
+            Hint::Untested => self.hint(table, m, mask),
+            hint @ (Hint::Skipped | Hint::Tested(_)) => hint,
         };
-        let last = self.last;
-        let found = if last < masks.len() && masks[last] & not_m == 0 && divides(last) {
-            Some(last)
+        let (found, tested) = if hint.divides() {
+            (Some(self.last), 1)
         } else {
-            find_passing(masks, mask, &mut divides)
+            let tested = hint.tested() + searched.tested;
+            if let Some(k) = searched.divisor {
+                (Some(k), tested)
+            } else if searched.scanned < self.ids.len() {
+                let (found, more) = self.scan(table, m, mask, searched.scanned);
+                (found, tested + more)
+            } else {
+                (None, tested)
+            }
         };
-        budget.spend(search_units(masks.len(), tested), Site::Antichain)?;
+        budget.spend(search_units(self.masks.len(), tested), Site::Antichain)?;
         match found {
             Some(k) => {
                 self.last = k;
@@ -204,6 +291,97 @@ impl Antichain {
     }
 }
 
+/// The member that answered the last yes, as a search of the known syzygy
+/// signatures tested it (`Antichain::hint`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hint {
+    /// The search did not test it, and left its test to its second part
+    /// (`Antichain::settle`).
+    Untested,
+    /// Its position lay past the list or its mask did not pass: no member
+    /// tested.
+    Skipped,
+    /// Tested; whether it divides.
+    Tested(bool),
+}
+
+impl Hint {
+    /// Whether the member divides.
+    fn divides(self) -> bool {
+        match self {
+            Hint::Tested(divides) => divides,
+            Hint::Untested | Hint::Skipped => false,
+        }
+    }
+
+    /// The members the test tested.
+    fn tested(self) -> usize {
+        match self {
+            Hint::Tested(_) => 1,
+            Hint::Untested | Hint::Skipped => 0,
+        }
+    }
+}
+
+/// The syzygy test of a formed signature as its first part ran it
+/// (`Signatures::search_formed`), against the known syzygy signatures of
+/// its index as they stood, which its second part completes
+/// (`Signatures::settle_formed`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Searched {
+    /// The members the scan read, the list's length then; 0 where no scan
+    /// ran.
+    scanned: usize,
+    /// The member that answered the last yes, as the search tested it.
+    hint: Hint,
+    /// The first of the members scanned that divides, where the scan found
+    /// one.
+    divisor: Option<usize>,
+    /// The members the scan tested.
+    tested: usize,
+    /// Where the scan found no divisor, the inputs' Koszul test: whether a
+    /// Koszul signature divides, and the units the test spends. None where
+    /// it did not run, or no Koszul signature of the index is known.
+    koszul: Option<(bool, usize)>,
+}
+
+impl Searched {
+    /// Whether the search found a divisor: the member that answered the
+    /// last yes, a member scanned, or a Koszul signature of the inputs.
+    pub(crate) fn divides(&self) -> bool {
+        self.hint.divides()
+            || self.divisor.is_some()
+            || self.koszul.is_some_and(|(divides, _)| divides)
+    }
+}
+
+/// The search of which nothing ran (`Antichain::divides`).
+const UNSEARCHED: Searched = Searched {
+    scanned: 0,
+    hint: Hint::Untested,
+    divisor: None,
+    tested: 0,
+    koszul: None,
+};
+
+/// The words and the variables of a formed signature's quotient by an
+/// input's leading monomial, which its Koszul test reads
+/// (`Signatures::search_formed`): a part's own.
+pub(crate) struct Quotient<W> {
+    words: Vec<W>,
+    held: Vec<u32>,
+}
+
+impl<W: Copy + Default> Quotient<W> {
+    /// For a format of `words` words.
+    pub(crate) fn new(words: usize) -> Quotient<W> {
+        Quotient {
+            words: vec![W::default(); words],
+            held: Vec::new(),
+        }
+    }
+}
+
 // bivium-gap.5 design-checked -- past KOSZUL_INDEX_VARIABLES variables the inputs' leading monomials are held by their first variable as well, and a test reads the lists of the quotient's variables, not the scan of their masks alone, whose bits each stand for several variables there (log 0163-1, 0163-2)
 /// The variables past which the inputs' leading monomials are held by their
 /// first variable (`Inputs::by_first`).
@@ -221,8 +399,100 @@ struct Inputs {
     /// of the leads whose first variable is v, in increasing order: those of
     /// `of[starts[v]..starts[v + 1]]`.
     by_first: Option<ByFirst>,
-    /// The variables of the quotient a test reads.
-    held: Vec<u32>,
+}
+
+impl Inputs {
+    /// Whether no Koszul signature of index j is known: j is the first
+    /// index, or the leads are not yet taken (`Signatures::set_inputs`).
+    fn none_below(&self, j: usize) -> bool {
+        j == 0 || self.leads.is_empty()
+    }
+
+    // bivium-gap.1 cited-checked: faugere-2002 §5, Definition 2, and §7.2, CritPair, via albrecht-2010 §2, Theorem 2.4 -- an S-polynomial of signature t·e_i is redundant where the leading monomial of an element of lower index divides t; roune-2012 §3.3 -- inserting all Koszul syzygy signatures into the known ones costs significant overhead in space and in time for checking them
+    // bivium-gap.2 design-checked -- the elements of lower index are the inputs alone, whose products with lm(f_j) are the Koszul signatures the run entered among the known ones before, not every element of lower index, so that every call takes its path in Schreyer's order (log 0163-1, 0163-2)
+    /// Whether a Koszul signature of the inputs, `lm(f_i)·lm(f_j)·e_j` for
+    /// an input i below j, divides a signature of index j and mask `mask`
+    /// whose quotient by `lm(f_j)`, which divides it, has the words
+    /// `quotient`: whether `lm(f_i)` divides the quotient. And the units the
+    /// test spends: the quotient's words, a unit per block of the leads'
+    /// masks or per lead it visits, and `PROBE` units per lead it tests.
+    /// Past `KOSZUL_INDEX_VARIABLES` variables `held` takes the quotient's
+    /// variables. A Koszul signature of index j is known (`none_below`).
+    fn koszul_test<M: Format>(
+        &self,
+        table: &Table<M>,
+        quotient: &[M::Word],
+        j: usize,
+        mask: u32,
+        held: &mut Vec<u32>,
+    ) -> (bool, usize) {
+        debug_assert!(
+            0 < j && j < self.leads.len(),
+            "the index {j} of an input past the first"
+        );
+        let format = table.format();
+        let mut tested = 0;
+        // bivium-gap.4 design-checked -- a lead's mask is tested against the signature's mask, which passes every divisor of the quotient, not against the quotient's own, a pass over its words more (log 0163-1, 0163-2)
+        let (found, units) = match &self.by_first {
+            None => {
+                let leads = &self.leads;
+                let found = find_passing(&self.masks[..j], mask, |input| {
+                    tested += 1;
+                    format.divides(table.monomial(leads[input]), quotient)
+                })
+                .is_some();
+                (found, search_units(j, tested))
+            }
+            Some(ByFirst { starts, of }) => {
+                format.held(quotient, held);
+                let mut visited = 0;
+                let mut found = false;
+                'search: for &variable in held.iter() {
+                    let variable = variable as usize;
+                    let list = &of[starts[variable] as usize..starts[variable + 1] as usize];
+                    for &input in list {
+                        let input = input as usize;
+                        if input >= j {
+                            break;
+                        }
+                        visited += 1;
+                        if self.masks[input] & !mask == 0 {
+                            tested += 1;
+                            if format.divides(table.monomial(self.leads[input]), quotient) {
+                                found = true;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+                (found, visited + tested * PROBE)
+            }
+        };
+        (found, format.words() + units)
+    }
+
+    // sig-update-threads.5 design-checked -- the assessment runs the inputs' Koszul test where its scan of the known syzygy signatures finds no divisor, its quotient formed in words of the part's own, not the test left to the replay, as it reads the inputs alone, and a test the replay's scan of the members added since makes moot is spent for nothing (not measured)
+    /// The Koszul test (`koszul_test`) of the signature of words `m`, index
+    /// j, and mask `mask`, its quotient by `lm(f_j)` formed in `quotient`:
+    /// whether a Koszul signature divides it, and the units the test spends;
+    /// None where no Koszul signature of index j is known.
+    fn koszul_words<M: Format>(
+        &self,
+        table: &Table<M>,
+        m: &[M::Word],
+        j: usize,
+        mask: u32,
+        quotient: &mut Quotient<M::Word>,
+    ) -> Option<(bool, usize)> {
+        if self.none_below(j) {
+            return None;
+        }
+        let format = table.format();
+        let by = table.monomial(self.leads[j]);
+        debug_assert!(format.divides(by, m), "the lead divides the signature");
+        format.div(m, by, &mut quotient.words);
+        Some(self.koszul_test(table, &quotient.words, j, mask, &mut quotient.held))
+    }
 }
 
 /// The inputs' indices by their leads' first variable.
@@ -265,6 +535,9 @@ pub(crate) struct Signatures {
     syzygies: Vec<Antichain>,
     /// The inputs' leading monomials, which hold their Koszul signatures.
     inputs: Inputs,
+    /// The variables of a monomial: of an input's lead (`set_inputs`), or
+    /// of the quotient a Koszul test on the call's thread reads (`koszul`).
+    held: Vec<u32>,
 }
 
 impl Signatures {
@@ -278,6 +551,7 @@ impl Signatures {
             by_index: vec![Vec::new(); inputs],
             syzygies: vec![Antichain::default(); inputs],
             inputs: Inputs::default(),
+            held: Vec::new(),
         }
     }
 
@@ -297,12 +571,12 @@ impl Signatures {
         inputs.by_first = (n > KOSZUL_INDEX_VARIABLES).then(|| {
             let mut firsts = Vec::with_capacity(leads.len());
             for &l in &leads {
-                format.held(table.monomial(l), &mut inputs.held);
+                format.held(table.monomial(l), &mut self.held);
                 #[allow(
                     clippy::expect_used,
                     reason = "the run ends on a constant input before it takes the inputs' leads (`f4::constant_input`)"
                 )]
-                let first = *inputs.held.first().expect("a lead of a variable or more");
+                let first = *self.held.first().expect("a lead of a variable or more");
                 firsts.push(first as usize);
             }
             let mut starts = vec![0u32; n + 1];
@@ -323,73 +597,31 @@ impl Signatures {
         inputs.leads = leads;
     }
 
-    // bivium-gap.1 cited-checked:faugere-2002 §5, Definition 2, and §7.2, CritPair, via albrecht-2010 §2, Theorem 2.4 -- an S-polynomial of signature t·e_i is redundant where the leading monomial of an element of lower index divides t; roune-2012 §3.3 -- inserting all Koszul syzygy signatures into the known ones costs significant overhead in space and in time for checking them
-    // bivium-gap.2 design-checked -- the elements of lower index are the inputs alone, whose products with lm(f_j) are the Koszul signatures the run entered among the known ones before, not every element of lower index, so that every call takes its path in Schreyer's order (log 0163-1, 0163-2)
     /// Whether a Koszul signature of the inputs, `lm(f_i)·lm(f_j)·e_j` for an
     /// input i below j, divides the signature of index j whose monomial is
-    /// `m`, or the monomial formed last where `m` is None, of mask `mask`:
-    /// whether `lm(f_i)` divides its quotient by `lm(f_j)`, which divides it.
-    /// No Koszul signature is known before `set_inputs`. The quotient spends
-    /// the format's words, and the search a unit per block of the leads'
-    /// masks or per lead it visits and `PROBE` units per lead it tests, at
+    /// `m`, of mask `mask` (`Inputs::koszul_test`), its quotient by
+    /// `lm(f_j)` formed in the table's quotient words (`Table::divided`).
+    /// No Koszul signature is known before `set_inputs`. The test spends at
     /// `Site::Koszul`; a stop where the budget's check stops the call.
     fn koszul<M: Format>(
         &mut self,
         table: &mut Table<M>,
-        m: Option<MonoId>,
+        m: MonoId,
         j: u32,
         mask: u32,
         budget: &mut Budget,
     ) -> Result<bool, Stop> {
         let j = j as usize;
         debug_assert!(j < self.by_index.len(), "the index {j} of an input");
-        let inputs = &mut self.inputs;
-        if j == 0 || inputs.leads.is_empty() {
+        if self.inputs.none_below(j) {
             return Ok(false);
         }
-        table.form_divided(m, inputs.leads[j]);
-        let table = &*table;
-        let format = table.format();
-        let quotient = table.divided();
-        let mut tested = 0;
-        // bivium-gap.4 design-checked -- a lead's mask is tested against the signature's mask, which passes every divisor of the quotient, not against the quotient's own, a pass over its words more (log 0163-1, 0163-2)
-        let (found, units) = match &inputs.by_first {
-            None => {
-                let leads = &inputs.leads;
-                let found = find_passing(&inputs.masks[..j], mask, |input| {
-                    tested += 1;
-                    format.divides(table.monomial(leads[input]), quotient)
-                })
-                .is_some();
-                (found, search_units(j, tested))
-            }
-            Some(ByFirst { starts, of }) => {
-                format.held(quotient, &mut inputs.held);
-                let mut visited = 0;
-                let mut found = false;
-                'search: for &variable in &inputs.held {
-                    let variable = variable as usize;
-                    let list = &of[starts[variable] as usize..starts[variable + 1] as usize];
-                    for &input in list {
-                        let input = input as usize;
-                        if input >= j {
-                            break;
-                        }
-                        visited += 1;
-                        if inputs.masks[input] & !mask == 0 {
-                            tested += 1;
-                            if format.divides(table.monomial(inputs.leads[input]), quotient) {
-                                found = true;
-                                break 'search;
-                            }
-                        }
-                    }
-                }
-                (found, visited + tested * PROBE)
-            }
-        };
+        table.form_divided(m, self.inputs.leads[j]);
+        let (found, units) =
+            self.inputs
+                .koszul_test(table, table.divided(), j, mask, &mut self.held);
         // bivium-gap.7 design-checked -- the test spends at Site::Koszul the quotient's words, a unit per block of the leads' masks or per lead visited, and PROBE units per lead tested, not unspent nor spent at Site::Antichain (log 0163-2)
-        budget.spend(format.words() + units, Site::Koszul)?;
+        budget.spend(units, Site::Koszul)?;
         Ok(found)
     }
 
@@ -399,8 +631,8 @@ impl Signatures {
     /// Records the signature of the element `basis` pushed last, nonzero,
     /// the next past the elements recorded. It takes its place in the
     /// reducer order by binary search. The push spends at `Site::SigEnter`
-    /// its comparisons, `ratio_units` each, and the entries its insertion
-    /// moves, a unit each, once it is in, and the respacing its own
+    /// a unit, its comparisons, `ratio_units` each, and the entries its
+    /// insertion moves, a unit each, once it is in, and the respacing its own
     /// (`respace`); a stop where the budget's check stops the call.
     pub(crate) fn push<F: Field, M: Format, O: Order<M>, D: Module>(
         &mut self,
@@ -563,7 +795,7 @@ impl Signatures {
     /// Records the Koszul signature `sig` of an S-pair of coprime leading
     /// monomials, which no known syzygy signature and no Koszul signature of
     /// the inputs divides: the caller's search of its formed signature found
-    /// none (`is_syzygy_formed`). The known ones it divides stay. It spends
+    /// none (`settle_formed`). The known ones it divides stay. It spends
     /// nothing beside that search.
     pub(crate) fn push_coprime<M: Format>(&mut self, table: &Table<M>, sig: Sig) {
         debug_assert!(
@@ -590,28 +822,79 @@ impl Signatures {
         if self.syzygies[sig.index as usize].divides(table, table.monomial(m), mask, budget)? {
             return Ok(true);
         }
-        self.koszul(table, Some(m), sig.index, mask, budget)
+        self.koszul(table, m, sig.index, mask, budget)
     }
 
-    /// Whether a known syzygy signature or a Koszul signature of the inputs
-    /// of index `formed.index` divides the monomial formed last in the
-    /// table, spent as `is_syzygy` spends; a stop where the budget's check
-    /// stops the call.
-    pub(crate) fn is_syzygy_formed<M: Format>(
-        &mut self,
-        table: &mut Table<M>,
+    // bivium-gap.6 design-checked -- the inputs' Koszul signatures are tested after the search of the known syzygy signatures finds none, not before it (log 0163-1, 0163-2)
+    // sig-update-threads.13 practice-checked: forced inlining -- the function is inlined always, not left to the compiler's choice with or without an `#[inline]` hint
+    /// The first part of the syzygy test of the formed signature `formed`
+    /// of words `m`, which reads the signatures and writes nothing of them:
+    /// the search of the known syzygy signatures of its index as they stand,
+    /// where `hint` holds the member that answered the last yes first and a
+    /// scan only where it does not divide, and the inputs' Koszul test where
+    /// the scan finds no divisor, its quotient in `quotient`. It spends
+    /// nothing, and `settle_formed` completes the test.
+    #[inline(always)]
+    pub(crate) fn search_formed<M: Format>(
+        &self,
+        table: &Table<M>,
         formed: &Formed,
+        m: &[M::Word],
+        hint: bool,
+        quotient: &mut Quotient<M::Word>,
+    ) -> Searched {
+        let j = formed.index as usize;
+        debug_assert!(j < self.syzygies.len(), "the index {j} of an input");
+        let known = &self.syzygies[j];
+        let hint = if hint {
+            known.hint(table, m, formed.mask)
+        } else {
+            Hint::Untested
+        };
+        if hint.divides() {
+            return Searched { hint, ..UNSEARCHED };
+        }
+        let (divisor, tested) = known.scan(table, m, formed.mask, 0);
+        let koszul = match divisor {
+            Some(_) => None,
+            None => self.inputs.koszul_words(table, m, j, formed.mask, quotient),
+        };
+        Searched {
+            scanned: known.ids.len(),
+            hint,
+            divisor,
+            tested,
+            koszul,
+        }
+    }
+
+    // sig-update-threads.13 practice-checked: forced inlining -- the function is inlined always, not left to the compiler's choice with or without an `#[inline]` hint
+    /// Whether a known syzygy signature or a Koszul signature of the inputs
+    /// divides the formed signature `formed` of words `m`: the test
+    /// `searched` that `search_formed` began completed on the known syzygy
+    /// signatures as they stand (`Antichain::settle`), and where none of them
+    /// divides it, the Koszul test's outcome, its units spent at
+    /// `Site::Koszul`; a stop where the budget's check stops the call.
+    #[inline(always)]
+    pub(crate) fn settle_formed<M: Format>(
+        &mut self,
+        table: &Table<M>,
+        formed: &Formed,
+        m: &[M::Word],
+        searched: &Searched,
         budget: &mut Budget,
     ) -> Result<bool, Stop> {
-        if self.syzygies[formed.index as usize].divides(
-            table,
-            table.formed(),
-            formed.mask,
-            budget,
-        )? {
+        let known = &mut self.syzygies[formed.index as usize];
+        if known.settle(table, m, formed.mask, searched, budget)? {
             return Ok(true);
         }
-        self.koszul(table, None, formed.index, formed.mask, budget)
+        // The search found no divisor among the members it scanned, so it
+        // ran the Koszul test where a Koszul signature is known.
+        let Some((divides, units)) = searched.koszul else {
+            return Ok(false);
+        };
+        budget.spend(units, Site::Koszul)?;
+        Ok(divides)
     }
 
     // signature-pruning.4 cited-checked: arri-2011 §7.2 -- start with a polynomial with the smallest leading term known for a signature, where F5 keeps the first generated; via eder-2013 §3.3, Theorem 13; gao-2016 §3, independently -- one J-pair for each J-signature, the one whose v-part is minimal; the tie as eder-2017 §7.3, Definition of ⊴_rat
@@ -701,7 +984,7 @@ impl Signatures {
     }
 }
 
-/// The signature of an S-pair, formed in the table's scratch words.
+/// The signature of an S-pair, formed in its caller's words (`pair_into`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Formed {
     pub(crate) index: u32,
@@ -711,16 +994,17 @@ pub(crate) struct Formed {
 
 /// The S-pair of elements g and h: None where their (sig-lead ratio, index)
 /// is equal. Else its signature, the larger of lcm/lm(g)·sig(g) and
-/// lcm/lm(h)·sig(h), is formed in the table's scratch words, and its index,
-/// degree, and mask are returned. The larger is read from the (sig-lead
-/// ratio, index) of g and h, and only it is formed. Overflow where it passes
-/// the format.
-pub(crate) fn pair<F: Field, M: Format, D: Module>(
-    table: &mut Table<M>,
+/// lcm/lm(h)·sig(h), is formed in `out`, which holds the format's words, and
+/// its index, degree, and mask are returned. The larger is read from the
+/// (sig-lead ratio, index) of g and h, and only it is formed. Overflow where
+/// it passes the format.
+pub(crate) fn pair_into<F: Field, M: Format, D: Module>(
+    table: &Table<M>,
     basis: &Basis<F, D>,
     sigs: &Signatures,
     g: ElementId,
     h: ElementId,
+    out: &mut [M::Word],
 ) -> Result<Option<Formed>, Overflow> {
     let (larger, smaller) = match sigs.tau[g.index()].cmp(&sigs.tau[h.index()]) {
         Ordering::Equal => return Ok(None),
@@ -728,9 +1012,13 @@ pub(crate) fn pair<F: Field, M: Format, D: Module>(
         Ordering::Less => (h, g),
     };
     let larger_sig = sigs.sig(larger);
-    let degree =
-        table.form_quotient(larger_sig.monomial, basis.lead(larger), basis.lead(smaller))?;
-    let mask = table.format().mask(table.formed());
+    let degree = table.form_quotient_words(
+        larger_sig.monomial,
+        basis.lead(larger),
+        basis.lead(smaller),
+        out,
+    )?;
+    let mask = table.format().mask(out);
     Ok(Some(Formed {
         index: larger_sig.index,
         degree,
@@ -964,7 +1252,7 @@ mod tests {
     /// Enters elements of one index whose signatures are all x^count and
     /// whose leads are x^l for each l of `leads`, so the ratio of x^l is
     /// x^(count - l). `before` reads the ratios right after every element.
-    /// After the last, `pair` reads them right, and every integer lies
+    /// After the last, `pair_into` reads them right, and every integer lies
     /// strictly between 0 and `u64::MAX`.
     fn enter(count: u32, leads: &[u32]) {
         let mut table: Table<Dense16> =
@@ -1002,7 +1290,8 @@ mod tests {
         for g in 0..leads.len() {
             for h in 0..leads.len() {
                 let (g, h) = (ElementId::at(g), ElementId::at(h));
-                let got = pair(&mut table, &basis, &sigs, g, h).unwrap();
+                let mut words = vec![0; table.format().words()];
+                let got = pair_into(&table, &basis, &sigs, g, h, &mut words).unwrap();
                 let (g, h) = (g.index(), h.index());
                 let (a, b) = (leads[g], leads[h]);
                 if a == b {
@@ -1011,7 +1300,7 @@ mod tests {
                     // The larger ratio is the lesser lead's, and the pair's
                     // signature x^(max - min + count).
                     let formed = got.unwrap();
-                    let exponent = table.format().exponent(table.formed(), 0);
+                    let exponent = table.format().exponent(&words, 0);
                     assert_eq!(exponent, a.abs_diff(b) + count);
                     assert_eq!(formed.index, 0);
                     let (lg, lh) = (basis.lead(ElementId::at(g)), basis.lead(ElementId::at(h)));

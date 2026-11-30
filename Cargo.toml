@@ -13,68 +13,86 @@ exclude = ["maple/"]
 
 # f4-gfp.38 design-checked -- the hash multipliers come from rand_xoshiro's Xoshiro256PlusPlus seeded by seed_from_u64, not from a generator written for the engine (not measured)
 [dependencies]
-grobx-checker = { workspace = true, optional = true }
 libc = "0.2"
 # q-lift.1 design-checked -- the lift's integers past u128 come from a crate, not from arithmetic of the engine's own on limbs (not measured)
 # q-lift.2 design-checked -- the crate is num-bigint, the checker's, under MIT or Apache-2.0, not malachite under LGPL-3.0-only (not measured)
 # q-lift.3 design-checked -- the crate is num-bigint, not rug, whose GMP is built from C source (not measured)
+# checker-q.1 design-checked -- integers of any size come from a crate, not from arithmetic of the checker's own (not measured)
+# checker-q.2 design-checked -- the crate is num-bigint, pure Rust under MIT or Apache-2.0, not malachite (not measured)
+# checker-q.3 design-checked -- the crate is num-bigint, not rug, whose GMP is built from C source (not measured)
 num-bigint = "0.5"
 num-integer = "0.1"
 num-traits = "0.2"
+# `grobx::flint` takes the polynomials of flint-mpoly and calls the FLINT that
+# flint3-sys builds for them.
+flint-mpoly = { version = "0.1", optional = true }
+flint3-sys = { version = "3.6.1", optional = true }
+# checker-cheap.11 design-checked -- the checker's random numbers come from a crate, not from a generator written for the checker (not measured)
+# checker-cheap.12 design-checked -- the checker's generator is ChaCha20, the chacha20 crate's ChaCha20Rng under a seed of 32 bytes, not rand_xoshiro's Xoshiro256PlusPlus, whose seed_from_u64 takes 64 bits (not measured)
+chacha20 = { version = "0.10", default-features = false, features = ["rng"], optional = true }
 rand_core = "0.10"
 rand_xoshiro = "0.8"
-sha2 = "0.11"
+
+# The checker's seed. wasm32-unknown-unknown has no source of its own: there the page's import
+# gives the seed (`checker::random`).
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+getrandom = { version = "0.4", optional = true }
 
 # port.1 design-checked -- the calls to Windows come from windows-sys, not from the windows crate's wrappers or from declarations of the engine's own (not measured)
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 
 [dev-dependencies]
-# The tests judge every build's results with the checker, the feature
-# checker off included.
-grobx-checker = { workspace = true }
 serde_json = "1"
+sha2 = "0.11"
 
-# A build without one of them refuses a call that asks for it with
+# `flint` adds `grobx::flint`, the call on flint-mpoly's polynomials, and
+# builds FLINT, which no other part of grobx links.
+#
+# A build without one of the first three refuses a call that asks for it with
 # Error::NotBuilt. The cofactor tracking is a monomorphization of every run
 # of its own, the bulk of what leaving it out saves. The checker rules on
 # the cofactors, over Q on the lifted ones, so it takes the tracking along.
+# A build without threads starts no thread beside the call's, for wasm32 in
+# a browser, whose std starts none.
 [features]
-default = ["cofactors", "checker"]
+default = ["cofactors", "checker", "threads"]
 cofactors = []
-checker = ["cofactors", "dep:grobx-checker"]
+checker = ["cofactors", "dep:chacha20", "dep:getrandom"]
+threads = []
+flint = ["dep:flint-mpoly", "dep:flint3-sys"]
 
 # The suite judges its calls by the checker, on their cofactors and by the
-# engine's verdict, so a build without either feature leaves it out.
+# engine's verdict, and runs calls on more than one thread, so a build
+# without any of the three features leaves it out.
 [[test]]
 name = "suite"
 path = "tests/suite/main.rs"
-required-features = ["cofactors", "checker"]
+required-features = ["cofactors", "checker", "threads"]
 
 [lints]
 workspace = true
 
 [workspace]
-members = ["checker", "python", "cli", "c", "wasm"]
+members = ["python", "cli", "c", "wasm"]
 
 [workspace.package]
-# The engine's, shared by grobx-wasm; step 9 bumps it here (`OBJECTIVES.md`,
-# _Harness_, `[version]`). The checker and the Python binding keep their own.
-version = "0.155.1"
+# The engine's, shared by grobx-wasm and the Python binding; step 9 bumps it
+# here (`OBJECTIVES.md`, _Harness_, `[version]`). The checker keeps its own:
+# grobx names it in `[workspace.dependencies]`, which step 9 does not bump.
+version = "0.202.1"
 description ="Fast reduced Gröbner (Groebner) bases by F4 over GF(2), GF(p), and the rationals"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.97.1"
 license = "GPL-3.0-only"
 repository = "https://github.com/code1-de/grobx"
 homepage = "https://grobx.com"
-
-[workspace.dependencies]
-grobx-checker = { path = "checker", version = "0.155.1" }
 
 # Every package of the workspace takes these by `[lints] workspace = true`.
 [workspace.lints.clippy]
@@ -102,6 +120,14 @@ undocumented_unsafe_blocks = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 16
+# What is shipped carries no symbols: they were a fifth of the binary.
+strip = true
+
+# The release build with its symbols, for perf, callgrind, and backtraces. It
+# generates the code `release` does, so a measurement on it reads the same.
+[profile.profiling]
+inherits = "release"
+strip = false
 
 [profile.checked]
 inherits = "release"
@@ -109,9 +135,14 @@ debug-assertions = true
 lto = false
 opt-level = 1
 overflow-checks = true
+# The release profile builds from scratch; the tests' builds after a change
+# reuse what the change leaves, the Python suite's build of grobx-python in
+# this profile among them. The tests ran no slower; opt-level 0 built faster
+# but ran them many times slower.
+incremental = true
 
-# The browser's module, grobx-wasm: stripped of its symbols, which a page
-# downloads for nothing. Fat LTO made it no smaller once compressed.
+# The browser's module, grobx-wasm, stripped of its symbols as `release` is,
+# which a page downloads for nothing. Fat LTO made it no smaller once
+# compressed.
 [profile.wasm]
 inherits = "release"
-strip = true

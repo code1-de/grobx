@@ -24,18 +24,20 @@ use crate::field::{BAND, Field, Gf31, is_prime_64};
 use crate::halt::Halt;
 use crate::id::MonoId;
 use crate::lift::{Report, lift_text};
-use crate::matrix::{self, Buffers, Combine, Matrix, Reduced, Reduction};
+use crate::matrix::{self, Buffers, Combine, Matrix, Reduction};
 use crate::module::Rank1;
-use crate::monomial::{Dense16, Format};
+use crate::monomial::{Dense16, Format, KEY_BITS};
 use crate::mqrr_tests::of_bits;
 use crate::poly::Basis;
 use crate::rebuilt_reducer_tests::reported;
 use crate::report_tests::{Line, lines};
+use crate::sig::{Formed, Quotient, Signatures};
+use crate::sweep::Reduced;
 use crate::systems::{dense, random_square, random_system};
 use crate::table::Table;
 use crate::text::Header;
 use crate::trace::{NoTrace, Record, Recording};
-use crate::{Error, MonomialOrder, Outcome, Params, Threads};
+use crate::{Ended, Error, MonomialOrder, Outcome, Params, Stats, Stop, Threads};
 
 /// 65521, the largest prime below 2^16.
 pub(crate) const P: u64 = 65521;
@@ -202,14 +204,19 @@ pub(crate) fn params(seed: u64) -> Params {
 /// `params(seed)` with the lift's deadline, `LIFT_DEADLINE`.
 pub(crate) fn lift_params(seed: u64) -> Params {
     let mut p = params(seed);
-    p.deadline = Some(LIFT_DEADLINE);
+    p.options.deadline = Some(LIFT_DEADLINE);
     p
 }
 
-/// `lift_params(seed)` with cofactors.
+/// `lift_params(seed)` with cofactors, and with the exact checker where the
+/// build has one.
 pub(crate) fn with_cofactors(seed: u64) -> Params {
     let mut p = lift_params(seed);
-    p.cofactors = true;
+    p.options.cofactors = true;
+    #[cfg(feature = "checker")]
+    {
+        p.options.checker = Some(crate::CheckerMode::Exact);
+    }
     p
 }
 
@@ -228,7 +235,7 @@ pub(crate) fn reported_budget() -> Budget {
 /// been checked.
 pub(crate) fn passed() -> Budget {
     let mut p = params(1);
-    p.deadline = Some(Duration::from_millis(1));
+    p.options.deadline = Some(Duration::from_millis(1));
     Budget::new(
         Instant::now().checked_sub(Duration::from_secs(1)).unwrap(),
         &p,
@@ -330,6 +337,21 @@ pub(crate) fn sig_cmp(a: (&[u32], u32), b: (&[u32], u32)) -> Ordering {
 /// Whether the signature a divides b: one index, and a's exponents divide b's.
 pub(crate) fn sig_divides(a: (&[u32], u32), b: (&[u32], u32)) -> bool {
     a.1 == b.1 && divides(a.0, b.0)
+}
+
+/// Whether a known syzygy signature of `sigs` or a Koszul signature of its inputs divides the
+/// signature `formed` of words `m`, tested as the signature run's loop on one thread tests a formed
+/// signature: `Signatures::search_formed` with the hint, then `settle_formed`, spent on `budget`.
+pub(crate) fn formed_syzygy<M: Format>(
+    sigs: &mut Signatures,
+    table: &Table<M>,
+    formed: &Formed,
+    m: &[M::Word],
+    budget: &mut Budget,
+) -> Result<bool, Stop> {
+    let mut quotient = Quotient::new(table.format().words());
+    let searched = sigs.search_formed(table, formed, m, true, &mut quotient);
+    sigs.settle_formed(table, formed, m, &searched, budget)
 }
 
 /// The n multipliers of the hashes `name`.
@@ -482,7 +504,7 @@ pub(crate) fn small_primes(limit: u64) -> Vec<u64> {
 
 /// The lift of `text` with the primes `forced` first: its outcome, which
 /// must hold a basis.
-pub(crate) fn lift(text: &str, params: &Params, forced: &[u64]) -> Outcome {
+pub(crate) fn lift(text: &str, params: &Params, forced: &[u64]) -> Ended {
     let mut report = Report::default();
     let outcome = lift_text(text, params, forced.to_vec(), &mut report)
         .unwrap_or_else(|e| panic!("the lift failed: {e:?}\non\n{text}"));
@@ -494,7 +516,7 @@ pub(crate) fn lift(text: &str, params: &Params, forced: &[u64]) -> Outcome {
 }
 
 /// The basis of `outcome`, which must hold one.
-pub(crate) fn basis(outcome: &Outcome) -> &str {
+pub(crate) fn basis(outcome: &Ended) -> &str {
     outcome.basis.as_deref().unwrap()
 }
 
@@ -507,7 +529,6 @@ pub(crate) fn learn(text: &str, params: &Params, p: u64) -> Record {
     let mut recording = Recording::new();
     let got = image_in(
         Gf31::prime(p),
-        text,
         params,
         None,
         &named,
@@ -585,6 +606,57 @@ pub(crate) fn report(outcome: &Outcome) -> Vec<Line> {
     )
 }
 
+/// The report's lines of the call that a bound stopped or whose basis the
+/// checker rejected.
+pub(crate) fn error_report(error: &Error) -> Vec<Line> {
+    match error {
+        Error::Stopped { report, .. } | Error::Rejected { report, .. } => {
+            lines(report.as_deref().expect("a call with the report on"))
+        }
+        Error::Syntax { .. }
+        | Error::UnknownVariable { .. }
+        | Error::RepeatedVariable { .. }
+        | Error::Characteristic { .. }
+        | Error::Overflow { .. }
+        | Error::Size
+        | Error::NoInverse { .. }
+        | Error::Order { .. }
+        | Error::Memory
+        | Error::Clock
+        | Error::Misfit { .. }
+        | Error::Drops { .. }
+        | Error::NotBuilt { .. }
+        | Error::Unsupported { .. }
+        | Error::Threads
+        | Error::Ring { .. } => panic!("a stop or a rejection, not {error:?}"),
+    }
+}
+
+/// The bound and the counts of `error` where a bound stopped the call;
+/// None for any other error.
+pub(crate) fn stop_of(error: &Error) -> Option<(Stop, Stats)> {
+    match error {
+        Error::Stopped { stop, stats, .. } => Some((*stop, *stats)),
+        Error::Syntax { .. }
+        | Error::UnknownVariable { .. }
+        | Error::RepeatedVariable { .. }
+        | Error::Characteristic { .. }
+        | Error::Overflow { .. }
+        | Error::Size
+        | Error::NoInverse { .. }
+        | Error::Order { .. }
+        | Error::Memory
+        | Error::Clock
+        | Error::Misfit { .. }
+        | Error::Drops { .. }
+        | Error::NotBuilt { .. }
+        | Error::Unsupported { .. }
+        | Error::Threads
+        | Error::Rejected { .. }
+        | Error::Ring { .. } => None,
+    }
+}
+
 /// The `round` lines of the plain runs: those after a `run` line whose
 /// engine is `plain`.
 pub(crate) fn plain_rounds(lines: &[Line]) -> Vec<&Line> {
@@ -610,4 +682,113 @@ pub(crate) fn systems(p: u64, seeds: u64, cubics: u64) -> Vec<String> {
         .collect();
     texts.extend((0..cubics).map(|seed| dense(3, 3, p, seed)));
     texts
+}
+
+/// The variables the first key holds on lanes of `bits` bits, the last
+/// ones after the degree's lane, and the lanes of a word.
+pub(crate) fn per_key(bits: u32) -> (usize, usize) {
+    ((KEY_BITS / bits) as usize - 1, (64 / bits) as usize)
+}
+
+/// Exponents of n variables of total degree `degree`, spread over the
+/// variables `from..to` alone: monomials of one set agree in their degree
+/// and in every variable outside the window, so their keys agree wherever
+/// the key reads no variable of the window.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "each draw lies below the window's width, a count of variables"
+)]
+fn in_window(
+    r: &mut Xoshiro256PlusPlus,
+    n: usize,
+    from: usize,
+    to: usize,
+    degree: u32,
+) -> Vec<u32> {
+    let mut e = vec![0u32; n];
+    for _ in 0..degree {
+        let i = from + (r.next_u64() % (to - from) as u64) as usize;
+        e[i] += 1;
+    }
+    e
+}
+
+/// A table on n variables holding `count` drawn monomials of each window
+/// in `windows`, at degree `degree`, distinct: their ids, and the windows'
+/// sets of ids, each shuffled.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "each draw lies below a set's length"
+)]
+pub(crate) fn windows<M: Format>(
+    n: usize,
+    windows: &[(usize, usize)],
+    degree: u32,
+    count: usize,
+    seed: u64,
+) -> (Table<M>, Vec<Vec<MonoId>>) {
+    let mut t = Table::new(M::new(n), &mut rng(seed));
+    let mut r = rng(seed ^ 0x7469);
+    let mut sets = Vec::new();
+    for &(from, to) in windows {
+        let mut ids: Vec<MonoId> = (0..count)
+            .map(|_| {
+                t.intern(
+                    &in_window(&mut r, n, from, to, degree),
+                    &mut Budget::unbounded(),
+                )
+                .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for i in (1..ids.len()).rev() {
+            let j = (r.next_u64() % (i as u64 + 1)) as usize;
+            ids.swap(i, j);
+        }
+        sets.push(ids);
+    }
+    (t, sets)
+}
+
+/// The checker's verdict, in the exact mode and in `order`, on the basis
+/// `polys` over `field` in `table` of the instance `text`, with the
+/// derivation of `rows` in `cof`: the structures the call's checker reads,
+/// built from the engine's own.
+#[cfg(feature = "checker")]
+pub(crate) fn verdict_of<F, M, D, C>(
+    text: &str,
+    order: &crate::checker::Order,
+    table: &Table<M>,
+    field: &F,
+    polys: &[crate::poly::Poly<F, D>],
+    rows: &[C::Element],
+    cof: &C,
+) -> crate::checker::Verdict
+where
+    F: Field,
+    M: Format,
+    D: crate::module::Module,
+    C: crate::cofactors::Cofactors<F, M>,
+{
+    let unbounded = || Budget::unbounded();
+    let header = Header::read(text, &mut unbounded()).unwrap();
+    let instance = header.instance(&mut unbounded()).unwrap();
+    let basis = crate::terms::of_polys(table, field, polys.iter(), &mut unbounded()).unwrap();
+    let image = cof
+        .derivation_image(rows, &mut unbounded())
+        .unwrap()
+        .expect("a tracked derivation");
+    let derivation = crate::terms::Derivation::of_image(image, table.format().variables())
+        .expect("no limit refuses room");
+    crate::checker::check_polled(
+        &instance,
+        &basis,
+        &derivation,
+        order,
+        crate::checker::Mode::Exact,
+        &mut || false,
+    )
+    .unwrap_or_else(|e| panic!("the checker cannot read the result: {e:?}"))
+    .expect("a poll that never stops does not stop the check")
 }

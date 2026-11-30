@@ -244,7 +244,7 @@ fn carried_basis(call: &mut Call, carried: Carried<Gf31, Rank1, ()>) -> String {
         &mut Budget::unbounded(),
         &mut Stats::default(),
         &mut NoLearner,
-        1,
+        Some(1),
     )
     .unwrap();
     call.text_of(&elements)
@@ -289,7 +289,7 @@ fn a_carried_run_gives_the_plain_basis() {
                     &mut Budget::unbounded(),
                     &mut Stats::default(),
                     &mut NoLearner,
-                    1,
+                    Some(1),
                 )
                 .unwrap();
                 if basis.iter().any(|(g, ())| call.table.degree(g.lead()) == 0) {

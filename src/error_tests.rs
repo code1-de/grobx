@@ -3,26 +3,34 @@
 
 use std::collections::BTreeSet;
 
-use crate::Error;
+use crate::{BadGenerator, Error, Place, Stats, Stop};
 
 /// One error of every variant, each with its name and the values its message must carry.
 fn every() -> Vec<(Error, &'static str, Vec<&'static str>)> {
     vec![
         (
             Error::Syntax {
-                line: 7,
+                place: Place::Line(7),
                 expected: "a comma",
             },
             "Syntax",
-            vec!["7", "a comma"],
+            vec!["line 7", "a comma"],
+        ),
+        (
+            Error::Syntax {
+                place: Place::Generator(BadGenerator::new(12, "x+")),
+                expected: "a term",
+            },
+            "Syntax",
+            vec!["generator 12: x+", "a term"],
         ),
         (
             Error::UnknownVariable {
-                line: 8,
+                at: BadGenerator::new(8, "x*zz"),
                 name: "zz".to_string(),
             },
             "UnknownVariable",
-            vec!["8", "zz"],
+            vec!["generator 8: x*zz", "variable zz"],
         ),
         (
             Error::RepeatedVariable {
@@ -38,10 +46,29 @@ fn every() -> Vec<(Error, &'static str, Vec<&'static str>)> {
             "Characteristic",
             vec!["12"],
         ),
-        (Error::Overflow { line: Some(9) }, "Overflow", vec!["9"]),
-        (Error::Overflow { line: None }, "Overflow", vec![]),
+        (
+            Error::Overflow {
+                at: Some(BadGenerator::new(9, "x^9")),
+            },
+            "Overflow",
+            vec!["generator 9: x^9"],
+        ),
+        (Error::Overflow { at: None }, "Overflow", vec![]),
         (Error::Size, "Size", vec![]),
-        (Error::NoInverse { line: 10 }, "NoInverse", vec!["10"]),
+        (
+            Error::NoInverse {
+                at: BadGenerator::new(10, "1/0"),
+            },
+            "NoInverse",
+            vec!["generator 10: 1/0"],
+        ),
+        (
+            Error::Ring {
+                at: BadGenerator::new(13, "y"),
+            },
+            "Ring",
+            vec!["generator 13: y", "ring"],
+        ),
         (
             Error::Order {
                 name: "block:9".to_string(),
@@ -66,6 +93,34 @@ fn every() -> Vec<(Error, &'static str, Vec<&'static str>)> {
             "NotBuilt",
             vec!["checker"],
         ),
+        (
+            Error::Unsupported {
+                what: "terms over Q",
+            },
+            "Unsupported",
+            vec!["terms over Q"],
+        ),
+        (Error::Threads, "Threads", vec![]),
+        (
+            Error::Stopped {
+                stop: Stop::Cancel,
+                stats: Stats::default(),
+                report: None,
+                sink_error: None,
+            },
+            "Stopped",
+            vec!["cancel"],
+        ),
+        (
+            Error::Rejected {
+                flaw: "element 12".to_string(),
+                stats: Stats::default(),
+                report: None,
+                sink_error: None,
+            },
+            "Rejected",
+            vec!["element 12"],
+        ),
     ]
 }
 
@@ -78,6 +133,35 @@ fn every_variant_names_itself() {
             failures.push(format!("{error:?}: {got}", got = error.name()));
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// `generator_mut` gives the generator of every error that a generator
+/// causes and of no other, its message ends with that generator and names no
+/// line, and a replaced generator is the one it writes.
+#[test]
+fn generator_mut_gives_the_generator_of_the_message() {
+    let mut failures = Vec::new();
+    let mut found = BTreeSet::new();
+    for (mut error, _, _) in every() {
+        let message = error.to_string();
+        let Some(at) = error.generator_mut() else {
+            if message.contains("generator ") {
+                failures.push(format!("{error:?} hides its generator: {message}"));
+            }
+            continue;
+        };
+        found.insert(at.index);
+        if !message.ends_with(&at.to_string()) || message.contains("line") {
+            failures.push(format!("{at:?}: {message}"));
+        }
+        *at = BadGenerator::new(at.index, "replaced");
+        let message = error.to_string();
+        if !message.ends_with(": replaced") {
+            failures.push(format!("{error:?} writes {message}"));
+        }
+    }
+    assert_eq!(found, BTreeSet::from([8, 9, 10, 12, 13]));
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

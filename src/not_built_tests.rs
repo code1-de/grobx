@@ -1,9 +1,12 @@
-//! A call that asks for the cofactors or the checker in a build without
-//! the feature that computes them is refused with `Error::NotBuilt`
-//! (`call::built`); a build with the feature returns them. The test runs
-//! in every build of the features, so that `cargo test --lib not_built`
-//! under `--no-default-features` and under
-//! `--no-default-features --features cofactors` checks the refusals.
+//! A call that asks for the cofactors, the checker, or threads other than
+//! one in a build without the feature that provides them is refused with
+//! `Error::NotBuilt` (`call::built`); a build with the feature returns
+//! them. The test runs in every build of the features, so that
+//! `cargo test --lib not_built` under `--no-default-features`, under
+//! `--no-default-features --features cofactors`, and under
+//! `--no-default-features --features threads` checks the refusals.
+
+use std::num::NonZeroUsize;
 
 use crate::{CheckerMode, Error, MonomialOrder, Params, Threads, groebner};
 
@@ -11,13 +14,23 @@ use crate::{CheckerMode, Error, MonomialOrder, Params, Threads, groebner};
 /// header is read, and the checker runs in `Run::finish` and in the lift.
 const TEXTS: [&str; 2] = ["x,y\n65521\nx^2-y,\ny^2-x\n", "x,y\n0\nx^2-y,\ny^2-x\n"];
 
-/// The feature a call refuses for, the cofactors' first, by the features
-/// of this build.
-fn refused(cofactors: bool, checker: Option<CheckerMode>) -> Option<&'static str> {
+/// The feature a call refuses for, the cofactors' first, then the
+/// checker's, by the features of this build.
+fn refused(
+    cofactors: bool,
+    checker: Option<CheckerMode>,
+    threads: Threads,
+) -> Option<&'static str> {
+    let many = match threads {
+        Threads::Count(n) => n > NonZeroUsize::MIN,
+        Threads::All => true,
+    };
     if cofactors && !cfg!(feature = "cofactors") {
         Some("cofactors")
     } else if checker.is_some() && !cfg!(feature = "checker") {
         Some("checker")
+    } else if many && !cfg!(feature = "threads") {
+        Some("threads")
     } else {
         None
     }
@@ -27,27 +40,31 @@ fn refused(cofactors: bool, checker: Option<CheckerMode>) -> Option<&'static str
 fn built_refuses_what_the_build_leaves_out() {
     let mut failures = Vec::new();
     let exact = Some(CheckerMode::Exact);
+    let two = Threads::Count(NonZeroUsize::MIN.saturating_add(1));
     for text in TEXTS {
         for (cofactors, checker) in [(false, None), (true, None), (false, exact), (true, exact)] {
-            let mut params = Params::new(MonomialOrder::Grevlex, Threads::All, 1);
-            params.cofactors = cofactors;
-            params.checker = checker;
-            let case = format!("{text:?} cofactors={cofactors} checker={checker:?}");
-            match (groebner(text, &params), refused(cofactors, checker)) {
-                (Err(Error::NotBuilt { feature }), Some(want)) if feature == want => {}
-                (Ok(outcome), None) => {
-                    if outcome.basis.is_none() {
-                        failures.push(format!("{case}: no basis"));
+            for threads in [Threads::Count(NonZeroUsize::MIN), two, Threads::All] {
+                let mut params = Params::new(MonomialOrder::Grevlex, threads, 1);
+                params.options.cofactors = cofactors;
+                params.options.checker = checker;
+                let case =
+                    format!("{text:?} cofactors={cofactors} checker={checker:?} {threads:?}");
+                match (
+                    groebner(text, &params),
+                    refused(cofactors, checker, threads),
+                ) {
+                    (Err(Error::NotBuilt { feature }), Some(want)) if feature == want => {}
+                    // An outcome holds a basis, certified where the checker was asked.
+                    (Ok(outcome), None) => {
+                        let got = &outcome.cofactors;
+                        if got.is_some() != cofactors {
+                            failures.push(format!("{case}: cofactors {got:?}"));
+                        }
                     }
-                    let (got, certified) = (&outcome.cofactors, outcome.certified);
-                    if got.is_some() != cofactors {
-                        failures.push(format!("{case}: cofactors {got:?}"));
-                    }
-                    if certified != checker.map(|_| true) {
-                        failures.push(format!("{case}: certified {certified:?}"));
+                    (got, want) => {
+                        failures.push(format!("{case}: {got:?}, refused for {want:?}"));
                     }
                 }
-                (got, want) => failures.push(format!("{case}: {got:?}, refused for {want:?}")),
             }
         }
     }

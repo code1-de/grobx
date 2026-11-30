@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::f4::{CARRY_LEAST, LARGE_LEAST};
 use crate::shared_tests::systems;
-use crate::{Params, Stop, Threads};
+use crate::{Error, Params, Stop, Threads};
 
 /// The primes of test 5: below the combinations' bound, 65521, 2^31 − 1,
 /// the least prime past 2^31, whose field is `Gf64`, and ℚ.
@@ -41,13 +41,13 @@ fn params(order: &str, seed: u64, signatures: bool) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         seed,
     );
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
 /// The basis text of the call, with the large-round test reading every
 /// round that made an element and every handover carried.
-fn carried(text: &str, params: &Params) -> Option<String> {
+fn carried(text: &str, params: &Params) -> String {
     LARGE_LEAST.set(Some(1));
     CARRY_LEAST.set(Some(0));
     let outcome = crate::groebner(text, params);
@@ -57,7 +57,7 @@ fn carried(text: &str, params: &Params) -> Option<String> {
 }
 
 /// The basis text of the call with the signatures off.
-fn plain(text: &str, order: &str, seed: u64) -> Option<String> {
+fn plain(text: &str, order: &str, seed: u64) -> String {
     crate::groebner(text, &params(order, seed, false))
         .unwrap_or_else(|e| panic!("{e:?}\n{text}"))
         .basis
@@ -96,19 +96,22 @@ fn the_edge_cases() {
                     "{case}, p {p}, {order}"
                 );
                 let mut bounded = params(order, 1, true);
-                bounded.deadline = Some(Duration::ZERO);
+                bounded.options.deadline = Some(Duration::ZERO);
                 LARGE_LEAST.set(Some(1));
                 CARRY_LEAST.set(Some(0));
-                let outcome = crate::groebner(&text, &bounded);
+                let got = crate::groebner(&text, &bounded);
                 LARGE_LEAST.set(None);
                 CARRY_LEAST.set(None);
-                let outcome = outcome.unwrap_or_else(|e| panic!("{case}: {e:?}"));
-                assert_eq!(
-                    outcome.stopped,
-                    Some(Stop::Deadline),
-                    "{case}, p {p}, {order}"
+                assert!(
+                    matches!(
+                        got,
+                        Err(Error::Stopped {
+                            stop: Stop::Deadline,
+                            ..
+                        })
+                    ),
+                    "{case}, p {p}, {order}: {got:?}"
                 );
-                assert_eq!(outcome.basis, None, "{case}, p {p}, {order}");
             }
         }
     }

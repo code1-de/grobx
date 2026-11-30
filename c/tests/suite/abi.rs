@@ -63,12 +63,12 @@ fn the_header_matches_the_library() {
             offset_of!(grobx_params, checker).to_string(),
         ),
         (
-            "grobx_params.points",
-            offset_of!(grobx_params, points).to_string(),
+            "grobx_params.error",
+            offset_of!(grobx_params, error).to_string(),
         ),
         (
-            "grobx_params.cofactors",
-            offset_of!(grobx_params, cofactors).to_string(),
+            "grobx_params.flags",
+            offset_of!(grobx_params, flags).to_string(),
         ),
         ("sizeof grobx_result", size_of::<grobx_result>().to_string()),
         (
@@ -84,16 +84,16 @@ fn the_header_matches_the_library() {
             offset_of!(grobx_result, stopped).to_string(),
         ),
         (
-            "grobx_result.certified",
-            offset_of!(grobx_result, certified).to_string(),
-        ),
-        (
             "grobx_result.flaw",
             offset_of!(grobx_result, flaw).to_string(),
         ),
         (
             "grobx_result.error",
             offset_of!(grobx_result, error).to_string(),
+        ),
+        (
+            "grobx_result.flags",
+            offset_of!(grobx_result, flags).to_string(),
         ),
         ("GROBX_OK", GROBX_OK.to_string()),
         ("GROBX_SYNTAX", GROBX_SYNTAX.to_string()),
@@ -113,21 +113,25 @@ fn the_header_matches_the_library() {
         ("GROBX_SIZE", GROBX_SIZE.to_string()),
         ("GROBX_DROPS", GROBX_DROPS.to_string()),
         ("GROBX_NOT_BUILT", GROBX_NOT_BUILT.to_string()),
+        ("GROBX_THREADS", GROBX_THREADS.to_string()),
+        ("GROBX_UNSUPPORTED", GROBX_UNSUPPORTED.to_string()),
+        ("GROBX_FLAGS", GROBX_FLAGS.to_string()),
+        ("GROBX_COFACTORS", GROBX_COFACTORS.to_string()),
+        ("GROBX_REPORT", GROBX_REPORT.to_string()),
+        ("GROBX_EXACT_REDUCTION", GROBX_EXACT_REDUCTION.to_string()),
+        ("GROBX_STOPPED", GROBX_STOPPED.to_string()),
+        ("GROBX_REJECTED", GROBX_REJECTED.to_string()),
         ("GROBX_NONE", GROBX_NONE.to_string()),
         ("GROBX_GREVLEX", GROBX_GREVLEX.to_string()),
         ("GROBX_LEX", GROBX_LEX.to_string()),
         ("GROBX_BLOCK", GROBX_BLOCK.to_string()),
         ("GROBX_DEGLEX", GROBX_DEGLEX.to_string()),
         ("GROBX_CHECKER_OFF", GROBX_CHECKER_OFF.to_string()),
-        ("GROBX_CHECKER_EXACT", GROBX_CHECKER_EXACT.to_string()),
-        ("GROBX_CHECKER_CHEAP", GROBX_CHECKER_CHEAP.to_string()),
+        ("GROBX_CHECKER_ON", GROBX_CHECKER_ON.to_string()),
         ("GROBX_STOP_NONE", GROBX_STOP_NONE.to_string()),
         ("GROBX_STOP_DEADLINE", GROBX_STOP_DEADLINE.to_string()),
         ("GROBX_STOP_CANCEL", GROBX_STOP_CANCEL.to_string()),
         ("GROBX_STOP_MEMORY", GROBX_STOP_MEMORY.to_string()),
-        ("GROBX_UNCHECKED", GROBX_UNCHECKED.to_string()),
-        ("GROBX_REJECTED", GROBX_REJECTED.to_string()),
-        ("GROBX_CERTIFIED", GROBX_CERTIFIED.to_string()),
     ];
     assert_eq!(header.len(), library.len(), "{header:?}");
     for (name, value) in library {

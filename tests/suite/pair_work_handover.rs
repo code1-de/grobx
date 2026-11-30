@@ -9,11 +9,10 @@
 use std::fmt::Write;
 
 use grobx::{Outcome, Params};
-use grobx_checker::Mode;
 
 use crate::common::systems::Q_BOUND;
 use crate::common::{
-    self, EDGE_BASES, P, P31, Rng, assert_accepted, params, params_in, reported, run,
+    self, EDGE_BASES, P, P31, Rng, checked, params, params_in, reported, run, run_certified,
     with_cofactors,
 };
 use crate::orders::{accepted_in, assert_canonical};
@@ -84,7 +83,7 @@ fn system(p: u64, seed: u64) -> String {
 /// `params` with signatures off.
 pub(crate) fn unsigned(params: Params) -> Params {
     let mut params = params;
-    params.signatures = false;
+    params.options.signatures = false;
     params
 }
 
@@ -205,10 +204,9 @@ pub(crate) fn handed_by_pair_work(case: &str, outcome: &Outcome) -> bool {
 }
 
 /// Test 4: the edge cases over 65521, 7, and 2^31 − 1 in grevlex,
-/// signatures on and off, with the report, and with cofactors and the
-/// checker in the exact mode; in lex and `block:1`; and over ℚ in grevlex:
-/// each basis canonical and accepted, and over 65521 in grevlex as
-/// written.
+/// signatures on and off, with the report, and with the exact checker; in
+/// lex and `block:1`; and over ℚ in grevlex: each basis canonical and
+/// certified, and over 65521 in grevlex as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
@@ -216,23 +214,22 @@ fn the_edge_cases() {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
                 let mut plain = reported(params(0x9a17));
-                plain.signatures = signatures;
+                plain.options.signatures = signatures;
                 let outcome = run(&text, &plain);
                 let name = format!("{case} over {p}, signatures {signatures}");
                 assert!(!handed_by_pair_work(&name, &outcome), "{name}");
-                let basis = outcome.basis.unwrap();
-                let mut params = with_cofactors(0x9a17);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
-                assert_eq!(outcome.basis.as_deref(), Some(basis.as_str()), "{name}");
+                let basis = outcome.basis;
+                let mut params = checked(0x9a17);
+                params.options.signatures = signatures;
+                let outcome = run_certified(&text, &params);
+                assert_eq!(outcome.basis, basis, "{name}");
                 assert_canonical(&name, &text, &basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
             }
             for order in ["lex", "block:1"] {
-                accepted_in(&format!("{case} over {p}"), &text, order, Mode::Exact);
+                accepted_in(&format!("{case} over {p}"), &text, order);
             }
         }
         let text = format!("x,y,z\n0\n{generators}\n");
@@ -243,8 +240,7 @@ fn the_edge_cases() {
 /// Test 5, pair-work-handover.1, .2, and .4 to .6, and pair-work-ratio.1:
 /// binomial systems over 65521 and 2^31 − 1, 16 seeds each, in grevlex.
 /// Each basis with signatures is the one without, canonical, and the one
-/// with cofactors, which the checker
-/// accepts in the exact mode. Every `handover` line that names the
+/// with the exact checker, which certifies it. Every `handover` line that names the
 /// pair-work test agrees with its round's counts, and at least 12 calls
 /// at each prime hand over at a round whose counts it hands over by: by
 /// it, or by the early, the gap, or the outgrown test before it
@@ -260,13 +256,12 @@ fn binomial_systems_hand_over_by_the_pair_work() {
             let case = format!("binomials over {p}, seed {seed}");
             let outcome = run(&text, &reported(params(seed)));
             handed += usize::from(handed_by_pair_work(&case, &outcome));
-            let basis = outcome.basis.unwrap();
+            let basis = outcome.basis;
             let off = run(&text, &unsigned(params(seed)));
-            assert_eq!(off.basis.as_deref(), Some(basis.as_str()), "{case}");
+            assert_eq!(off.basis, basis, "{case}");
             assert_canonical(&case, &text, &basis, "grevlex");
-            let with = run(&text, &with_cofactors(seed));
-            assert_eq!(with.basis.as_deref(), Some(basis.as_str()), "{case}");
-            assert_accepted(&case, &text, &with, Mode::Exact);
+            let with = run_certified(&text, &checked(seed));
+            assert_eq!(with.basis, basis, "{case}");
         }
         assert!(
             handed >= 12,
@@ -308,9 +303,9 @@ fn binomial_systems_over_seven() {
         let case = format!("binomials over 7, seed {seed}");
         let outcome = run(&text, &reported(params(seed)));
         handed_by_pair_work(&case, &outcome);
-        let basis = outcome.basis.unwrap();
+        let basis = outcome.basis;
         let off = run(&text, &unsigned(params(seed)));
-        assert_eq!(off.basis.as_deref(), Some(basis.as_str()), "{case}");
+        assert_eq!(off.basis, basis, "{case}");
         assert_canonical(&case, &text, &basis, "grevlex");
     }
 }
@@ -328,12 +323,12 @@ fn binomial_systems_over_q() {
         let case = format!("binomials over ℚ, seed {seed}");
         let outcome = run(&text, &reported(params(seed)));
         handed += usize::from(handed_by_pair_work(&case, &outcome));
-        let basis = outcome.basis.unwrap();
+        let basis = outcome.basis;
         let off = run(&text, &unsigned(params(seed)));
-        assert_eq!(off.basis.as_deref(), Some(basis.as_str()), "{case}");
+        assert_eq!(off.basis, basis, "{case}");
         assert_canonical_q(&case, &text, &basis, "grevlex");
         let with = accepted_q(&case, &text, "grevlex");
-        assert_eq!(with.basis.as_deref(), Some(basis.as_str()), "{case}");
+        assert_eq!(with.basis, basis, "{case}");
     }
     assert!(
         handed >= 4,
@@ -383,7 +378,7 @@ fn binomial_systems_outside_grevlex() {
             let on = run(&text, &params_in(order, seed));
             let off = run(&text, &unsigned(params_in(order, seed)));
             assert_eq!(on.basis, off.basis, "{case}");
-            assert_canonical(&case, &text, on.basis.as_deref().unwrap(), order);
+            assert_canonical(&case, &text, &on.basis, order);
         }
     }
 }

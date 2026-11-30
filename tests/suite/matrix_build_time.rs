@@ -1,39 +1,35 @@
 //! matrix-build-time, the item's test code: calls whose matrices are built
 //! by `Table::row_products` and by the reducer searches that test their
 //! masks eight at a time (matrix-build-time.1 to .8), over GF(p) and ℚ, in
-//! grevlex, lex, and a block order, with cofactors, in formats of one to
+//! grevlex, lex, and a block order, with the checker, in formats of one to
 //! five words and past the degree bounds of `Dense8` and `Dense16`
 //! (plan.md, _Test code_, 5 and 6).
 
-use grobx_checker::Mode;
-
-use crate::common::{EDGE_BASES, P, P31, assert_accepted, params, run, with_cofactors};
+use crate::common::{EDGE_BASES, P, P31, checked, params, run, run_certified};
 use crate::orders::{accepted_in, assert_canonical};
 use crate::q::accepted_q;
 
 /// Test 5: the edge cases over 65521 and 2^31 − 1 in grevlex, signatures
-/// on and off, with cofactors and the checker in the exact mode, in lex and
-/// `block:1`, and over ℚ in grevlex and lex: each basis canonical and
-/// accepted, and over 65521 in grevlex as written.
+/// on and off, with the exact checker, in lex and `block:1`, and over ℚ in
+/// grevlex and lex: each basis canonical and certified, and over 65521 in
+/// grevlex as written.
 #[test]
 fn the_edge_cases() {
     for (case, generators, want) in EDGE_BASES {
         for p in [P, P31] {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
-                let mut params = with_cofactors(0x0b20);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
-                let basis = outcome.basis.as_deref().unwrap();
+                let mut params = checked(0x0b20);
+                params.options.signatures = signatures;
+                let basis = run_certified(&text, &params).basis;
                 let name = format!("{case} over {p}, signatures {signatures}");
-                assert_canonical(&name, &text, basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
+                assert_canonical(&name, &text, &basis, "grevlex");
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
             }
             for order in ["lex", "block:1"] {
-                accepted_in(&format!("{case} over {p}"), &text, order, Mode::Exact);
+                accepted_in(&format!("{case} over {p}"), &text, order);
             }
         }
         let text = format!("x,y,z\n0\n{generators}\n");
@@ -100,7 +96,7 @@ fn past(n: usize, p: u64, e: u64) -> String {
 
 /// Test 6: systems on 1 to 40 variables, one to five words of `Dense8`,
 /// over 65521 and 2^31 − 1, signatures on and off, the same basis with
-/// cofactors and accepted in the exact mode, and over ℚ accepted; and on 2,
+/// the checker and certified by it, and over ℚ certified; and on 2,
 /// 5, and 9 variables past the degree bounds of `Dense8` and `Dense16`,
 /// the runs that go on in `Dense16`'s one to three words and `Dense32`'s
 /// one, three, and five.
@@ -111,16 +107,15 @@ fn every_word_count() {
             let text = chain(n, p);
             let mut bases = Vec::new();
             for signatures in [true, false] {
-                let mut params = with_cofactors(0x0b21);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
+                let mut params = checked(0x0b21);
+                params.options.signatures = signatures;
+                let outcome = run_certified(&text, &params);
                 let name = format!("{n} variables over {p}, signatures {signatures}");
-                assert_canonical(&name, &text, outcome.basis.as_deref().unwrap(), "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
-                bases.push(outcome.basis.unwrap());
+                assert_canonical(&name, &text, &outcome.basis, "grevlex");
+                bases.push(outcome.basis);
                 let mut plain = params.clone();
-                plain.cofactors = false;
-                bases.push(run(&text, &plain).basis.unwrap());
+                plain.options.checker = None;
+                bases.push(run(&text, &plain).basis);
             }
             assert!(
                 bases.windows(2).all(|w| w[0] == w[1]),
@@ -136,16 +131,11 @@ fn every_word_count() {
                 let mut bases = Vec::new();
                 for signatures in [true, false] {
                     let mut params = params(0x0b22);
-                    params.signatures = signatures;
-                    bases.push(run(&text, &params).basis.unwrap());
+                    params.options.signatures = signatures;
+                    bases.push(run(&text, &params).basis);
                 }
-                let outcome = accepted_in(
-                    &format!("{n} variables, e = {e}"),
-                    &text,
-                    "grevlex",
-                    Mode::Exact,
-                );
-                bases.push(outcome.basis.unwrap());
+                let outcome = accepted_in(&format!("{n} variables, e = {e}"), &text, "grevlex");
+                bases.push(outcome.basis);
                 assert!(
                     bases.windows(2).all(|w| w[0] == w[1]),
                     "{n} variables over {p}, e = {e}: the runs differ"

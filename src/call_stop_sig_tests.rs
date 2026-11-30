@@ -77,7 +77,7 @@ fn the_queue_drops_its_repeats() {
             monomial: monos[below(&mut r, monos.len() as u64) as usize],
             index: below(&mut r, 3) as u32,
         };
-        q.push(&t, s);
+        q.push(&t, s).expect("no ceiling refuses a test's room");
         pushed.insert((s.index, s.monomial));
     }
     let mut popped = Vec::new();

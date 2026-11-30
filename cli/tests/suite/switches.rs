@@ -5,7 +5,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -37,17 +37,15 @@ fn params(order: &str, threads: usize, seed: u64) -> Params {
 
 fn cases() -> Vec<Case> {
     let mut block = params("block:1", 1, 7);
-    block.checker = Some(CheckerMode::Cheap {
-        points: NonZeroU32::new(4).unwrap(),
-    });
-    block.cofactors = true;
+    block.options.checker = CheckerMode::from_error(1e-20);
+    block.options.cofactors = true;
     let mut bounded = params("grevlex", 1, 9);
-    bounded.checker = Some(CheckerMode::Exact);
-    bounded.cofactors = true;
-    bounded.deadline = Some(Duration::from_millis(600_000));
-    bounded.memory = Some(1 << 40);
+    bounded.options.checker = Some(CheckerMode::Exact);
+    bounded.options.cofactors = true;
+    bounded.options.deadline = Some(Duration::from_millis(600_000));
+    bounded.options.memory = Some(1 << 40);
     let mut cofactors = params("grevlex", 1, 0);
-    cofactors.cofactors = true;
+    cofactors.options.cofactors = true;
     vec![
         // The defaults, grevlex and one thread, over GF(p).
         Case {
@@ -67,11 +65,11 @@ fn cases() -> Vec<Case> {
             output: None,
             params: params("lex", 0, 5),
         },
-        // A block order, the cheap checker, every value after `=`.
+        // A block order, the checker at an error bound, every value after `=`.
         Case {
             name: "block-p",
             text: random_square(65521, 3),
-            args: &["--order=block:1", "--seed=7", "--checker=4"],
+            args: &["--order=block:1", "--seed=7", "--checker=1e-20"],
             cofactors: Some("--cofactors="),
             output: None,
             params: block,
@@ -84,7 +82,7 @@ fn cases() -> Vec<Case> {
                 "--seed",
                 "9",
                 "--checker",
-                "exact",
+                "0",
                 "--deadline",
                 "600000",
                 "--memory",
@@ -143,7 +141,7 @@ fn every_switch_matches_the_crate() {
     for (i, case) in cases().iter().enumerate() {
         let text = case.text.as_str();
         let expected = crate_call(text, &case.params);
-        let basis = expected.basis.clone().expect("the crate's call finishes");
+        let basis = expected.basis.clone();
         assert_eq!(expected.cofactors.is_some(), case.cofactors.is_some());
         for way in ["path", "stdin", "dash"] {
             let dir = scratch(&format!("every-switch-{i}-{way}"));
@@ -162,7 +160,7 @@ fn every_switch_matches_the_crate() {
                 args = case.args
             );
             assert_eq!(ran.code(), 0, "{what}: {ran:?}");
-            assert_eq!(ran.stderr, verdict(&expected), "{what}");
+            assert_eq!(ran.stderr, verdict(&case.params), "{what}");
             match case.output {
                 Some(_) => {
                     assert_eq!(ran.stdout, "", "{what}");
@@ -198,10 +196,10 @@ fn the_edge_cases_match_the_crate() {
         for (i, (vars, generators, order)) in cases.iter().enumerate() {
             let text = format!("{vars}\n{characteristic}\n{generators}");
             let mut p = params(order, 1, 11);
-            p.checker = Some(CheckerMode::Exact);
-            p.cofactors = true;
+            p.options.checker = Some(CheckerMode::Exact);
+            p.options.cofactors = true;
+            // `crate_call` returns only what the checker accepted.
             let expected = crate_call(&text, &p);
-            assert_eq!(expected.certified, Some(true), "{text:?}");
             let dir = scratch(&format!("edge-{characteristic}-{i}"));
             let cofactors = dir.join("cofactors.txt");
             let ran = grobx(
@@ -211,14 +209,14 @@ fn the_edge_cases_match_the_crate() {
                     "--seed".into(),
                     "11".into(),
                     "--checker".into(),
-                    "exact".into(),
+                    "0".into(),
                     "--cofactors".into(),
                     cofactors.clone().into_os_string(),
                 ],
                 &text,
             );
             assert_eq!(ran.code(), 0, "{text:?}: {ran:?}");
-            assert_eq!(Some(ran.stdout), expected.basis, "{text:?}");
+            assert_eq!(ran.stdout, expected.basis, "{text:?}");
             assert_eq!(ran.stderr, "grobx: checker: certified\n", "{text:?}");
             assert_eq!(
                 Some(fs::read_to_string(&cofactors).unwrap()),
@@ -267,7 +265,7 @@ fn memory_takes_a_suffix() {
         ("16777215T", 16_777_215 << 40),
     ] {
         let r = run(&["--seed", "1", "--memory", value]);
-        assert_eq!(r.params.memory, Some(bytes), "{value}");
+        assert_eq!(r.params.options.memory, Some(bytes), "{value}");
     }
 }
 
@@ -276,20 +274,21 @@ fn the_switches_fill_the_params() {
     let r = run(&["--seed", "1"]);
     let p = &r.params;
     assert_eq!(p.order, MonomialOrder::Grevlex);
-    assert_eq!(p.threads, Threads::Count(NonZeroUsize::MIN));
-    assert_eq!(p.seed, 1);
+    assert_eq!(p.options.threads, Threads::All);
+    assert_eq!(p.options.seed, 1);
     assert!(!r.drawn);
     assert_eq!(r.args, ["--seed", "1"]);
-    assert_eq!(p.deadline, None);
-    assert!(p.cancel.is_none());
-    assert_eq!(p.memory, None);
-    assert_eq!(p.checker, None);
-    assert!(!p.cofactors);
-    assert!(p.signatures);
+    assert_eq!(p.options.deadline, None);
+    assert!(p.options.cancel.is_none());
+    assert_eq!(p.options.memory, None);
+    assert_eq!(p.options.checker, None);
+    assert!(!p.options.cofactors);
+    assert!(p.options.signatures);
+    assert!(!p.options.exact_reduction);
     assert!(matches!(r.input, Input::Stdin));
     assert_eq!(r.output, None);
     assert_eq!(r.cofactors, None);
-    assert!(!p.report);
+    assert!(!p.options.report);
     assert_eq!(r.report, None);
 
     let spaced = [
@@ -304,7 +303,7 @@ fn the_switches_fill_the_params() {
         "--memory",
         "4096",
         "--checker",
-        "3",
+        "0",
         "--cofactors",
         "c.txt",
         "--output",
@@ -321,20 +320,18 @@ fn the_switches_fill_the_params() {
         let r = run(args);
         let p = &r.params;
         assert_eq!(p.order, MonomialOrder::Block(vec![2]), "{args:?}");
-        assert_eq!(p.threads, Threads::All, "{args:?}");
-        assert_eq!(p.seed, u64::MAX, "{args:?}");
-        assert_eq!(p.deadline, Some(Duration::from_millis(1500)), "{args:?}");
-        assert!(p.cancel.is_none(), "{args:?}");
-        assert_eq!(p.memory, Some(4096), "{args:?}");
+        assert_eq!(p.options.threads, Threads::All, "{args:?}");
+        assert_eq!(p.options.seed, u64::MAX, "{args:?}");
         assert_eq!(
-            p.checker,
-            Some(CheckerMode::Cheap {
-                points: NonZeroU32::new(3).unwrap()
-            }),
+            p.options.deadline,
+            Some(Duration::from_millis(1500)),
             "{args:?}"
         );
-        assert!(p.cofactors, "{args:?}");
-        assert!(p.signatures, "{args:?}");
+        assert!(p.options.cancel.is_none(), "{args:?}");
+        assert_eq!(p.options.memory, Some(4096), "{args:?}");
+        assert_eq!(p.options.checker, Some(CheckerMode::Exact), "{args:?}");
+        assert!(p.options.cofactors, "{args:?}");
+        assert!(p.options.signatures, "{args:?}");
         assert!(
             matches!(&r.input, Input::File(f) if f == &PathBuf::from("f.ms")),
             "{args:?}"
@@ -342,9 +339,13 @@ fn the_switches_fill_the_params() {
         assert_eq!(r.output, Some(PathBuf::from("b.txt")), "{args:?}");
         assert_eq!(r.cofactors, Some(PathBuf::from("c.txt")), "{args:?}");
     }
+    assert_eq!(
+        run(&["-O", "b.txt", "f.ms"]).output,
+        Some(PathBuf::from("b.txt"))
+    );
     let r = run(&[
         "--checker",
-        "exact",
+        "0.0",
         "--threads",
         "8",
         "--seed",
@@ -352,13 +353,16 @@ fn the_switches_fill_the_params() {
         "--memory",
         "0",
     ]);
-    assert_eq!(r.params.checker, Some(CheckerMode::Exact));
+    assert_eq!(r.params.options.checker, Some(CheckerMode::Exact));
     assert_eq!(
-        r.params.threads,
+        r.params.options.threads,
         Threads::Count(NonZeroUsize::new(8).unwrap())
     );
-    assert_eq!(r.params.memory, Some(0));
-    assert!(!r.params.cofactors);
+    assert_eq!(r.params.options.memory, Some(0));
+    assert!(!r.params.options.cofactors);
+    let r = run(&["--exact-reduction", "--seed", "3", "x.ms"]);
+    assert!(r.params.options.exact_reduction);
+    assert_eq!(r.params.options.seed, 3);
 
     for (value, ms) in [
         ("0s", 0),
@@ -370,7 +374,7 @@ fn the_switches_fill_the_params() {
     ] {
         let r = run(&["--deadline", value]);
         assert_eq!(
-            r.params.deadline,
+            r.params.options.deadline,
             Some(Duration::from_millis(ms)),
             "{value}"
         );
@@ -379,7 +383,7 @@ fn the_switches_fill_the_params() {
     // Two draws that agree come once in 2^64.
     let (a, b) = (run(&[]), run(&["f.ms"]));
     assert!(a.drawn && b.drawn);
-    assert_ne!(a.params.seed, b.params.seed);
+    assert_ne!(a.params.options.seed, b.params.options.seed);
     assert_eq!(b.args, ["f.ms"]);
 }
 
@@ -471,6 +475,7 @@ fn help_lists_every_switch() {
     }
     assert!(long.stdout.contains("-h,"));
     assert!(long.stdout.contains("-V,"));
+    assert!(long.stdout.contains("-O,"));
     let short = grobx(&["-h"], "");
     assert_eq!(
         (short.code(), &short.stdout, &short.stderr),

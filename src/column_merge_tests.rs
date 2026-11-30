@@ -13,7 +13,7 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 use crate::budget::Budget;
 use crate::field::Gf31;
 use crate::id::RowSource;
-use crate::matrix::{self, Buffers, KEPT_OFF, Matrix};
+use crate::matrix::{Buffers, KEPT_OFF, Matrix};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
@@ -21,7 +21,8 @@ use crate::poly::Basis;
 use crate::rebuilt_reducer_tests::{agree, element, halves, pair, reported, same, systems};
 use crate::split_piece_time_tests::EDGE;
 use crate::table::Table;
-use crate::{MonomialOrder, Stop};
+use crate::waves;
+use crate::{Error, MonomialOrder, Stop};
 
 fn budget() -> Budget {
     Budget::new(std::time::Instant::now(), &reported(MonomialOrder::Grevlex)).unwrap()
@@ -53,7 +54,7 @@ fn reference(
 ) -> Matrix {
     KEPT_OFF.set(true);
     let mut bufs: Buffers<Gf31> = Buffers::new();
-    let m = matrix::build(
+    let m = waves::build(
         table,
         basis,
         &Grevlex,
@@ -87,7 +88,7 @@ fn the_merged_columns_are_the_sorted_ones() {
     let mut bufs: Buffers<Gf31> = Buffers::new();
     for (k, given) in [first, second, third, fourth].iter().enumerate() {
         let round = u32::try_from(k).unwrap() + 1;
-        let m = matrix::build(
+        let m = waves::build(
             &mut table,
             &basis,
             &Grevlex,
@@ -154,7 +155,7 @@ fn the_calls_stay() {
     for order in ["grevlex", "lex", "block:2"] {
         let order: MonomialOrder = order.parse().unwrap();
         let mut params = reported(order.clone());
-        params.deadline = Some(Duration::from_secs(20));
+        params.options.deadline = Some(Duration::from_secs(20));
         // The system of 14 variables runs in grevlex alone: lex and the
         // block order take its keys by the unkeyed sort. The sparse systems
         // over ℚ compute in grevlex alone, their lift in lex combining
@@ -187,9 +188,17 @@ fn the_calls_stay() {
 #[test]
 fn a_stop_inside_a_build_with_kept_rows() {
     let mut params = reported(MonomialOrder::Grevlex);
-    params.deadline = Some(Duration::from_micros(300));
+    params.options.deadline = Some(Duration::from_micros(300));
     let text = chain14();
-    let outcome = crate::groebner(&text, &params).unwrap();
-    assert_eq!(outcome.stopped, Some(Stop::Deadline), "{outcome:?}");
-    assert!(outcome.basis.is_none());
+    let got = crate::groebner(&text, &params);
+    assert!(
+        matches!(
+            got,
+            Err(Error::Stopped {
+                stop: Stop::Deadline,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }

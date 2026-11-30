@@ -5,7 +5,7 @@
 
 #[cfg(test)]
 use std::cell::Cell;
-use std::cell::OnceCell;
+use std::fmt;
 use std::io;
 use std::mem::MaybeUninit;
 use std::num::NonZeroUsize;
@@ -16,8 +16,9 @@ use num_bigint::BigUint;
 use rand_core::SeedableRng;
 use rand_xoshiro::Xoshiro256PlusPlus;
 
+use crate::blocks;
 use crate::budget::{Budget, INVERSE, PROBE, Site};
-use crate::field::{Field, Gf2, Gf31, Gf64, U64_DIGITS, decimal_value};
+use crate::field::{Field, Gf2, Gf8, Gf31, Gf64, U64_DIGITS, decimal_value};
 use crate::id::MonoId;
 use crate::limbs;
 use crate::module::{Module, Rank1};
@@ -28,7 +29,8 @@ use crate::os;
 use crate::poly::Poly;
 use crate::sort;
 use crate::table::{LOAD, Limit, Table, monomial_units, multipliers, sum_hash, touched_units};
-use crate::{Error, Stop};
+use crate::terms::{Instance, Read};
+use crate::{BadGenerator, Error, Place, Stop};
 
 // q-lift.35 design-checked -- the test code's reader refuses characteristic 0 as before, not the generators over Q written monic (not measured)
 /// The instance's nonzero generators, each monic with its terms in
@@ -63,6 +65,7 @@ fn generators_in<M: Format>(text: &str) -> Result<String, Error> {
     let header = Header::read(text, &mut budget).map_err(Unread::unbounded)?;
     match header.field()? {
         Prime::Gf2(field) => generators_over::<M, _>(&header, field, &mut budget),
+        Prime::Gf8(field) => generators_over::<M, _>(&header, field, &mut budget),
         Prime::Gf31(field) => generators_over::<M, _>(&header, field, &mut budget),
         Prime::Gf64(field) => generators_over::<M, _>(&header, field, &mut budget),
     }
@@ -75,7 +78,7 @@ fn generators_over<M: Format, F: Field>(
     field: F,
     budget: &mut Budget,
 ) -> Result<String, Error> {
-    let format = M::new(header.names.len());
+    let format = M::new(header.variables);
     // No call, so no seed: the multipliers decide no result.
     let mut table = Table::new(format, &mut Xoshiro256PlusPlus::seed_from_u64(NO_SEED));
     let mut polys: Vec<Poly<F, Rank1>> = header
@@ -107,29 +110,71 @@ fn generators_over<M: Format, F: Field>(
 /// in the order the text first writes them.
 const NO_SEED: u64 = 0;
 
-// gfp-large-primes.2 design-checked -- `Gf31` stays for the primes below 2^31, and the entry point picks `Gf31` or `Gf64` from the characteristic, not `Gf64` for every prime (log 0015-1, 0015-2)
+// gfp-large-primes.2 design-checked -- the primes below 2^31 keep fields of their own, `Gf31` and, for those below 2^8, `Gf8` and `Gf2`, and the entry point picks the field from the characteristic, not `Gf64` for every prime (log 0015-1, 0015-2)
 /// The field a characteristic names (gfp-large-primes.2).
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Prime {
     /// The prime 2 (gf2-reduction-time.1).
     Gf2(Gf2),
-    /// A prime below 2^31 but 2.
+    /// A prime below 2^8 but 2.
+    Gf8(Gf8),
+    /// A prime from 2^8 to 2^31.
     Gf31(Gf31),
     /// A prime from 2^31 to 2^64.
     Gf64(Gf64),
 }
 
-/// An instance's first two lines, and where its generators start.
+/// An instance's characteristic: the digits an instance text writes, or the
+/// number an instance of terms gives.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Characteristic<'a> {
+    Written(&'a str),
+    Given(u64),
+}
+
+impl Characteristic<'_> {
+    /// The number, None where the digits pass a u64.
+    pub(crate) fn value(self) -> Option<u64> {
+        match self {
+            Characteristic::Written(digits) => {
+                let digits = digits.trim_start_matches('0');
+                if digits.is_empty() {
+                    Some(0)
+                } else {
+                    digits.parse().ok()
+                }
+            }
+            Characteristic::Given(p) => Some(p),
+        }
+    }
+}
+
+impl fmt::Display for Characteristic<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Characteristic::Written(digits) => f.write_str(digits),
+            Characteristic::Given(p) => write!(f, "{p}"),
+        }
+    }
+}
+
+/// An instance's variables and characteristic, and where its generators
+/// start.
 pub(crate) struct Header<'a> {
+    /// The count of variables.
+    pub(crate) variables: usize,
+    /// The names an instance text writes; none for an instance of terms.
     pub(crate) names: Vec<&'a str>,
     /// The names indexed for the parse's lookups.
     index: HashIndex,
-    /// The characteristic's digits as written.
-    pub(crate) characteristic: &'a str,
+    pub(crate) characteristic: Characteristic<'a>,
     /// The text after the characteristic's line.
     rest: Cursor<'a>,
     /// The generators parsed, once `parsed` has been called.
-    parsed: OnceCell<Parsed<'a>>,
+    parsed: OnceLock<Parsed<'a>>,
+    /// The instance of terms the header was made of, where it was.
+    #[cfg(feature = "checker")]
+    given: Option<&'a Instance>,
 }
 
 impl<'a> Header<'a> {
@@ -160,6 +205,7 @@ impl<'a> Header<'a> {
                     .into());
                 }
                 Err(slot) => {
+                    blocks::room_for(&names, 1)?;
                     names.push(name);
                     narrow::id(names.len()).map_err(|_| Error::Size)?;
                     index.insert(slot, hash, names.len(), budget, Site::Names, |i| {
@@ -184,35 +230,84 @@ impl<'a> Header<'a> {
             Some(_) => return Err(c.syntax("a line feed").into()),
         }
         budget.spend(c.pos - spent, Site::Names)?;
+        c.generators = Some(c.pos);
         Ok(Header {
+            variables: names.len(),
             names,
             index,
-            characteristic,
+            characteristic: Characteristic::Written(characteristic),
             rest: c,
-            parsed: OnceCell::new(),
+            parsed: OnceLock::new(),
+            #[cfg(feature = "checker")]
+            given: None,
         })
     }
 
-    /// Whether the characteristic is 0: its digits, leading zeros trimmed,
-    /// are none.
+    /// The header of the instance of terms `instance`, which has no names:
+    /// its variables, its characteristic, and its generators parsed
+    /// (`Parsed::of_terms`). `Error::Unsupported` where it has no variable,
+    /// `Error::Size` where it has more than a u32 id numbers; the stop where
+    /// the budget's check stops the call.
+    pub(crate) fn of_terms(
+        instance: &'a Instance,
+        budget: &mut Budget,
+    ) -> Result<Header<'a>, Unread> {
+        let variables = instance.variables();
+        if variables == 0 {
+            return Err(Error::Unsupported {
+                what: "an instance of terms on no variable",
+            }
+            .into());
+        }
+        narrow::id(variables).map_err(|_| Error::Size)?;
+        let parsed = Parsed::of_terms(instance, budget)?;
+        Ok(Header {
+            variables,
+            names: Vec::new(),
+            index: HashIndex::new(),
+            characteristic: Characteristic::Given(instance.characteristic()),
+            rest: Cursor::new(""),
+            parsed: OnceLock::from(parsed),
+            #[cfg(feature = "checker")]
+            given: Some(instance),
+        })
+    }
+
+    /// The instance as terms, which the checker reads: the instance of
+    /// terms the header was made of, or the parsed generators of the text
+    /// with each term's numeric factors multiplied to one fraction. Spent
+    /// on `budget` at `Site::Map` as `Parsed::to_instance` says.
+    /// `Error::Characteristic` where the characteristic is no u64, which
+    /// the call refuses before it asks for the checker.
+    #[cfg(feature = "checker")]
+    pub(crate) fn instance(&self, budget: &mut Budget) -> Result<Instance, Unread> {
+        if let Some(given) = self.given {
+            return Ok(given.clone());
+        }
+        let characteristic = self
+            .characteristic
+            .value()
+            .ok_or_else(|| Error::Characteristic {
+                value: self.characteristic.to_string(),
+            })?;
+        Ok(self.parsed(budget)?.to_instance(characteristic, budget)?)
+    }
+
+    /// Whether the characteristic is 0.
     pub(crate) fn rational(&self) -> bool {
-        self.characteristic.trim_start_matches('0').is_empty()
+        self.characteristic.value() == Some(0)
     }
 
     /// The characteristic as a field of the engine: `Error::Characteristic`
     /// unless it is a prime below 2^64. The prime 2 takes `Gf2`.
     pub(crate) fn field(&self) -> Result<Prime, Error> {
-        let digits = self.characteristic.trim_start_matches('0');
-        let p = digits
-            .parse::<u64>()
-            .ok()
-            .or(digits.is_empty().then_some(0));
-        let field = p.and_then(|p| {
+        let field = self.characteristic.value().and_then(|p| {
             if p == Gf2::P {
                 return Some(Prime::Gf2(Gf2::new()));
             }
-            Gf31::new(p)
-                .map(Prime::Gf31)
+            Gf8::new(p)
+                .map(Prime::Gf8)
+                .or_else(|| Gf31::new(p).map(Prime::Gf31))
                 .or_else(|| Gf64::new(p).map(Prime::Gf64))
         });
         field.ok_or_else(|| Error::Characteristic {
@@ -221,12 +316,17 @@ impl<'a> Header<'a> {
     }
 
     /// As `field`, `Error::Characteristic` unless the prime lies below
-    /// 2^31, and `Gf31` at 2 for the prime 2. Some of the crate's unit
+    /// 2^31, and `Gf31` for the primes that take `Gf2` or `Gf8`. Some of the crate's unit
     /// tests read their field through it.
     #[cfg(test)]
     pub(crate) fn gf31(&self) -> Result<Gf31, Error> {
         match self.field()? {
             Prime::Gf31(field) => Ok(field),
+            Prime::Gf8(field) => {
+                Gf31::new(field.characteristic()).ok_or_else(|| Error::Characteristic {
+                    value: self.characteristic.to_string(),
+                })
+            }
             Prime::Gf2(_) => Gf31::new(Gf2::P).ok_or_else(|| Error::Characteristic {
                 value: self.characteristic.to_string(),
             }),
@@ -236,20 +336,21 @@ impl<'a> Header<'a> {
         }
     }
 
-    /// The line of the denominator 0 the parse stopped at, the `NoInverse`
-    /// of `Cursor::factor`, at the digits' line: None where the parse ran
-    /// through or stopped at another error, which comes first in the text.
-    /// The lift tells a read's `NoInverse` for a denominator 0 from one for
-    /// a prime that divides a denominator by it (q-denominator-line.2). A
-    /// read's `NoInverse` comes from the parsed form, so it follows the
+    /// The generator of the denominator 0 the parse stopped at, the
+    /// `NoInverse` of `Cursor::factor`: None where the parse ran through or
+    /// stopped at another error, which comes first in the text. A read's
+    /// `NoInverse` at this generator is the call's error, whether a
+    /// denominator 0 or a prime that divides a denominator before it made
+    /// it, and one at any other names such a prime (q-denominator-line.2).
+    /// A read's `NoInverse` comes from the parsed form, so it follows the
     /// parse.
     // call-stop-latency.64 design-checked -- the parse's denominator 0 is read from the parse a read made, which every NoInverse follows, not a parse of its own under a budget the lift's test of the read's error would hold (not measured)
     pub(crate) fn zero_denominator(&self) -> Option<usize> {
         let parsed = self.parsed.get();
         debug_assert!(parsed.is_some(), "a NoInverse before the parse");
-        let (error, _) = parsed?.error.as_ref()?;
+        let (error, ..) = parsed?.error.as_ref()?;
         match error {
-            Error::NoInverse { line } => Some(*line),
+            Error::NoInverse { at } => Some(at.index),
             Error::Syntax { .. }
             | Error::UnknownVariable { .. }
             | Error::RepeatedVariable { .. }
@@ -261,7 +362,12 @@ impl<'a> Header<'a> {
             | Error::Clock
             | Error::Misfit { .. }
             | Error::Drops { .. }
-            | Error::NotBuilt { .. } => None,
+            | Error::NotBuilt { .. }
+            | Error::Unsupported { .. }
+            | Error::Threads
+            | Error::Stopped { .. }
+            | Error::Rejected { .. }
+            | Error::Ring { .. } => None,
         }
     }
 
@@ -270,9 +376,8 @@ impl<'a> Header<'a> {
     /// mapped to them (`Parsed::map`), the parse and the map spent on
     /// `budget`. The first error of the text over this field and format;
     /// `Error::Size` where the generators, their terms, their numeric
-    /// factors, or their distinct monomials are more than a u32 id numbers,
-    /// or a term starts at a line from `MINUS` on; or the stop where the
-    /// budget's check stops the call.
+    /// factors, or their distinct monomials are more than a u32 id numbers;
+    /// or the stop where the budget's check stops the call.
     pub(crate) fn generators<F: Field, M: Format, O: Order<M>, D: Module>(
         &self,
         field: &F,
@@ -284,7 +389,7 @@ impl<'a> Header<'a> {
     }
 
     // run-generators-time.1 design-checked -- the header parses the generators once per call into a form free of the field and the run's table, and each run maps that form to its field and table, not each run reading the instance text again (log 0087-1)
-    // run-generators-time.4 practice-checked: lazy initialization -- the parsed form is made at the first run's read, the first call of `Header::parsed`, and kept in the header, in a OnceCell, not made in `Header::read` nor by the entry point and passed beside the header (not measured)
+    // run-generators-time.4 practice-checked: lazy initialization -- the parsed form is made at the first run's read, the first call of `Header::parsed`, and kept in the header, in a OnceLock, not made in `Header::read` nor by the entry point and passed beside the header (not measured)
     /// The generators as parsed: parsed at the first call, spent on
     /// `budget`, and kept for every later one. `Parsed::map` takes them to a
     /// run's field and table. The stop where the budget's check stops the
@@ -295,6 +400,12 @@ impl<'a> Header<'a> {
         }
         let parsed = Parser::parse(self, budget)?;
         Ok(self.parsed.get_or_init(|| parsed))
+    }
+
+    /// The generators of the instance, zero ones counted, parsed as
+    /// `parsed` parses them.
+    pub(crate) fn generator_count(&self, budget: &mut Budget) -> Result<usize, Stop> {
+        Ok(self.parsed(budget)?.generators.len())
     }
 }
 
@@ -430,6 +541,7 @@ impl HashIndex {
         hash_of: impl Fn(usize) -> u64,
     ) -> Result<(), Stop> {
         let doubled = 2 * self.slots.len();
+        blocks::room_for(&self.slots, self.slots.len())?;
         self.slots.clear();
         self.slots.resize(doubled, 0);
         let last = doubled - 1;
@@ -469,6 +581,8 @@ struct Cursor<'a> {
     line: usize,
     /// The line of the last token read.
     last: usize,
+    /// Where the generators start, None before them.
+    generators: Option<usize>,
 }
 
 impl<'a> Cursor<'a> {
@@ -478,7 +592,23 @@ impl<'a> Cursor<'a> {
             pos: 0,
             line: 1,
             last: 1,
+            generators: None,
         }
+    }
+
+    /// The index of the generator `pos` stands in: the commas of the
+    /// generators before it, none of which stands inside a generator.
+    fn generator_index(&self) -> usize {
+        debug_assert!(self.generators.is_some(), "a position in the generators");
+        let from = self.generators.unwrap_or(self.pos);
+        // The cursor steps over ASCII alone, so `pos` bounds a character.
+        self.text[from..self.pos].matches(',').count()
+    }
+
+    /// The generator `pos` stands in, as an error names it.
+    fn bad(&self) -> BadGenerator {
+        let generators = &self.text[self.generators.unwrap_or(0)..];
+        in_text(generators, self.generator_index())
     }
 
     fn peek(&self) -> Option<u8> {
@@ -581,10 +711,9 @@ impl<'a> Cursor<'a> {
         }))
     }
 
-    /// A denominator, `/d` with whitespace around the `/`: d and the line of
-    /// its digits; None where no `/` stands here. `Error::NoInverse` at the
-    /// digits' line where they are all `0`.
-    fn denominator(&mut self) -> Result<Option<(Literal<'a>, usize)>, Error> {
+    /// A denominator, `/d` with whitespace around the `/`: d; None where no
+    /// `/` stands here. `Error::NoInverse` where its digits are all `0`.
+    fn denominator(&mut self) -> Result<Option<Literal<'a>>, Error> {
         self.skip_space();
         if self.peek() != Some(b'/') {
             return Ok(None);
@@ -592,24 +721,24 @@ impl<'a> Cursor<'a> {
         self.bump();
         self.skip_space();
         let digits = self.integer().ok_or_else(|| self.syntax("a denominator"))?;
-        // q-denominator-line.1 design-checked -- a denominator whose digits are all 0 is the parse's error, NoInverse at the digits' line, which every read returns at its place in the text's order whatever its prime, not a scan of the text for the first /0 after a read's NoInverse, which names a line and not the error a read reaches first on it
+        // q-denominator-line.1 design-checked -- a denominator whose digits are all 0 is the parse's error, NoInverse at its generator, which every read returns at its place in the text's order whatever its prime, not a scan of the text for the first /0 after a read's NoInverse, which does not give the error a read reaches first
         if digits.bytes().all(|b| b == b'0') {
-            return Err(Error::NoInverse { line: self.last });
+            return Err(Error::NoInverse { at: self.bad() });
         }
-        Ok(Some((Literal::new(digits), self.last)))
+        Ok(Some(Literal::new(digits)))
     }
 
     /// A power of a variable, `x` or `x^e` with whitespace around the `^`:
     /// the variable's index and e, 1 where no `^` stands; None where no name
     /// stands here. `index` indexes `names`.
-    /// `Error::UnknownVariable` at the name's line where it is none of them.
+    /// `Error::UnknownVariable` where it is none of them.
     fn power(&mut self, names: &[&str], index: &HashIndex) -> Result<Option<(usize, u64)>, Error> {
         let Some((name, hash)) = self.hashed_name() else {
             return Ok(None);
         };
         let Ok(i) = index.find(hash, |i| names[i] == name) else {
             return Err(Error::UnknownVariable {
-                line: self.last,
+                at: self.bad(),
                 name: name.to_string(),
             });
         };
@@ -624,16 +753,26 @@ impl<'a> Cursor<'a> {
         Ok(Some((i, digits.parse().unwrap_or(u64::MAX))))
     }
 
-    /// A syntax error where `expected` was expected: at the line of the text
-    /// there, or at the end of the text, at the line of the last token.
+    /// A syntax error where `expected` was expected: in the generators at
+    /// the generator there, and before them at the line of the text there,
+    /// or at the end of the text, at the line of the last token.
     fn syntax(&self, expected: &'static str) -> Error {
-        let line = if self.peek().is_none() {
-            self.last
+        let place = if self.generators.is_some() {
+            Place::Generator(self.bad())
+        } else if self.peek().is_none() {
+            Place::Line(self.last)
         } else {
-            self.line
+            Place::Line(self.line)
         };
-        Error::Syntax { line, expected }
+        Error::Syntax { place, expected }
     }
+}
+
+/// The generator `index` of `generators`, an instance text after its
+/// characteristic's line, as an error names it.
+fn in_text(generators: &str, index: usize) -> BadGenerator {
+    let text = generators.split(',').nth(index).unwrap_or_default();
+    BadGenerator::new(index, text)
 }
 
 /// Whether a name may begin with the byte b: a letter or `_`.
@@ -660,23 +799,25 @@ fn raise(exponents: &mut [u32], i: usize, e: u64) {
         .narrow();
 }
 
-/// The error of a term at `line` whose monomial reaches a limit of the
-/// table, or the stop that a growth of the table met.
-fn term_error(limit: Limit, line: usize) -> Unread {
+/// The error of a term of the generator `at` whose monomial reaches a limit
+/// of the table, or the stop that a growth of the table met.
+fn term_error(limit: Limit, at: impl FnOnce() -> BadGenerator) -> Unread {
     match limit {
-        Limit::Overflow => Unread::Error(Error::Overflow { line: Some(line) }),
+        Limit::Overflow => Unread::Error(Error::Overflow { at: Some(at()) }),
         Limit::Size => Unread::Error(Error::Size),
         Limit::Stop(stop) => Unread::Stop(stop),
     }
 }
 
 // run-generators-time.2 design-checked -- a literal of at most nineteen digits is kept as its value, whose residue is `Field::coef` of it, and a longer one as its digits, whose residue `Field::decimal` takes, not every literal's digits kept and read at each run nor every literal as a big integer's limbs (log 0087-1)
-/// A numeric literal of the instance text: the value of at most
-/// `U64_DIGITS` digits, or the digits of a longer one.
+/// A numeric literal of the instance: the value of at most `U64_DIGITS`
+/// digits or of one limb, the digits of a longer one, or the little-endian
+/// 64-bit limbs, two or more, of an instance of terms.
 #[derive(Clone, Copy, Debug)]
 enum Literal<'a> {
     Small(u64),
     Digits(&'a str),
+    Limbs(&'a [u64]),
 }
 
 impl<'a> Literal<'a> {
@@ -689,49 +830,85 @@ impl<'a> Literal<'a> {
         }
     }
 
+    /// The literal of the limbs `limbs`, the zero limbs at the top left out.
+    fn of_limbs(limbs: &'a [u64]) -> Literal<'a> {
+        let top = limbs.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1);
+        match &limbs[..top] {
+            [] => Literal::Small(0),
+            [v] => Literal::Small(*v),
+            more => Literal::Limbs(more),
+        }
+    }
+
+    /// The literal as an integer.
+    #[cfg(feature = "checker")]
+    #[allow(
+        clippy::expect_used,
+        reason = "a `Digits` literal holds decimal digits alone, which the parse took"
+    )]
+    fn big(self) -> BigUint {
+        match self {
+            Literal::Small(v) => BigUint::from(v),
+            Literal::Digits(digits) => BigUint::parse_bytes(digits.as_bytes(), 10)
+                .expect("the digits of a literal are decimal"),
+            Literal::Limbs(limbs) => limbs
+                .iter()
+                .rev()
+                .fold(BigUint::from(0u8), |acc, &limb| (acc << 64u32) + limb),
+        }
+    }
+
+    /// The value of a `Small` literal.
+    fn value(self) -> Option<u64> {
+        match self {
+            Literal::Small(v) => Some(v),
+            Literal::Digits(_) | Literal::Limbs(_) => None,
+        }
+    }
+
     /// Its residue at every lane of the field, `Field::decimal` of its
-    /// digits.
+    /// digits and `Field::limbs` of its limbs.
     fn residue<F: Field>(self, field: &F) -> F::Coef {
         match self {
             Literal::Small(v) => field.coef(v),
             Literal::Digits(digits) => field.decimal(digits),
+            Literal::Limbs(limbs) => field.limbs(limbs),
         }
     }
 
     /// The units of work of its residue at one lane: `PROBE`, a remainder,
-    /// for a value, and for digits a unit each and `PROBE` per
-    /// `U64_DIGITS` of them (`field::decimal_residue`).
+    /// for a value, for digits a unit each and `PROBE` per `U64_DIGITS` of
+    /// them (`field::decimal_residue`), and `PROBE` a limb
+    /// (`field::limbs_residue`).
     fn units(self) -> usize {
         match self {
             Literal::Small(_) => PROBE,
             Literal::Digits(digits) => digits.len() + digits.len().div_ceil(U64_DIGITS) * PROBE,
+            Literal::Limbs(limbs) => limbs.len() * PROBE,
         }
     }
 }
 
 /// A numeric factor of a term, `n` or `n/d`, or `1/d` for a denominator
-/// after another factor: its numerator, and its denominator with the line
-/// of the denominator's digits.
+/// after another factor: its numerator and its denominator.
 #[derive(Clone, Copy, Debug)]
 struct Factor<'a> {
     numerator: Literal<'a>,
-    denominator: Option<(Literal<'a>, usize)>,
+    denominator: Option<Literal<'a>>,
 }
 
 impl Factor<'_> {
     /// Its value in the field: the numerator times the inverse of the
-    /// denominator, `Error::NoInverse` at the denominator's line where the
-    /// field has no inverse of it, a prime of the field that divides it.
-    /// The parse refuses a denominator that is 0 (`Cursor::factor`).
-    fn value<F: Field>(&self, field: &F) -> Result<F::Coef, Error> {
+    /// denominator, None where the field has no inverse of it, a prime of
+    /// the field that divides it. The parse refuses a denominator that is 0
+    /// (`Cursor::factor`).
+    fn value<F: Field>(&self, field: &F) -> Option<F::Coef> {
         let numerator = self.numerator.residue(field);
-        let Some((denominator, line)) = self.denominator else {
-            return Ok(numerator);
+        let Some(denominator) = self.denominator else {
+            return Some(numerator);
         };
-        let inverse = field
-            .inv(denominator.residue(field))
-            .ok_or(Error::NoInverse { line })?;
-        Ok(field.mul(numerator, inverse))
+        let inverse = field.inv(denominator.residue(field))?;
+        Some(field.mul(numerator, inverse))
     }
 
     // call-stop-latency.61 design-checked -- a numeric factor's value spends PROBE units a literal, a remainder, its digits past a word's a unit each and PROBE per word, PROBE a product, and INVERSE a denominator's inversion, at each lane, not a unit per term and digit (log 0138-6)
@@ -742,7 +919,7 @@ impl Factor<'_> {
         let numerator = self.numerator.units();
         match self.denominator {
             None => numerator,
-            Some((denominator, _)) => numerator + denominator.units() + INVERSE + PROBE,
+            Some(denominator) => numerator + denominator.units() + INVERSE + PROBE,
         }
     }
 }
@@ -766,54 +943,17 @@ fn monomial_hash(multipliers: &[u64], exponents: impl Iterator<Item = (usize, u3
     sum_hash(multipliers, exponents)
 }
 
-// instance-read-peak.5 design-checked -- a parsed term takes 12 bytes, the end of its factors' range, its monomial's number, and its line with its sign in the line's top bit, the range's start the end of the term before, not 24 bytes of a range, a line in a usize, and a sign beside them, as the call keeps every term for its runs (log 0175-1, 0175-2)
+// instance-read-peak.5 design-checked -- a parsed term takes 12 bytes, the end of its factors' range, its monomial's number, and its sign, the range's start the end of the term before, not 24 bytes of a range and a sign beside them, as the call keeps every term for its runs (log 0175-1, 0175-2)
 /// A term as parsed: the end of its factors' range in `Parsed::factors`,
 /// which starts where the term before's ends; its monomial's number among
-/// the text's distinct monomials; and the line it starts at, with its sign
-/// in the line's top bit, `MINUS`, set for a minus. The number is
-/// `MonoId::NONE` where the monomial's degree passes `Dense32`, the widest
-/// format, and so every format.
+/// the text's distinct monomials; and whether its sign is a minus. The
+/// number is `MonoId::NONE` where the monomial's degree passes `Dense32`,
+/// the widest format, and so every format.
 #[derive(Clone, Copy)]
 pub(crate) struct Term {
     pub(crate) end: u32,
     pub(crate) monomial: MonoId,
-    line: u32,
-}
-
-/// The bit of a term's line that marks a minus (`Term`).
-pub(crate) const MINUS: u32 = 1 << (u32::BITS - 1);
-
-impl Term {
-    /// The term whose factors end at `end`, of monomial `monomial`, starting
-    /// at `line`, a minus where `negative`: `Error::Size` where the line
-    /// reaches `MINUS`.
-    pub(crate) fn new(
-        end: u32,
-        monomial: MonoId,
-        line: usize,
-        negative: bool,
-    ) -> Result<Term, Error> {
-        let line = u32::try_from(line)
-            .ok()
-            .filter(|&l| l < MINUS)
-            .ok_or(Error::Size)?;
-        let sign = if negative { MINUS } else { 0 };
-        Ok(Term {
-            end,
-            monomial,
-            line: line | sign,
-        })
-    }
-
-    /// Whether the term's sign is a minus.
-    pub(crate) fn negative(self) -> bool {
-        self.line & MINUS != 0
-    }
-
-    /// The line the term starts at.
-    pub(crate) fn line(self) -> usize {
-        (self.line & !MINUS) as usize
-    }
+    pub(crate) negative: bool,
 }
 
 /// The generators as parsed once, free of a run's field and table: per
@@ -843,7 +983,88 @@ pub(crate) struct Parsed<'a> {
     /// The bounds of each distinct monomial's variables in `named`, one
     /// more than the monomials, from 0.
     named_at: Vec<u32>,
-    error: Option<(Error, Range<u32>)>,
+    /// The parse's error, its generator, and the broken term's factors.
+    error: Option<(Error, usize, Range<u32>)>,
+    /// What was parsed, from which an error writes its generator.
+    source: Source<'a>,
+}
+
+/// What a `Parsed` is parsed from.
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    /// An instance text after its characteristic's line.
+    Text(&'a str),
+    Terms(&'a Instance),
+}
+
+#[cfg(feature = "checker")]
+impl Parsed<'_> {
+    /// The generators as an instance of terms over the characteristic
+    /// `characteristic`, for the checker: each term its sign, its numeric
+    /// factors multiplied to one fraction, and its monomial's named
+    /// exponents. A term spends `PROBE` units and a unit a factor on
+    /// `budget` at `Site::Map`; the stop where the budget's check stops the
+    /// call. A text that broke its grammar or names a denominator 0 gives an
+    /// instance of no generators: the map returns the parse's error, in its
+    /// order with the errors of the coefficients before the break, before
+    /// the checker reads it. So does a term whose monomial's degree passes
+    /// `Dense32`, which the map returns as `Error::Overflow` in its order.
+    pub(crate) fn to_instance(
+        &self,
+        characteristic: u64,
+        budget: &mut Budget,
+    ) -> Result<Instance, Stop> {
+        let mut instance = Instance::new(self.variables, characteristic);
+        if self.error.is_some() {
+            return Ok(instance);
+        }
+        let mut start = 0;
+        let (mut numerator, mut denominator) = (Vec::new(), Vec::new());
+        for range in &self.generators {
+            for &term in &self.terms[range.start as usize..range.end as usize] {
+                let factors = &self.factors[start as usize..term.end as usize];
+                start = term.end;
+                if term.monomial == MonoId::NONE {
+                    return Ok(Instance::new(self.variables, characteristic));
+                }
+                fraction(factors, &mut numerator, &mut denominator);
+                let k = term.monomial.index();
+                let named = &self.named[self.named_at[k] as usize..self.named_at[k + 1] as usize];
+                let exponents = instance.push_rational(term.negative, &numerator, &denominator);
+                for &(i, e) in named {
+                    exponents[i as usize] = u64::from(e);
+                }
+                budget.spend(PROBE + factors.len(), Site::Map)?;
+            }
+            instance.end_generator();
+        }
+        Ok(instance)
+    }
+}
+
+/// The product of the numeric `factors` as the fraction `numerator` over
+/// `denominator`, each little-endian 64-bit limbs.
+#[cfg(feature = "checker")]
+fn fraction(factors: &[Factor<'_>], numerator: &mut Vec<u64>, denominator: &mut Vec<u64>) {
+    numerator.clear();
+    denominator.clear();
+    if let [factor] = factors
+        && factor.denominator.is_none()
+        && let Some(v) = factor.numerator.value()
+    {
+        numerator.push(v);
+        denominator.push(1);
+        return;
+    }
+    let (mut n, mut d) = (BigUint::from(1u8), BigUint::from(1u8));
+    for factor in factors {
+        n *= factor.numerator.big();
+        if let Some(literal) = factor.denominator {
+            d *= literal.big();
+        }
+    }
+    numerator.extend(n.iter_u64_digits());
+    denominator.extend(d.iter_u64_digits());
 }
 
 impl Parsed<'_> {
@@ -878,38 +1099,42 @@ impl Parsed<'_> {
             n,
             "a table of other variables than the text's"
         );
+        blocks::room_of::<MonoId>(self.named_at.len() - 1)?;
         let mut ids = vec![MonoId::NONE; self.named_at.len() - 1];
         budget.spend(ids.len(), Site::Map)?;
         let mut exponents = vec![0; n];
         let mut touched = Vec::new();
         // Every term's generator, its monomial's number among the distinct
         // monomials, and its coefficient, generator after generator.
+        blocks::room_of::<(u32, u32, F::Coef)>(self.terms.len())?;
         let mut terms: Vec<(u32, u32, F::Coef)> = Vec::with_capacity(self.terms.len());
         let mut start = 0;
         for (g, range) in (0u32..).zip(&self.generators) {
             for &term in &self.terms[range.start as usize..range.end as usize] {
                 let factors = start..term.end;
                 start = term.end;
-                let coef = self.coefficient(&factors, field)?;
-                self.monomial(term, table, &mut ids, &mut exponents, &mut touched, budget)?;
-                let coef = if term.negative() {
-                    field.neg(coef)
-                } else {
-                    coef
+                let Some(coef) = self.coefficient(&factors, field) else {
+                    return Err(self.no_inverse(g as usize).into());
                 };
+                self.monomial(term, table, &mut ids, &mut exponents, &mut touched, budget)
+                    .map_err(|limit| term_error(limit, || self.bad(g as usize)))?;
+                let coef = if term.negative { field.neg(coef) } else { coef };
                 terms.push((g, term.monomial.raw(), coef));
                 budget.spend(PROBE + self.coefficient_units::<F>(&factors), Site::Map)?;
             }
         }
         // run-generators-time.3 design-checked -- a text that breaks the grammar keeps the terms before the break and the broken term's factors, which the map takes before it returns the parse's error, so that a denominator 0 mod p before the break stays the error, not the parse's error returned at once nor the reader kept for such texts (not measured)
-        if let Some((error, broken)) = &self.error {
-            self.coefficient(broken, field)?;
+        if let Some((error, g, broken)) = &self.error {
+            if self.coefficient(broken, field).is_none() {
+                return Err(self.no_inverse(*g).into());
+            }
             return Err(error.clone().into());
         }
         let rank = ranks(&ids, table, order, budget)?;
         // instance-read-peak.7 practice-checked: LSD radix sort -- the terms' numbers are ordered by a stable counting sort by their monomials' ranks, then by a stable counting sort by their generators, which leaves each generator's terms by rank, not each generator's terms sorted by a comparison of their ranks (log 0175-1, 0175-2)
         // instance-read-peak.8 practice-checked: indirect sort -- the counting sorts order the terms' numbers, four bytes a term, and each generator takes its terms through them, not the terms themselves moved, whose coefficient over ℚ takes 16 bytes in `Gf64Pair` (log 0175-1, 0175-2)
         let mut counts = Vec::new();
+        blocks::room_of::<u32>(terms.len())?;
         let mut numbers: Vec<u32> = (0..terms.len()).map(Narrow::narrow).collect();
         let mut by_rank = Vec::new();
         sort::counting(
@@ -931,12 +1156,14 @@ impl Parsed<'_> {
             Site::Map,
         )?;
         drop(by_rank);
+        blocks::room_of::<Poly<F, D>>(self.generators.len())?;
         let mut polys = Vec::with_capacity(self.generators.len());
         let mut sorted = Vec::new();
         // The generators' ranges follow each other from 0 over every term,
         // so the sort by generator leaves a generator's terms at its range.
         for g in &self.generators {
             sorted.clear();
+            blocks::room_for(&sorted, (g.end - g.start) as usize)?;
             sorted.extend(numbers[g.start as usize..g.end as usize].iter().map(|&t| {
                 let (_, m, coef) = terms[t as usize];
                 (ids[m as usize], coef)
@@ -961,16 +1188,29 @@ impl Parsed<'_> {
         F::LANES * lane
     }
 
-    /// The product of the values of these factors, 1 for none, or the
-    /// first factor's error.
-    fn coefficient<F: Field>(&self, factors: &Range<u32>, field: &F) -> Result<F::Coef, Error> {
+    /// The product of the values of these factors, 1 for none, None where a
+    /// factor has no value.
+    fn coefficient<F: Field>(&self, factors: &Range<u32>, field: &F) -> Option<F::Coef> {
         let mut factors = self.factors[factors.start as usize..factors.end as usize].iter();
         let Some(first) = factors.next() else {
-            return Ok(field.coef(1));
+            return Some(field.coef(1));
         };
         factors.try_fold(first.value(field)?, |coef, factor| {
-            Ok(field.mul(coef, factor.value(field)?))
+            Some(field.mul(coef, factor.value(field)?))
         })
+    }
+
+    /// The generator `g` as an error names it.
+    fn bad(&self, g: usize) -> BadGenerator {
+        match self.source {
+            Source::Text(generators) => in_text(generators, g),
+            Source::Terms(instance) => instance.bad(g),
+        }
+    }
+
+    /// `Error::NoInverse` in the generator `g`.
+    fn no_inverse(&self, g: usize) -> Error {
+        Error::NoInverse { at: self.bad(g) }
     }
 
     /// The id in `table` of the term's monomial, interned at the monomial's
@@ -979,7 +1219,8 @@ impl Parsed<'_> {
     /// `Site::Map`: `ids` holds per id of `monomials` its id in `table`,
     /// `MonoId::NONE` before, `exponents` is scratch of one exponent per
     /// variable, 0 before and after, and `touched` scratch of the variables
-    /// named. The stop where the budget's check stops the call.
+    /// named. The limit its monomial reaches, or the stop where the budget's
+    /// check stops the call.
     fn monomial<M: Format>(
         &self,
         term: Term,
@@ -988,12 +1229,9 @@ impl Parsed<'_> {
         exponents: &mut [u32],
         touched: &mut Vec<usize>,
         budget: &mut Budget,
-    ) -> Result<MonoId, Unread> {
+    ) -> Result<MonoId, Limit> {
         if term.monomial == MonoId::NONE {
-            return Err(Error::Overflow {
-                line: Some(term.line()),
-            }
-            .into());
+            return Err(Limit::Overflow);
         }
         let k = term.monomial.index();
         let known = ids[k];
@@ -1011,9 +1249,9 @@ impl Parsed<'_> {
         for &i in touched.iter() {
             exponents[i] = 0;
         }
-        let id = interned.map_err(|limit| term_error(limit, term.line()))?;
+        let id = interned?;
         let units = touched_units(touched.len(), table.format().words(), table.len() > before);
-        budget.spend(units, Site::Map)?;
+        budget.spend(units, Site::Map).map_err(Limit::Stop)?;
         ids[k] = id;
         Ok(id)
     }
@@ -1037,11 +1275,14 @@ fn ranks<M: Format, O: Order<M>>(
         ids.iter().all(|&m| m != MonoId::NONE),
         "every monomial of the text interned"
     );
+    blocks::room_of::<MonoId>(ids.len())?;
     let mut sorted = ids.to_vec();
-    sort::sort_decreasing(table, order, &mut sorted, budget, Site::Map)?;
+    sort::sort_decreasing(table, order, &mut sorted, None, budget, Site::Map)?;
     // The text's numbers by id: the ids are distinct, as the numbers are.
+    blocks::room_of::<(MonoId, u32)>(ids.len())?;
     let mut by_id: Vec<(MonoId, u32)> = ids.iter().zip(0..).map(|(&m, k)| (m, k)).collect();
     sort::sort_runs(&mut by_id, |a, b| a.0.cmp(&b.0), budget, Site::Map)?;
+    blocks::room_of::<u32>(ids.len())?;
     let mut rank = vec![0; ids.len()];
     for (chunk, start) in sorted.chunks(sort::RUN).zip((0u32..).step_by(sort::RUN)) {
         for (&m, r) in chunk.iter().zip(start..) {
@@ -1082,7 +1323,7 @@ impl<'h, 'a> Parser<'h, 'a> {
     /// as `monomial_units` says of the variables it names. The stop where
     /// the budget's check stops the call.
     fn parse(header: &'h Header<'a>, budget: &mut Budget) -> Result<Parsed<'a>, Stop> {
-        let n = header.names.len();
+        let n = header.variables;
         let mut parser = Parser {
             c: header.rest.clone(),
             names: &header.names,
@@ -1099,12 +1340,16 @@ impl<'h, 'a> Parser<'h, 'a> {
                 named: Vec::new(),
                 named_at: vec![0],
                 error: None,
+                source: Source::Text(&header.rest.text[header.rest.pos..]),
             },
             spent: header.rest.pos,
         };
         match parser.generators(budget) {
             Ok(()) => {}
-            Err(Unread::Error(error)) => parser.broken(error),
+            Err(Unread::Error(error)) => {
+                let g = parser.c.generator_index();
+                parser.parsed.broken(error, g)?;
+            }
             Err(Unread::Stop(stop)) => return Err(stop),
         }
         budget.spend(parser.c.pos - parser.spent, Site::Parse)?;
@@ -1148,6 +1393,7 @@ impl<'h, 'a> Parser<'h, 'a> {
             }
         }
         let end = self.parsed.terms.len().narrow();
+        blocks::room_for(&self.parsed.generators, 1)?;
         self.parsed.generators.push(start..end);
         Ok(())
     }
@@ -1155,18 +1401,18 @@ impl<'h, 'a> Parser<'h, 'a> {
     /// Parses one term and adds it to `terms`, and spends the bytes since
     /// the last spend and its monomial: `Error::Size` where the terms,
     /// their factors, or their distinct monomials are more than a u32 id
-    /// numbers, or the term's line reaches `MINUS` (`Term::new`).
+    /// numbers.
     fn term(&mut self, negative: bool, budget: &mut Budget) -> Result<(), Unread> {
         for &i in &self.touched {
             self.exponents[i] = 0;
         }
         self.touched.clear();
         self.c.skip_space();
-        let line = self.c.line;
         loop {
             self.c.skip_space();
             if let Some(factor) = self.c.factor()? {
                 narrow::id(self.parsed.factors.len()).map_err(|_| Error::Size)?;
+                blocks::room_for(&self.parsed.factors, 1)?;
                 self.parsed.factors.push(factor);
             } else if let Some((i, e)) = self.c.power(self.names, self.index)? {
                 if self.exponents[i] == 0 && e > 0 {
@@ -1189,6 +1435,7 @@ impl<'h, 'a> Parser<'h, 'a> {
             // each a factor 1/d of the term: `y/3`, `y^2/3*x`, `1/2/3`.
             while let Some(denominator) = self.c.denominator()? {
                 narrow::id(self.parsed.factors.len()).map_err(|_| Error::Size)?;
+                blocks::room_for(&self.parsed.factors, 1)?;
                 self.parsed.factors.push(Factor {
                     numerator: Literal::Small(1),
                     denominator: Some(denominator),
@@ -1201,35 +1448,48 @@ impl<'h, 'a> Parser<'h, 'a> {
                 break;
             }
         }
-        let monomial = self.distinct(budget)?;
+        let monomial = self
+            .parsed
+            .distinct(&self.exponents, &self.touched, budget)?;
         narrow::id(self.parsed.terms.len()).map_err(|_| Error::Size)?;
         let end = self.parsed.factors.len().narrow();
-        self.parsed
-            .terms
-            .push(Term::new(end, monomial, line, negative)?);
+        let term = Term {
+            end,
+            monomial,
+            negative,
+        };
+        blocks::room_for(&self.parsed.terms, 1)?;
+        self.parsed.terms.push(term);
         let bytes = self.c.pos - self.spent;
         self.spent = self.c.pos;
         budget.spend(bytes + monomial_units(self.touched.len()), Site::Parse)?;
         Ok(())
     }
+}
 
-    /// The number of the current term's monomial among the text's distinct
-    /// monomials, in the order the text first writes them: found by its hash
-    /// over the variables the term names (`monomial_hash`) and the test
-    /// that a distinct monomial names as many variables with the term's
-    /// exponents, and, where none does, numbered next, its variables and
-    /// exponents appended to `named`. `MonoId::NONE` where its degree passes
-    /// `Dense32`. `Error::Size` where the distinct monomials, or their
-    /// variables, are more than a u32 id numbers; the stop where the
-    /// budget's check stops the call in a growth of the index, spent at
-    /// `Site::Parse`.
-    fn distinct(&mut self, budget: &mut Budget) -> Result<MonoId, Unread> {
-        let (exponents, touched) = (&self.exponents, &self.touched);
+impl Parsed<'_> {
+    /// The number of a term's monomial among the instance's distinct
+    /// monomials, in the order the instance first writes them: `exponents`
+    /// holds one exponent per variable, 0 but at `touched`, the variables of
+    /// its nonzero exponents, each once. Found by its hash over those
+    /// variables (`monomial_hash`) and the test that a distinct monomial
+    /// names as many variables with the term's exponents, and, where none
+    /// does, numbered next, its variables and exponents appended to `named`.
+    /// `MonoId::NONE` where its degree passes `Dense32`. `Error::Size` where
+    /// the distinct monomials, or their variables, are more than a u32 id
+    /// numbers; the stop where the budget's check stops the call in a growth
+    /// of the index, spent at `Site::Parse`.
+    fn distinct(
+        &mut self,
+        exponents: &[u32],
+        touched: &[usize],
+        budget: &mut Budget,
+    ) -> Result<MonoId, Unread> {
         let degree: u64 = touched.iter().map(|&i| u64::from(exponents[i])).sum();
         if degree > u64::from(Dense32::MAX_DEGREE) {
             return Ok(MonoId::NONE);
         }
-        let p = &mut self.parsed;
+        let p = self;
         let hash = monomial_hash(&p.multipliers, touched.iter().map(|&i| (i, exponents[i])));
         let found = p.index.find(hash, |k| {
             let named = &p.named[p.named_at[k] as usize..p.named_at[k + 1] as usize];
@@ -1243,9 +1503,11 @@ impl<'h, 'a> Parser<'h, 'a> {
         let id = MonoId::new(distinct - 1).map_err(|_| Error::Size)?;
         // The variables number below 2^32, as the names' index does, and an
         // exponent past u32::MAX is cut there (`raise`).
+        blocks::room_for(&p.named, touched.len())?;
         p.named
             .extend(touched.iter().map(|&i| (i.narrow(), exponents[i])));
         let at = narrow::id(p.named.len()).map_err(|_| Error::Size)?;
+        blocks::room_for(&p.named_at, 1)?;
         p.named_at.push(at);
         p.index
             .insert(slot, hash, distinct, budget, Site::Parse, |k| {
@@ -1255,17 +1517,125 @@ impl<'h, 'a> Parser<'h, 'a> {
         Ok(id)
     }
 
-    /// Keeps the parse's error, the terms the broken generator read before
-    /// it as the last generator, and the factors the broken term read.
-    fn broken(&mut self, error: Error) {
-        let parsed = &mut self.parsed;
+    /// Keeps the parse's error in the generator `g`, the terms that
+    /// generator read before it as the last generator, and the factors the
+    /// broken term read. A stop where `blocks::room` refuses the generator's
+    /// place.
+    fn broken(&mut self, error: Error, g: usize) -> Result<(), Stop> {
+        let parsed = self;
         let start = parsed.generators.last().map_or(0, |g| g.end);
         let end = parsed.terms.len().narrow();
         if start < end {
+            blocks::room_for(&parsed.generators, 1)?;
             parsed.generators.push(start..end);
         }
         let first = parsed.terms.last().map_or(0, |t| t.end);
-        parsed.error = Some((error, first..parsed.factors.len().narrow()));
+        parsed.error = Some((error, g, first..parsed.factors.len().narrow()));
+        Ok(())
+    }
+}
+
+impl<'a> Parsed<'a> {
+    /// The generators of the instance of terms `instance`, parsed as a
+    /// text's are: per term its sign, its coefficient as one numeric factor,
+    /// and its monomial's number, spent on `budget` at `Site::Parse`, a unit
+    /// a variable of each term and its monomial as `monomial_units` says. An
+    /// exponent past `u32::MAX` is cut there, as the parse of a text cuts it.
+    /// A denominator 0 breaks the instance with `Error::NoInverse` in its
+    /// generator, as a text's breaks it. The stop where the budget's check
+    /// stops the call.
+    fn of_terms(instance: &'a Instance, budget: &mut Budget) -> Result<Parsed<'a>, Stop> {
+        let n = instance.variables();
+        let mut parsed = Parsed {
+            generators: Vec::new(),
+            terms: Vec::new(),
+            factors: Vec::new(),
+            variables: n,
+            multipliers: multipliers(n, &mut Xoshiro256PlusPlus::seed_from_u64(NO_SEED)),
+            index: HashIndex::new(),
+            named: Vec::new(),
+            named_at: vec![0],
+            error: None,
+            source: Source::Terms(instance),
+        };
+        match parsed.read_terms(instance, budget) {
+            Ok(()) => {}
+            Err(Unread::Error(error)) => {
+                let g = parsed.generators.len();
+                parsed.broken(error, g)?;
+            }
+            Err(Unread::Stop(stop)) => return Err(stop),
+        }
+        Ok(parsed)
+    }
+
+    /// Reads `instance`'s generators into the parsed form, as `of_terms`
+    /// says: `Error::Size` where the generators, their terms, or their
+    /// distinct monomials are more than a u32 id numbers.
+    fn read_terms(&mut self, instance: &'a Instance, budget: &mut Budget) -> Result<(), Unread> {
+        let n = instance.variables();
+        let mut exponents = vec![0u32; n];
+        let mut touched: Vec<usize> = Vec::new();
+        for (g, terms) in instance.generators().enumerate() {
+            narrow::id(self.generators.len()).map_err(|_| Error::Size)?;
+            let start = self.terms.len().narrow();
+            for t in terms {
+                for &i in &touched {
+                    exponents[i] = 0;
+                }
+                touched.clear();
+                for (i, &e) in instance.exponents(t).iter().enumerate() {
+                    if e != 0 {
+                        touched.push(i);
+                        exponents[i] = u32::try_from(e).unwrap_or(u32::MAX);
+                    }
+                }
+                let (factor, negative) = match instance.coefficient(t) {
+                    Read::Integer(v) => (
+                        Factor {
+                            numerator: Literal::Small(v),
+                            denominator: None,
+                        },
+                        false,
+                    ),
+                    Read::Rational {
+                        negative,
+                        numerator,
+                        denominator,
+                    } => {
+                        let d = Literal::of_limbs(denominator);
+                        let denominator = match d.value() {
+                            Some(0) => return Err(self.no_inverse(g).into()),
+                            Some(1) => None,
+                            Some(_) | None => Some(d),
+                        };
+                        let factor = Factor {
+                            numerator: Literal::of_limbs(numerator),
+                            denominator,
+                        };
+                        (factor, negative)
+                    }
+                };
+                narrow::id(self.factors.len()).map_err(|_| Error::Size)?;
+                blocks::room_for(&self.factors, 1)?;
+                self.factors.push(factor);
+                let monomial = self.distinct(&exponents, &touched, budget)?;
+                narrow::id(self.terms.len()).map_err(|_| Error::Size)?;
+                let end = self.factors.len().narrow();
+                let term = Term {
+                    end,
+                    monomial,
+                    negative,
+                };
+                blocks::room_for(&self.terms, 1)?;
+                self.terms.push(term);
+                budget.spend(n + monomial_units(touched.len()), Site::Parse)?;
+            }
+            let end = self.terms.len().narrow();
+            blocks::room_for(&self.generators, 1)?;
+            self.generators.push(start..end);
+        }
+        Ok(())
     }
 }
 
@@ -1288,14 +1658,20 @@ pub(crate) fn decimal_units(x: &BigUint) -> usize {
     reason = "a number in memory has fewer limbs than usize counts"
 )]
 pub(crate) fn limbs(x: &BigUint) -> usize {
-    x.bits().div_ceil(64) as usize
+    bits_limbs(x.bits()) as usize
+}
+
+/// The limbs of 64 bits a number of `bits` bits takes, 0 for 0.
+pub(crate) fn bits_limbs(bits: u64) -> u64 {
+    bits.div_ceil(u64::from(u64::BITS))
 }
 
 // text-stop-latency.1 design-checked -- every text spends a unit of work a byte on the call's budget as it is written, and a writer stops where the budget's check stops the call, not a tick per polynomial or entry nor one full check after each text (log 0057-1)
 /// Writes the polynomials as the canonical basis text: `[`, the polynomials
 /// separated by `,` and a line feed, `]:` and a line feed. Each polynomial
-/// spends a unit of `budget` per byte of its terms, after every `CHUNK`
-/// terms and at its end; the brackets, the separators, and a zero
+/// spends a unit of `budget` per byte of its terms and per variable of
+/// each monomial written from its exponents (`write_kept`), after every
+/// `CHUNK` terms and at its end; the brackets, the separators, and a zero
 /// polynomial's `0` spend nothing. A stop where the budget's check stops
 /// the call, the text then cut short.
 pub(crate) fn write_basis<'p, F: Field, M: Format, D: Module + 'p>(
@@ -1309,11 +1685,13 @@ pub(crate) fn write_basis<'p, F: Field, M: Format, D: Module + 'p>(
     // result-time.11 design-checked -- the basis text over GF(p) is reserved once, before its `[`, at the sum of its terms' longest texts and its brackets and separators, not grown by doubling from the first term's reservation or as a String grows (log 0042-1)
     let k = polys.clone().count();
     let terms: usize = polys.clone().map(|g| g.len().max(1)).sum();
-    out.reserve(reservation(
+    let reserved = reservation(
         (4 + 2 * k.saturating_sub(1)).saturating_add(terms.saturating_mul(term_longest(names))),
-    ));
+    );
+    blocks::room_for_text(out, reserved)?;
+    out.reserve(reserved);
     out.push('[');
-    let mut texts = Texts::new(table.len(), names.len());
+    let mut texts = Texts::new(table.len(), names.len())?;
     for (k, p) in polys.enumerate() {
         if k > 0 {
             out.push_str(",\n");
@@ -1347,14 +1725,16 @@ struct Texts {
 const COPY: usize = 32;
 
 impl Texts {
-    /// No text yet, for a table of `monomials` ids on `variables` variables.
-    fn new(monomials: usize, variables: usize) -> Texts {
-        Texts {
+    /// No text yet, for a table of `monomials` ids on `variables` variables;
+    /// a stop where `blocks::room` refuses the index.
+    fn new(monomials: usize, variables: usize) -> Result<Texts, Stop> {
+        blocks::room_of::<u32>(monomials)?;
+        Ok(Texts {
             at: vec![0; monomials],
             arena: vec![0; 1 + COPY],
             e: vec![0; variables],
             variables: 0,
-        }
+        })
     }
 
     /// The variables of the monomials written from their exponents since
@@ -1365,20 +1745,37 @@ impl Texts {
 
     /// The offset of m's length byte in the arena, its text written there
     /// the first time. None where the text is not kept: `e` then holds m's
-    /// exponents.
+    /// exponents. A stop where `blocks::room` refuses the arena's growth.
     #[inline(always)]
-    fn text<M: Format>(&mut self, table: &Table<M>, names: &[&str], m: MonoId) -> Option<usize> {
+    fn text<M: Format>(
+        &mut self,
+        table: &Table<M>,
+        names: &[&str],
+        m: MonoId,
+    ) -> Result<Option<usize>, Stop> {
         let at = self.at[m.index()];
         if at != 0 {
-            return Some(at as usize);
+            return Ok(Some(at as usize));
         }
         self.keep(table, names, m)
     }
 
     /// Writes m's text past the arena's last text, and keeps it where its
-    /// length fits a byte and its offset a u32.
+    /// length fits a byte and its offset a u32. A stop where `blocks::room`
+    /// refuses the arena's growth, before anything is written.
     #[inline(never)]
-    fn keep<M: Format>(&mut self, table: &Table<M>, names: &[&str], m: MonoId) -> Option<usize> {
+    fn keep<M: Format>(
+        &mut self,
+        table: &Table<M>,
+        names: &[&str],
+        m: MonoId,
+    ) -> Result<Option<usize>, Stop> {
+        // The arena ends in `COPY` zero bytes, which the text takes the place
+        // of and then leaves again: the room is the length byte and the
+        // longest text, and the reserve makes the later `resize` a copy.
+        let more = 1 + monomial_longest(names);
+        blocks::room_for(&self.arena, more)?;
+        self.arena.reserve(more);
         table.unpack(m, &mut self.e);
         self.variables += self.e.len();
         let at = self.arena.len() - COPY;
@@ -1395,12 +1792,12 @@ impl Texts {
         if n > u8::MAX as usize || at > u32::MAX as usize {
             self.arena.truncate(at);
             self.arena.resize(at + COPY, 0);
-            return None;
+            return Ok(None);
         }
         self.arena[at] = n.narrow();
         self.arena.resize(self.arena.len() + COPY, 0);
         self.at[m.index()] = at.narrow();
-        Some(at)
+        Ok(Some(at))
     }
 }
 
@@ -1436,8 +1833,10 @@ fn write_kept<F: Field, M: Format, D: Module>(
             let kept = if unit {
                 None
             } else {
-                texts.text(table, names, m)
+                texts.text(table, names, m)?
             };
+            // hard-memory-ceiling.17 design-checked -- a term's text asks room for the vector's growth by its longest text, one compare a term where the capacity holds it, not the room asked once per chunk for `CHUNK` longest texts, which a text of short terms would find a refusal of room its terms never take (not measured)
+            blocks::room_for(bytes, longest)?;
             let write = |w: &mut Spare<'_>| {
                 if k > 0 {
                     w.byte(b'+');
@@ -1503,6 +1902,8 @@ pub(crate) fn write_poly<F: Field, M: Format, D: Module>(
         for (i, (&m, &c)) in ms.iter().zip(cs).enumerate() {
             let k = j * CHUNK + i;
             let v = field.value(c);
+            // hard-memory-ceiling.17: a term's room by its longest text.
+            blocks::room_for(bytes, longest)?;
             let write = |w: &mut Spare<'_>| {
                 if k > 0 {
                     w.byte(b'+');
@@ -1527,6 +1928,33 @@ pub(crate) fn write_poly<F: Field, M: Format, D: Module>(
         budget.spend(bytes.len() - mark + ms.len() * e.len(), Site::Text)?;
     }
     Ok(())
+}
+
+/// Writes a derivation text's last line: `basis: `, the steps `e[k]` of
+/// `steps` separated by `, `, and a line feed. Spends a unit of `budget`
+/// per byte, after every `CHUNK` steps and at its end. A stop where the
+/// budget's check stops the call, the text then cut short.
+pub(crate) fn write_basis_line(
+    out: &mut String,
+    steps: impl Iterator<Item = usize>,
+    budget: &mut Budget,
+) -> Result<(), Stop> {
+    let mut mark = out.len();
+    out.push_str("basis: ");
+    for (m, k) in steps.enumerate() {
+        if m > 0 {
+            if m % CHUNK == 0 {
+                budget.spend(out.len() - mark, Site::Text)?;
+                mark = out.len();
+            }
+            out.push_str(", ");
+        }
+        out.push_str("e[");
+        out.push_str(&k.to_string());
+        out.push(']');
+    }
+    out.push('\n');
+    budget.spend(out.len() - mark, Site::Text)
 }
 
 /// The most decimal digits of a u64: 20.

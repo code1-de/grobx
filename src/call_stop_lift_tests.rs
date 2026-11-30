@@ -3,9 +3,11 @@
 //! from inside (`iterations/0138-call-stop-latency/plan.md`, _Test code_,
 //! `call_stop_lift_tests.rs`).
 
-use crate::budget::Site;
-use crate::call_stop_sites_tests::{Case, stops_at};
+use crate::budget::{STOP_SKIPS, Site};
+use crate::call_stop_sites_tests::{Case, forced, stops_at};
+use crate::shared_tests::{error_report, stop_of};
 use crate::systems::{dense, random_system};
+use crate::{Error, Stop};
 
 /// The lift's, FGLM's, and the cofactors' sites, each with a call that reaches it: random systems
 /// over ℚ; a dense zero-dimensional system in lex over GF(65521), which FGLM changes; a random
@@ -37,4 +39,54 @@ fn every_site_of_the_lift_stops() {
     }
     let joined = failures.join("\n");
     assert!(failures.is_empty(), "{joined}");
+}
+
+/// `forced`'s call of `case` with the first `skips` checks at `site` passed.
+fn forced_past(case: &Case, site: Site, skips: u64) -> Error {
+    STOP_SKIPS.set(skips);
+    let (got, _) = forced(case, Some(site));
+    STOP_SKIPS.set(0);
+    got.expect_err("a stopped call")
+}
+
+/// The checks at `site` of `case`'s call, with every spend checking and no stop.
+fn checks_at(case: &Case, site: Site) -> u64 {
+    let (got, sites) = forced(case, None);
+    got.expect("the call without a stop");
+    sites
+        .into_iter()
+        .map(|s| u64::from(s as usize == site as usize))
+        .sum()
+}
+
+/// call-stop-latency.30: a stop at any check of the images of a lift over ℚ, the check among them
+/// where the run's shape is kept, returns the counts of a run that reached a round.
+#[test]
+fn a_stop_in_the_images_keeps_the_counts() {
+    let case = Case::new(random_system(0, 11), "grevlex", false);
+    let checks = checks_at(&case, Site::Images);
+    assert!(checks > 1, "{checks} checks at the images");
+    for skips in 0..checks {
+        let error = forced_past(&case, Site::Images, skips);
+        let (stop, stats) = stop_of(&error).unwrap_or_else(|| panic!("no stop: {error:?}"));
+        assert_eq!(stop, Stop::Deadline, "check {skips}");
+        assert!(stats.rounds > 0, "check {skips}: {stats:?}");
+    }
+}
+
+/// fglm-lex.4: a lex call on a curve checks once as FGLM finds no staircase and once more as the
+/// report's verdict asks why; a stop at either ends FGLM's lines on `verdict=stop`.
+#[test]
+fn a_stop_in_fglms_verdict() {
+    let mut case = Case::new("x,y\n65521\nx*y-1\n", "lex", false);
+    case.params.options.report = true;
+    assert_eq!(checks_at(&case, Site::Fglm), 2);
+    for skips in 0..2 {
+        let error = forced_past(&case, Site::Fglm, skips);
+        let lines = error_report(&error);
+        assert!(
+            lines.iter().any(|l| l.is("fglm", &[("verdict", "stop")])),
+            "check {skips}: {lines:?}"
+        );
+    }
 }

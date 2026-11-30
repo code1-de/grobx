@@ -13,20 +13,22 @@ use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::Stats;
 use crate::budget::Budget;
+use crate::checker::Order;
 use crate::cofactors::{Cofactors, NoCofactors, Tracked};
 use crate::f4;
 use crate::field::{Field, Gf31};
 use crate::id::{RowId, RowSource};
-use crate::matrix::{self, Buffers, Combine};
+use crate::matrix::{Buffers, Combine};
 use crate::module::Rank1;
 use crate::monomial::{Dense16, Format};
 use crate::order::Grevlex;
 use crate::poly::{Basis, Elements, Poly};
-use crate::shared_tests::{Random, budget, rows};
+use crate::shared_tests::{Random, budget, rows, verdict_of};
 use crate::systems::{Rng, dense, random_system};
 use crate::table::Table;
 use crate::text::{Header, Unread, write_basis};
 use crate::trace::{NoLearner, NoTrace, Trace};
+use crate::waves;
 
 /// A trace that listens and keeps nothing.
 struct Listening;
@@ -92,7 +94,7 @@ impl Random {
                 }
             }
         }
-        let matrix = matrix::build(
+        let matrix = waves::build(
             &mut table,
             &basis,
             &Grevlex,
@@ -168,7 +170,7 @@ fn plain_run<C: Cofactors<Gf31, Dense16>, T: Trace>(
         &mut budget(),
         &mut Stats::default(),
         &mut NoLearner,
-        seed,
+        Some(seed),
     )
     .unwrap();
     (table, elements)
@@ -244,26 +246,9 @@ fn the_plain_runs_cofactors_are_accepted() {
             &mut Xoshiro256PlusPlus::seed_from_u64(2),
         );
         let (table, elements) = plain_run(text, &mut cof, &mut NoTrace, 9);
-        let basis = basis_text(text, &table, &elements);
-        let rows: Vec<_> = elements.into_iter().map(|(_, row)| row).collect();
-        let mut cofactors = String::new();
-        cof.write(
-            &mut cofactors,
-            &header.names,
-            &Grevlex,
-            &rows,
-            &mut Budget::unbounded(),
-        )
-        .expect("a budget without bounds never stops");
-        let verdict = grobx_checker::check(
-            text,
-            &basis,
-            &cofactors,
-            &grobx_checker::Order::Grevlex,
-            grobx_checker::Mode::Exact,
-        )
-        .unwrap_or_else(|e| panic!("{name}: {e:?}\n{basis}\n{cofactors}"));
-        assert_eq!(verdict.groebner, Ok(()), "{name}\n{text}\n{basis}");
-        assert_eq!(verdict.reduced, Ok(()), "{name}\n{text}\n{basis}");
+        let (polys, rows): (Vec<_>, Vec<_>) = elements.into_iter().unzip();
+        let verdict = verdict_of(text, &Order::Grevlex, &table, &field, &polys, &rows, &cof);
+        assert_eq!(verdict.groebner, Ok(()), "{name}\n{text}");
+        assert_eq!(verdict.reduced, Ok(()), "{name}\n{text}");
     }
 }

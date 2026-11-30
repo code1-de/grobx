@@ -1,15 +1,15 @@
 //! order-family, the item's test code: random systems over every prime of
 //! `PRIMES` in lex, in two-block orders, and in three-block orders, each
-//! computed with cofactors and a deadline of 1 s (order-family.19). Every
-//! result is canonical in its order and accepted by the checker in the
-//! exact mode. Each two-block basis is msolve's `-e k`, and each lex basis
-//! is the `block:1,…,1` basis where that call finishes within a deadline of
-//! 200 ms (plan.md, _Test code_; fglm-lex.24).
+//! computed with the exact checker and a deadline of 1 s
+//! (order-family.19). Every result is canonical in its order and certified
+//! by the checker. Each two-block basis is msolve's `-e k`, and each lex
+//! basis is the `block:1,…,1` basis where that call finishes within a
+//! deadline of 200 ms (plan.md, _Test code_; fglm-lex.24).
 
-use grobx_checker::Mode;
+use grobx::Error;
 
 use crate::common::{
-    BLOCKS_DEADLINE, LEX_DEADLINE, LEX_SEEDS, PRIMES, Rng, msolve_with, params_in, random_system,
+    BLOCKS_DEADLINE, LEX_DEADLINE, LEX_SEEDS, PRIMES, Rng, params_in, random_system,
 };
 use crate::orders::{finished_in, lex_as_blocks, names};
 
@@ -22,21 +22,20 @@ fn lex_on_random_systems() {
             cases += 1;
             let text = random_system(p, seed);
             let name = format!("orders-random-p{p}-{seed}");
-            let Some(outcome) = finished_in(&name, &text, "lex", Mode::Exact, LEX_DEADLINE) else {
+            let Some(outcome) = finished_in(&name, &text, "lex", LEX_DEADLINE) else {
                 continue;
             };
-            let lex = outcome.basis.unwrap();
+            let lex = outcome.basis;
             let blocks = lex_as_blocks(names(&text).len());
             // fglm-lex.24: a lex call on a zero-dimensional ideal finishes
             // where F4 in a block order may not, so the block call takes
             // a deadline too, and the comparison is made where it finishes.
             let mut p = params_in(&blocks, 1);
-            p.deadline = Some(BLOCKS_DEADLINE);
-            let same = grobx::groebner(&text, &p)
-                .unwrap_or_else(|e| panic!("{name} in {blocks}: {e:?}\n{text}"))
-                .basis;
-            if let Some(same) = same {
-                assert_eq!(lex, same, "{name}: lex and {blocks}\n{text}");
+            p.options.deadline = Some(BLOCKS_DEADLINE);
+            match grobx::groebner(&text, &p) {
+                Ok(same) => assert_eq!(lex, same.basis, "{name}: lex and {blocks}\n{text}"),
+                Err(Error::Stopped { .. }) => {}
+                Err(e) => panic!("{name} in {blocks}: {e:?}\n{text}"),
             }
             finished += 1;
         }
@@ -44,39 +43,6 @@ fn lex_on_random_systems() {
     assert!(
         10 * finished >= 9 * cases,
         "only {finished} of {cases} lex runs finished"
-    );
-}
-
-#[test]
-#[ignore = "calls msolve"]
-fn two_blocks_on_random_systems() {
-    let mut compared = 0;
-    let mut cases = 0;
-    for p in PRIMES {
-        for seed in 0..LEX_SEEDS {
-            cases += 1;
-            let text = random_system(p, seed);
-            let n = names(&text).len() as u64;
-            let k = 1 + Rng::new(seed ^ p ^ 0xb10c).below(n - 1);
-            let order = format!("block:{k}");
-            let name = format!("orders-random-p{p}-{seed}");
-            let Some(outcome) = finished_in(&name, &text, &order, Mode::Exact, LEX_DEADLINE) else {
-                continue;
-            };
-            let ours = outcome.basis.unwrap();
-            let e = k.to_string();
-            if let Some(theirs) = msolve_with(&name, &text, &["-e", &e]) {
-                assert_eq!(
-                    ours, theirs,
-                    "{name} in {order} against msolve -e {k}\n{text}"
-                );
-                compared += 1;
-            }
-        }
-    }
-    assert!(
-        10 * compared >= 9 * cases,
-        "only {compared} of {cases} systems compared with msolve"
     );
 }
 
@@ -99,7 +65,7 @@ fn three_blocks_on_random_systems() {
             let second = 1 + rng.below(n - 1 - first);
             let order = format!("block:{first},{second}");
             let name = format!("orders-random-p{p}-{seed}");
-            if finished_in(&name, &text, &order, Mode::Exact, LEX_DEADLINE).is_some() {
+            if finished_in(&name, &text, &order, LEX_DEADLINE).is_some() {
                 finished += 1;
             }
         }

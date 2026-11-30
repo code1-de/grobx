@@ -26,8 +26,8 @@ const CASES: u64 = 20;
 /// The operations of each case of test 5.
 const STEPS: u64 = 200;
 
-/// The widest dense row of test 5.
-const WIDTH: u64 = 300;
+/// The widest dense row of test 5, and of `reduce_threads_crew_tests.rs`' test 4.
+pub(crate) const WIDTH: u64 = 300;
 
 /// A random sparse row of width `width` over GF(2): increasing columns,
 /// each kept with probability 1/4, every coefficient 1.
@@ -193,9 +193,9 @@ fn the_band_operations_add_mod_2() {
 /// A reduction's rows made, rows that reduced to zero, pivots, and order,
 /// each made row's coefficients as their values, and its reductions and
 /// zeros.
-type Outcome = (Made<u64>, u64, u64);
+pub(crate) type Outcome = (Made<u64>, u64, u64);
 
-fn outcome<F: Field>(field: &F, reduction: &Reduction<F>) -> Outcome {
+pub(crate) fn outcome<F: Field>(field: &F, reduction: &Reduction<F>) -> Outcome {
     let (rows, zero, pivots, taken) = made(reduction);
     let rows = rows
         .into_iter()
@@ -210,7 +210,7 @@ fn outcome<F: Field>(field: &F, reduction: &Reduction<F>) -> Outcome {
 
 /// `matrix::reduce` of `m` under a fresh budget and buffers, with the
 /// back-substitution where `full` holds.
-fn plain<F: Field>(m: &Random<F>, full: bool) -> Outcome {
+pub(crate) fn plain<F: Field>(m: &Random<F>, full: bool) -> Outcome {
     let reduction = matrix::reduce::<F, Dense16, Rank1, NoCofactors>(
         &m.field,
         &m.basis,

@@ -4,15 +4,12 @@
 //! whose matrices they reduce, over primes on both sides of 2^16 and over
 //! `Gf64`.
 
-use std::num::NonZeroU32;
-
 use grobx::field::{Field, Gf31, Gf64};
 use grobx::id::MonoId;
-use grobx_checker::Mode;
 
 use crate::common::{
-    EDGE_BASES, P, P31, Rng, assert_accepted, degree_bound, dense, params, points, random_square,
-    run, with_cofactors,
+    EDGE_BASES, P, P31, Rng, bounded_checked, checked, dense, params, random_square, run,
+    run_certified,
 };
 use crate::large::{LARGEST, LEAST, over};
 use crate::orders::{accepted_in, assert_canonical};
@@ -143,21 +140,19 @@ fn many_subtractions_from_one_entry() {
 
 /// The edge cases over 65521 and 65537, the two loops of `Gf31`, over
 /// 2^31 − 1, and over `Gf64`'s least prime, signatures on and off: each
-/// basis canonical and accepted by the checker in the exact mode, and over
-/// 65521 as written.
+/// basis canonical and certified by the exact checker, and over 65521 as
+/// written.
 #[test]
 fn the_edge_cases_on_both_sides_of_2_to_the_16() {
     for p in [P, 65537, P31, LEAST] {
         for (case, generators, want) in EDGE_BASES {
             let text = format!("x,y,z\n{p}\n{generators}\n");
             for signatures in [true, false] {
-                let mut params = with_cofactors(0x0de7);
-                params.signatures = signatures;
-                let outcome = run(&text, &params);
-                let basis = outcome.basis.as_deref().unwrap();
+                let mut params = checked(0x0de7);
+                params.options.signatures = signatures;
+                let basis = run_certified(&text, &params).basis;
                 let name = format!("{case} over {p}, signatures {signatures}");
-                assert_canonical(&name, &text, basis, "grevlex");
-                assert_accepted(&name, &text, &outcome, Mode::Exact);
+                assert_canonical(&name, &text, &basis, "grevlex");
                 if p == P {
                     assert_eq!(basis, want, "{name}");
                 }
@@ -167,10 +162,10 @@ fn the_edge_cases_on_both_sides_of_2_to_the_16() {
 }
 
 /// Generated systems read over 65537, 2^31 − 1, and `Gf64`'s least prime:
-/// the plain run without cofactors, which reduces random combinations of
-/// rows (gfp-unsolved.2), returns the basis of the plain run with
-/// cofactors, which reduces each row on its own (gfp-unsolved.8), and the
-/// checker accepts the latter in its cheap mode.
+/// the plain run without the checker, which reduces random combinations of
+/// rows (gfp-unsolved.2), returns the basis of the plain run with the
+/// checker, which reduces each row on its own (gfp-unsolved.8), and the
+/// call's checker at an error bound certifies the latter.
 #[test]
 fn combinations_and_rows_agree_over_large_primes() {
     for (stem, system) in [
@@ -181,25 +176,19 @@ fn combinations_and_rows_agree_over_large_primes() {
             let text = over(&system, p);
             let name = format!("{stem} over {p}");
             let mut plain = params(11);
-            plain.signatures = false;
+            plain.options.signatures = false;
             let combined = run(&text, &plain);
-            let mut tracked = with_cofactors(11);
-            tracked.signatures = false;
-            let rows = run(&text, &tracked);
+            let mut tracked = bounded_checked(11);
+            tracked.options.signatures = false;
+            let rows = run_certified(&text, &tracked);
             assert_eq!(combined.basis, rows.basis, "{name}");
-            let k = points(p, degree_bound(&text, &rows));
-            let mode = Mode::Cheap {
-                points: NonZeroU32::new(k).unwrap(),
-                seed: 0x0de7 ^ p,
-            };
-            assert_accepted(&name, &text, &rows, mode);
         }
     }
 }
 
 /// Zero-dimensional dense cubic systems in lex over 65521 and 2^31 − 1: FGLM's
-/// row operations change the grevlex basis, and the checker accepts the
-/// lex basis with its cofactors in the exact mode.
+/// row operations change the grevlex basis, and the call's exact checker
+/// certifies the lex basis.
 #[test]
 fn lex_through_fglm_over_both_fields() {
     for (stem, system) in [
@@ -208,7 +197,7 @@ fn lex_through_fglm_over_both_fields() {
     ] {
         for p in [P, P31] {
             let text = over(&system, p);
-            accepted_in(&format!("{stem} over {p}"), &text, "lex", Mode::Exact);
+            accepted_in(&format!("{stem} over {p}"), &text, "lex");
         }
     }
 }

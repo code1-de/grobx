@@ -1,14 +1,13 @@
 //! gf2-signature-losses, the item's test code: the edge cases of
 //! `OBJECTIVES.md` over GF(2) in three orders, generated boolean systems
-//! against the calls without signatures and with cofactors, and the first
+//! against the calls without signatures and with the checker, and the first
 //! run line of a call by its field, cofactors, signatures, and order
 //! (`iterations/0129-gf2-signature-losses/plan.md`, _Test code_, 1 to 3).
 
 use grobx::CheckerMode;
-use grobx_checker::Mode;
 
 use crate::common::systems::{boolean, random_sparse};
-use crate::common::{ORDERS, P, assert_accepted, params_in, run, with_cofactors_in};
+use crate::common::{ORDERS, P, checked_in, params_in, run, run_certified, with_cofactors_in};
 use crate::gf2_reduction_time::EDGE;
 use crate::orders::assert_canonical;
 use crate::report::{of, report};
@@ -17,7 +16,7 @@ use crate::report::{of, report};
 /// `signatures` says.
 fn params_with(order: &str, seed: u64, signatures: bool) -> grobx::Params {
     let mut p = params_in(order, seed);
-    p.signatures = signatures;
+    p.options.signatures = signatures;
     p
 }
 
@@ -30,11 +29,9 @@ fn edge_cases_by_engine() {
         let text = format!("x,y,z\n2\n{generators}\n");
         for order in ORDERS {
             let name = format!("{case}, {order}");
-            let basis = run(&text, &params_with(order, 0xa2d0, true)).basis.unwrap();
+            let basis = run(&text, &params_with(order, 0xa2d0, true)).basis;
             assert_canonical(&name, &text, &basis, order);
-            let without = run(&text, &params_with(order, 0xa2d0, false))
-                .basis
-                .unwrap();
+            let without = run(&text, &params_with(order, 0xa2d0, false)).basis;
             assert_eq!(basis, without, "{name}");
         }
     }
@@ -42,8 +39,8 @@ fn edge_cases_by_engine() {
 
 /// Test 2: boolean systems over GF(2) for n = 6 to 12, m = 2n and
 /// m = n + 2: the default call's basis is that of the call without
-/// signatures, and the call with cofactors is accepted by the checker in
-/// the exact mode with the same basis.
+/// signatures, and the call with the exact checker certifies the same
+/// basis.
 #[test]
 fn boolean_systems_by_engine() {
     for n in 6..=12usize {
@@ -51,20 +48,11 @@ fn boolean_systems_by_engine() {
             let seed = 0xa2e0 + (n * 32 + m) as u64;
             let text = boolean(n, m, seed);
             let name = format!("boolean({n}, {m}, {seed:#x})");
-            let basis = run(&text, &params_with("grevlex", seed, true))
-                .basis
-                .unwrap();
-            let without = run(&text, &params_with("grevlex", seed, false))
-                .basis
-                .unwrap();
+            let basis = run(&text, &params_with("grevlex", seed, true)).basis;
+            let without = run(&text, &params_with("grevlex", seed, false)).basis;
             assert_eq!(basis, without, "{name}: without signatures");
-            let outcome = run(&text, &with_cofactors_in("grevlex", seed));
-            assert_accepted(&name, &text, &outcome, Mode::Exact);
-            assert_eq!(
-                outcome.basis.as_deref(),
-                Some(basis.as_str()),
-                "{name}: with cofactors"
-            );
+            let outcome = run_certified(&text, &checked_in("grevlex", seed));
+            assert_eq!(outcome.basis, basis, "{name}: with the checker");
         }
     }
 }
@@ -72,7 +60,7 @@ fn boolean_systems_by_engine() {
 /// The `engine` and `engine-by` of the first run line of the call of
 /// `text` under `p`, with its report on.
 fn first_run(text: &str, mut p: grobx::Params) -> (String, String) {
-    p.report = true;
+    p.options.report = true;
     let lines = report(&run(text, &p));
     let runs = of(&lines, "run");
     let first = runs.first().expect("a run line");
@@ -83,8 +71,9 @@ fn first_run(text: &str, mut p: grobx::Params) -> (String, String) {
 }
 
 /// Test 3: the first run line names `engine=plain engine-by=field` over
-/// GF(2) in grevlex and in lex without cofactors; `engine=signature` over
-/// GF(2) with cofactors and with the checker; `engine=plain
+/// GF(2) in grevlex and in lex without cofactors, and with the checker
+/// alone, which records the derivation and composes no cofactors
+/// (derivation.6); `engine=signature` over GF(2) with cofactors; `engine=plain
 /// engine-by=signatures-off` with signatures off; `engine=plain
 /// engine-by=order` in a block order; and `engine=signature
 /// engine-by=signatures` over GF(65521).
@@ -106,8 +95,12 @@ fn the_first_run_line() {
         "with cofactors"
     );
     let mut checked = params_with("grevlex", seed, true);
-    checked.checker = Some(CheckerMode::Exact);
-    assert_eq!(first_run(&text, checked).0, "signature", "with the checker");
+    checked.options.checker = Some(CheckerMode::Exact);
+    assert_eq!(
+        first_run(&text, checked),
+        pair("plain", "field"),
+        "with the checker"
+    );
     assert_eq!(
         first_run(&text, params_with("grevlex", seed, false)),
         pair("plain", "signatures-off"),

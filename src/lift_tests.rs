@@ -3,7 +3,6 @@
 
 use std::time::{Duration, Instant};
 
-use grobx_checker::{Mode, Order, check};
 use num_bigint::BigUint;
 
 use crate::budget::Budget;
@@ -17,32 +16,27 @@ use crate::shared_tests::{L1, L2, L3, U1, U2, basis, lift, params, small_primes}
 use crate::systems::{dense, random_square};
 use crate::text::Header;
 use crate::trace::{NoLearner, NoTrace};
-use crate::{Cancel, Outcome, Params, Stop};
+use crate::{Cancel, Ended, Params, Stop};
 
 // hygiene.19 design-checked -- this copy of `with_cofactors` stays, its `params` without the lift's deadline, which the shared `with_cofactors` sets; not the shared one, which would give these tests a deadline they ran without, and not one `fn` that takes the parameters (not measured)
 /// `params(seed)` with cofactors, and with no deadline.
 fn with_cofactors(seed: u64) -> Params {
     let mut p = params(seed);
-    p.cofactors = true;
+    p.options.cofactors = true;
+    #[cfg(feature = "checker")]
+    {
+        p.options.checker = Some(crate::CheckerMode::Exact);
+    }
     p
 }
 
-/// The checker accepts the lift's outcome over Q in grevlex, in the exact
-/// mode.
-fn assert_accepted(case: &str, text: &str, outcome: &Outcome) {
-    let cofactors = outcome.cofactors.as_deref().expect("cofactors");
-    let v = check(
-        text,
-        basis(outcome),
-        cofactors,
-        &Order::Grevlex,
-        Mode::Exact,
-    )
-    .unwrap_or_else(|e| panic!("{case}: the checker cannot read the result: {e:?}"));
-    assert!(
-        v.groebner.is_ok() && v.reduced.is_ok(),
-        "{case}: the checker rejects the result: {v:?}\n{basis}\n{cofactors}",
-        basis = basis(outcome)
+/// The call's checker, which the call's parameters asked for, certified the
+/// lift's outcome over Q.
+fn assert_accepted(case: &str, _text: &str, outcome: &Ended) {
+    assert_eq!(
+        (outcome.stopped, &outcome.flaw),
+        (None, &None),
+        "{case}: the call's checker does not certify the result\n{outcome:?}"
     );
 }
 
@@ -111,12 +105,11 @@ fn read_cofactors(text: &str, names: &[&str]) -> Vec<Vec<Sparse>> {
 /// The image of a run over `text`'s own prime, below 2^31.
 fn image(text: &str, params: &Params) -> Image {
     let header = Header::read(text, &mut Budget::unbounded()).unwrap();
-    let p: u64 = header.characteristic.parse().unwrap();
+    let p = header.characteristic.value().unwrap();
     let named = params.order.clone();
     let mut budget = Budget::new(Instant::now(), params).unwrap();
     let got = image_in(
         Gf31::new(p).unwrap(),
-        text,
         params,
         None,
         &named,
@@ -152,7 +145,7 @@ fn images_match_the_texts() {
             }
             let outcome = crate::groebner(text, &params).unwrap();
             let image = image(text, &params);
-            let read = read_basis(basis(&outcome), &names);
+            let read = read_basis(&outcome.basis, &names);
             let n = names.len();
             assert!(read.iter().all(|g| g.coefs[0] == 1), "monic");
             let leads: Vec<u32> = read
@@ -319,7 +312,7 @@ fn cofactors_are_lifted() {
 fn bounds_stop_the_lift() {
     let text = dense(5, 3, 0, 1);
     let mut p = params(1);
-    p.deadline = Some(Duration::from_millis(50));
+    p.options.deadline = Some(Duration::from_millis(50));
     let start = Instant::now();
     let outcome = lift_text(&text, &p, Vec::new(), &mut Report::default()).unwrap();
     assert_eq!(outcome.stopped, Some(Stop::Deadline));
@@ -333,7 +326,7 @@ fn bounds_stop_the_lift() {
     let mut p = params(1);
     let cancel = Cancel::new();
     cancel.set();
-    p.cancel = Some(cancel);
+    p.options.cancel = Some(cancel);
     let outcome = lift_text(&text, &p, Vec::new(), &mut Report::default()).unwrap();
     assert_eq!(outcome.stopped, Some(Stop::Cancel));
     assert_eq!(outcome.basis, None);

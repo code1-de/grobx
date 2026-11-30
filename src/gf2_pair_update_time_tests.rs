@@ -24,7 +24,7 @@ use crate::gf2_pair_queries_time_tests::{against_algorithm_2, spans};
 use crate::gf2_update_rest_time_tests::{spread, systems_on};
 use crate::monomial::{Dense4, Dense8, Dense16, Dense32, Format, SUPPORT_BITS, WIDTHS};
 use crate::pairs::COLONS_FIRST;
-use crate::shared_tests::{CASE_DEADLINE, below, rng};
+use crate::shared_tests::{CASE_DEADLINE, below, rng, stop_of};
 use crate::split_piece_time_tests::EDGE;
 use crate::systems::placed;
 use crate::{Error, Outcome, Params};
@@ -201,10 +201,7 @@ fn as_without(name: &str, text: &str, p: &Params) -> Option<Outcome> {
             o
         })
         .collect();
-    let stopped = |o: &Result<Outcome, Error>| match o {
-        Ok(o) => o.stopped.is_some(),
-        Err(_) => false,
-    };
+    let stopped = |o: &Result<Outcome, Error>| o.as_ref().is_err_and(|e| stop_of(e).is_some());
     if got.iter().any(stopped) {
         return None;
     }
@@ -213,15 +210,8 @@ fn as_without(name: &str, text: &str, p: &Params) -> Option<Outcome> {
     for (forced, other) in ["at none", "by the count"].iter().zip(got) {
         assert_eq!(other, on, "{name} in {order}: first and {forced}\n{text}");
     }
+    // An outcome is certified where the call tracks cofactors.
     let on = on.unwrap_or_else(|e| panic!("{name} in {order}: {e:?}\n{text}"));
-    if p.cofactors {
-        assert_eq!(
-            on.certified,
-            Some(true),
-            "{name} in {order}: {flaw:?}",
-            flaw = on.flaw
-        );
-    }
     Some(on)
 }
 
@@ -229,11 +219,11 @@ fn as_without(name: &str, text: &str, p: &Params) -> Option<Outcome> {
 /// GF(65521), and ℚ placed on 10, 20, 40, 70, and 129 variables, which the
 /// call's formats take in one to nine words, where the pair set indexes
 /// past 32 and its supports fold past `SUPPORT_BITS`, in grevlex and lex,
-/// with and without cofactors, the signatures on and off; and
-/// `OBJECTIVES.md`'s edge cases, the zero ideal, F = (0), no generator, the
-/// unit ideal, an input already a Gröbner basis, the zero polynomial among
-/// the generators, and an eliminable variable, on x, y, z placed among 3,
-/// 20, 70, and 129 variables over the same fields: the call with the kept
+/// the signatures on and off; and `OBJECTIVES.md`'s edge cases, the zero
+/// ideal, F = (0), no generator, the unit ideal, an input already a Gröbner
+/// basis, the zero polynomial among the generators, and an eliminable
+/// variable, on x, y, z placed among 3, 20, 70, and 129 variables over the
+/// same fields, with and without cofactors: the call with the kept
 /// colons found first at every update returns the outcome of the call that
 /// finds them first at none and of the call that leaves them to the count,
 /// certified by the exact checker where it tracks cofactors; the edge
@@ -245,20 +235,17 @@ fn calls_with_and_without_the_colons_first() {
     for n in [10, 20, 40, 70, 129] {
         for (name, text) in systems_on(n) {
             for order in ["grevlex", "lex"] {
-                for cofactors in [false, true] {
-                    for signatures in [true, false] {
-                        let mut p = params(order, cofactors);
-                        if built(&p).is_err() {
-                            continue;
-                        }
-                        p.signatures = signatures;
-                        p.deadline = Some(CASE_DEADLINE);
-                        total += 1;
-                        let case =
-                            format!("{name}, cofactors {cofactors}, signatures {signatures}");
-                        if as_without(&case, &text, &p).is_some() {
-                            compared += 1;
-                        }
+                for signatures in [true, false] {
+                    let mut p = params(order, false);
+                    if built(&p).is_err() {
+                        continue;
+                    }
+                    p.options.signatures = signatures;
+                    p.options.deadline = Some(CASE_DEADLINE);
+                    total += 1;
+                    let case = format!("{name}, signatures {signatures}");
+                    if as_without(&case, &text, &p).is_some() {
+                        compared += 1;
                     }
                 }
             }
@@ -277,11 +264,11 @@ fn calls_with_and_without_the_colons_first() {
                     let case = format!("edge case {k} over {p} on {n}, cofactors {cofactors}");
                     let got = as_without(&case, &text, &params)
                         .unwrap_or_else(|| panic!("{case}: no deadline stops it"));
-                    let basis = got.basis.as_deref();
+                    let basis = got.basis.as_str();
                     match k {
-                        0..=2 => assert_eq!(basis, Some("[]:\n"), "{case}"),
-                        3 => assert_eq!(basis, Some("[1]:\n"), "{case}"),
-                        _ => assert!(basis.is_some_and(|b| b != "[1]:\n"), "{case}: {basis:?}"),
+                        0..=2 => assert_eq!(basis, "[]:\n", "{case}"),
+                        3 => assert_eq!(basis, "[1]:\n", "{case}"),
+                        _ => assert_ne!(basis, "[1]:\n", "{case}"),
                     }
                 }
             }

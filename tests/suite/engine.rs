@@ -1,10 +1,9 @@
 //! Sub-item 2: the F4 engine through `groebner`, without cofactors. Its
-//! bases are compared with hand-computed texts and with msolve's on random
-//! systems (f4-gfp.41).
+//! bases are compared with hand-computed texts (f4-gfp.41).
 
 use grobx::{Error, MonomialOrder};
 
-use crate::common::{P, PRIMES, TINY, basis, dense, msolve, params, random_system, run, sha256};
+use crate::common::{P, TINY, basis, dense, params, run};
 
 #[test]
 fn the_tiny_instance() {
@@ -52,41 +51,6 @@ fn input_already_a_groebner_basis() {
     assert_eq!(basis(&again), reduced);
 }
 
-/// msolve 0.7.5 returns a wrong basis where a generator is 0 (log 0004-1,
-/// step 5), so msolve sees the instance without it.
-#[test]
-#[ignore = "calls msolve"]
-fn a_zero_generator_changes_nothing() {
-    let with = basis("x,y,z\n65521\nx*y-z,\n0,\ny^2-x\n");
-    let without = basis("x,y,z\n65521\nx*y-z,\ny^2-x\n");
-    assert_eq!(with, without);
-    assert_eq!(
-        Some(without.clone()),
-        msolve("engine-zero-generator", "x,y,z\n65521\nx*y-z,\ny^2-x\n")
-    );
-}
-
-#[test]
-#[ignore = "calls msolve"]
-fn an_eliminable_variable() {
-    for (name, text) in [
-        (
-            "engine-eliminable-first",
-            "x,y,z\n65521\nx-y^2-z,\ny*z-1,\nz^2-y\n",
-        ),
-        (
-            "engine-eliminable-last",
-            "y,z,x\n65521\nx-y^2-z,\ny*z-1,\nz^2-y\n",
-        ),
-        (
-            "engine-eliminable-linear",
-            "x,y,z\n65521\nx-2*y+3*z-5,\nx*y-z^2,\ny^3-x*z+1\n",
-        ),
-    ] {
-        assert_eq!(Some(basis(text)), msolve(name, text), "{name}");
-    }
-}
-
 #[test]
 fn duplicates_and_scalar_multiples() {
     let want = basis(TINY);
@@ -102,46 +66,6 @@ fn one_variable_gives_the_gcd() {
     assert_eq!(basis("x\n65521\nx^5+x+1\n"), "[x^5+x+1]:\n");
 }
 
-#[test]
-#[ignore = "calls msolve"]
-fn small_primes_and_the_largest() {
-    for (name, text) in [
-        ("engine-p2", "x,y,z\n2\nx*y+z,\nx*z+y,\ny*z+x\n"),
-        ("engine-p3", "x,y,z\n3\nx^2+y*z+1,\ny^2+x*z,\nz^2+x*y+2\n"),
-        ("engine-p7", "x,y,z\n7\nx^3-y*z,\ny^3-x*z,\nz^3-x*y\n"),
-        (
-            "engine-p31",
-            "x,y,z\n2147483647\nx^2+123456789*y*z+1,\ny^2-x*z,\nz^2+x*y+2\n",
-        ),
-    ] {
-        assert_eq!(Some(basis(text)), msolve(name, text), "{name}");
-    }
-}
-
-/// Random systems over the five primes, against msolve. msolve refuses the
-/// zero ideal, which a system is where the terms of each generator cancel;
-/// the count of the systems compared leaves room for those.
-#[test]
-#[ignore = "calls msolve"]
-fn random_systems_agree_with_msolve() {
-    let mut compared = 0;
-    for p in PRIMES {
-        for seed in 0..30 {
-            let text = random_system(p, seed);
-            let name = format!("engine-random-p{p}-{seed}");
-            let ours = basis(&text);
-            if let Some(theirs) = msolve(&name, &text) {
-                assert_eq!(ours, theirs, "{name}:\n{text}");
-                compared += 1;
-            }
-        }
-    }
-    assert!(
-        compared >= 140,
-        "msolve took only {compared} of 150 systems"
-    );
-}
-
 /// Coprime leading monomials, whose lcm x^20000·y^20000 `Dense16` cannot
 /// hold: the plain run's product criterion drops the pair, and the
 /// signature run the S-pair, whose Koszul signature it cannot hold either.
@@ -151,11 +75,10 @@ fn random_systems_agree_with_msolve() {
 fn a_coprime_pair_past_the_format() {
     for signatures in [true, false] {
         let mut p = params(1);
-        p.signatures = signatures;
+        p.options.signatures = signatures;
         let outcome = run("x,y\n65521\nx^20000-y,\ny^20000-x\n", &p);
         assert_eq!(
-            outcome.basis.as_deref(),
-            Some("[y^20000+65520*x,\nx^20000+65520*y]:\n"),
+            outcome.basis, "[y^20000+65520*x,\nx^20000+65520*y]:\n",
             "signatures {signatures}"
         );
     }
@@ -181,11 +104,4 @@ fn what_the_engine_refuses() {
         grobx::groebner("x\n7\nx+y\n", &params(1)),
         Err(Error::UnknownVariable { .. })
     ));
-}
-
-#[test]
-fn the_digest_is_sha256() {
-    for text in ["", "[]:\n", "[1]:\n", &basis(TINY)] {
-        assert_eq!(grobx::digest(text), sha256(text));
-    }
 }

@@ -193,8 +193,9 @@ impl Files {
     /// The files of the places of `lead`, whose masks `mask` holds, by key:
     /// a counting sort by key, stable in the places' order. Spent at
     /// `Site::Divisors`, `RUN` places at a time: a lead's support its words
-    /// and `PROBE` units, a unit per bit of a support counted and per bit
-    /// its key reads, and `PROBE` units a place filed. A stop where the
+    /// and `PROBE` units, a unit per bit of a support counted, a unit per
+    /// place keyed and per bit its key reads, and `PROBE` units a place
+    /// filed. A stop where the
     /// budget's check stops the call.
     fn of<M: Format>(
         table: &Table<M>,

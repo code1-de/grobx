@@ -25,7 +25,7 @@ use crate::shared_tests::{L1, L2, L3, L4, LIFT_DEADLINE, basis, residue_of, what
 use crate::systems::{dense, random_square};
 use crate::text::Header;
 use crate::trace::{NoLearner, NoTrace, Record, Recording};
-use crate::{Error, MonomialOrder, Outcome, Params, Threads};
+use crate::{Ended, Error, MonomialOrder, Params, Threads};
 
 /// The least prime past 2^30.
 const N1: u64 = 1_073_741_827;
@@ -58,7 +58,7 @@ pub(crate) fn params_in(order: &str, seed: u64) -> Params {
         Threads::Count(NonZeroUsize::new(1).unwrap()),
         seed,
     );
-    p.deadline = Some(LIFT_DEADLINE);
+    p.options.deadline = Some(LIFT_DEADLINE);
     p
 }
 
@@ -68,7 +68,7 @@ fn params(seed: u64) -> Params {
 
 fn with_cofactors_in(order: &str, seed: u64) -> Params {
     let mut p = params_in(order, seed);
-    p.cofactors = true;
+    p.options.cofactors = true;
     p
 }
 
@@ -83,9 +83,15 @@ pub(crate) fn run_in<F: Field, L: crate::trace::Learner>(
     let header = Header::read(text, &mut Budget::unbounded()).unwrap();
     let named = params.order.clone();
     let mut budget = Budget::new(Instant::now(), params).unwrap();
+    budget.set_threads(
+        params
+            .options
+            .threads
+            .count()
+            .expect("a count of the test's"),
+    );
     image_in(
         field,
-        text,
         params,
         None,
         &named,
@@ -145,7 +151,7 @@ pub(crate) fn run_at(text: &str, params: &Params, q: u64) -> Image {
 
 /// The lift of `text` with the primes `forced` first, learning as `learns`
 /// says, the replays in pairs: its outcome, which must hold a basis.
-fn lift(text: &str, params: &Params, forced: &[u64], learns: Learns) -> Outcome {
+fn lift(text: &str, params: &Params, forced: &[u64], learns: Learns) -> Ended {
     let mut report = Report::default();
     let outcome = lift_text_as(
         text,
@@ -398,7 +404,7 @@ fn pairs_against_alone() {
         for seed in 1..=2 {
             for cofactors in [false, true] {
                 let mut p = params(seed);
-                p.cofactors = cofactors;
+                p.options.cofactors = cofactors;
                 if built(&p).is_err() {
                     continue;
                 }
@@ -419,7 +425,10 @@ fn pairs_against_alone() {
             if built(&p).is_err() {
                 continue;
             }
-            let case = format!("{order}, cofactors {cofactors}", cofactors = p.cofactors);
+            let case = format!(
+                "{order}, cofactors {cofactors}",
+                cofactors = p.options.cofactors
+            );
             let alone = lift(&text, &p, &[], Learns::Alone);
             let paired = lift(&text, &p, &[], Learns::Pairs);
             assert_eq!(paired.basis, alone.basis, "{case}");
@@ -511,7 +520,7 @@ fn the_edge_cases_in_both_modes() {
                 }
                 let name = format!(
                     "{case} in {order}, cofactors {cofactors}",
-                    cofactors = p.cofactors
+                    cofactors = p.options.cofactors
                 );
                 let alone = lift(&text, &p, &[], Learns::Alone);
                 let paired = lift(&text, &p, &[], Learns::Pairs);

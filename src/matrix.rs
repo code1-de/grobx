@@ -5,18 +5,23 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::mem;
+use std::sync::atomic::{self, AtomicUsize};
+use std::sync::{Arc, Mutex};
 
 use rand_core::{Rng, SeedableRng};
 use rand_xoshiro::Xoshiro256PlusPlus;
 
 use crate::Stop;
-use crate::budget::{Budget, Site};
+use crate::blocks;
+use crate::board::{Board, Joined};
+use crate::budget::{Budget, Site, Spend};
 use crate::cofactors::{Cofactors, NoCofactors};
 use crate::columns::{Columns, NARROW_COLUMNS, Row, by_width};
-use crate::divisors::Divisors;
-use crate::field::{BAND, Field};
+use crate::crew::{Claim, Crew, lock};
+use crate::fanout::{self, Job, Lanes, Load};
+use crate::field::{BAND, Field, monic};
 use crate::halt::Halt;
-use crate::id::{Column, KeepId, MadeId, MonoId, RowId, RowSource};
+use crate::id::{Column, KeepId, MadeId, MonoId, Pivot, RowId, RowSource};
 use crate::module::Module;
 use crate::monomial::{Format, PAYLOAD_BITS};
 use crate::narrow;
@@ -24,12 +29,18 @@ use crate::order::Order;
 use crate::packed::{self, Rows};
 use crate::poly::{Basis, Poly};
 use crate::report::{RoundMode, Stage};
-use crate::sig::{Sig, Signatures};
+use crate::share::{self, BLOCK_SHARE_ENTRIES, Pivots, SHARE_ENTRIES, Share};
+use crate::sig::Sig;
 use crate::sketch::{self, Sketch};
 use crate::sort::{
-    self, KEY, RUN, by_signature, keyed_decreasing, no_piece, payload, sort_decreasing,
+    self, KEY, RUN, SORT_MIN, by_signature, keyed_decreasing, no_piece, payload, sort_decreasing,
 };
-use crate::table::{Limit, PLACE, Table, search_units};
+use crate::sweep::{
+    MARK_BITS, Reduced, band_swept, cancel_at, first_word, load_band, load_led, load_row, mark,
+    next_marked, scanned, sweep_band_from, sweep_row_from,
+};
+use crate::table::{PLACE, Table};
+use crate::tasks::{self, Work};
 
 // f4-gfp.20 cited-checked: faugere-1999 §3.4 -- coefficients are not duplicated, since some rows are just term multiples of others; demin-2024 §4.1 -- the arrays of coefficients are used both as polynomials and as matrix rows
 /// A matrix: its rows t·g, each with its columns, and the monomial of each
@@ -46,7 +57,7 @@ pub(crate) struct Matrix {
     /// Every row's columns, increasing, in the column vector the build was
     /// handed, which a run's buffers keep for its next matrix
     /// (`Buffers::keep`), save where a replay keeps the matrix in its shape.
-    cols: Columns,
+    pub(crate) cols: Columns,
     // rebuilt-reducer-time.4 design-checked -- the kept rows stay in the one column vector, the next matrix's rows appended behind them, each row addressed by a span (start, end), not the kept rows copied into a second column vector, nor the matrix before kept whole beside the next
     /// Row r's columns are `cols[spans[r].0..spans[r].1]`. While a build
     /// holds rows of the matrix before, the vector holds them at its front,
@@ -56,7 +67,7 @@ pub(crate) struct Matrix {
     /// Until `columns` numbers the round's columns, a taken row's entries
     /// are the matrix before's columns (sort-share-time.1) and every other
     /// row's are local columns (`Table::row_products`).
-    spans: Vec<(usize, usize)>,
+    pub(crate) spans: Vec<(usize, usize)>,
     /// The monomial of each column, decreasing; until `columns` numbers
     /// them, the round's monomials in the order they entered, a monomial's
     /// local column its index.
@@ -66,7 +77,7 @@ pub(crate) struct Matrix {
     /// round, which `take_kept` and the merge read: the monomial's column in
     /// the last matrix it entered. Empty once `columns` has numbered the
     /// round's monomials.
-    previous: Vec<MonoId>,
+    pub(crate) previous: Vec<MonoId>,
     /// The reducer rows taken from the matrix before.
     kept: usize,
     // rebuilt-reducer-time.14 design-checked -- the compaction records the taken rows in the order they landed, and the next build derives the kept matrix's rows in the order of their columns from that in one pass, not the kept rows sorted by their spans at each build, nor the order of every row stored per matrix
@@ -83,10 +94,32 @@ pub(crate) struct Matrix {
     before_columns: Vec<MonoId>,
 }
 
+impl share::Rows for Matrix {
+    fn width(&self) -> usize {
+        self.columns()
+    }
+
+    fn count(&self) -> usize {
+        self.rows.len()
+    }
+
+    fn given(&self) -> usize {
+        self.given
+    }
+
+    fn entries(&self) -> usize {
+        Matrix::entries(self)
+    }
+
+    fn cols(&self, r: RowId) -> Row<'_> {
+        self.row(r)
+    }
+}
+
 /// What a build holds of the matrix before, beside the column vector,
 /// whose first `len` entries are that matrix's rows at their spans
 /// (`Buffers::take_last`).
-struct Kept {
+pub(crate) struct Kept {
     rows: Vec<RowSource>,
     spans: Vec<(usize, usize)>,
     monomials: Vec<MonoId>,
@@ -104,6 +137,109 @@ struct Kept {
     bound: usize,
 }
 
+impl Kept {
+    /// The reducer row a row of the new matrix takes, where this matrix
+    /// holds one under the same (element, multiplier) as `row`, whose lead
+    /// is `u`, a monomial of the new matrix's round: the lead's column here
+    /// is the slot it held before the round, `previous` at its local column.
+    fn row_of<M: Format>(
+        &self,
+        previous: &[MonoId],
+        table: &Table<M>,
+        u: MonoId,
+        row: RowSource,
+    ) -> Option<Taken> {
+        let column = previous[table.column(u).index()];
+        if column.index() >= self.monomials.len() || self.monomials[column.index()] != u {
+            return None;
+        }
+        let old = self.by_col[column.index()];
+        if old == RowId::NONE || self.rows[old.index()] != row {
+            return None;
+        }
+        let (from, to) = self.spans[old.index()];
+        debug_assert!(
+            to <= self.len,
+            "the kept row's span {from} to {to} past the kept region's {len}",
+            len = self.len
+        );
+        Some(Taken { old, from, to })
+    }
+
+    /// The monomial of column `col` of this matrix, with no bounds check
+    /// outside the test profile, whose debug assertions check it.
+    ///
+    /// # Safety
+    ///
+    /// `col` is a column of this matrix: an entry of its rows, which lie in
+    /// the column vector's kept region.
+    unsafe fn monomial(&self, col: usize) -> MonoId {
+        debug_assert!(
+            col < self.monomials.len(),
+            "column {col} past the kept matrix's {columns}",
+            columns = self.monomials.len()
+        );
+        // SAFETY: a column of the matrix lies below its monomials' length,
+        // which its `columns` asserted, by the caller's guarantee.
+        unsafe { *self.monomials.get_unchecked(col) }
+    }
+}
+
+/// The marks of the rows a batch of symbolic preprocessing takes from the
+/// matrix before, which the parts of its lookups' run write, each row's by
+/// the part that plans the row taking it (`Matrix::marks`).
+#[derive(Clone, Copy)]
+pub(crate) struct Marks {
+    at: *mut RowId,
+    len: usize,
+}
+
+// SAFETY: the parts of a batch write through one `Marks` each at the marks of
+// the rows they take, no two parts the same row's, while no thread reads the
+// marks and the build neither drops nor moves the matrix before
+// (`Marks::mark`).
+unsafe impl Sync for Marks {}
+
+impl Marks {
+    /// Marks `taken`'s row of the matrix before as taken by the new
+    /// matrix's row `row`.
+    ///
+    /// # Safety
+    ///
+    /// `Matrix::kept_row` found `taken` in the matrix before of the matrix
+    /// whose `marks` gave these, the build has neither dropped nor moved
+    /// that matrix since, and no other thread reads or writes its mark
+    /// meanwhile.
+    pub(crate) unsafe fn mark(self, taken: Taken, row: usize) {
+        debug_assert!(
+            taken.old.index() < self.len,
+            "kept row {old} of {len}",
+            old = taken.old,
+            len = self.len
+        );
+        // SAFETY: the kept row lies below the marks, one per kept row, by the
+        // caller's guarantee.
+        unsafe { self.at.add(taken.old.index()).write(RowId::at(row)) };
+    }
+}
+
+/// A reducer row of the matrix before that a row of the new matrix takes
+/// (`Matrix::kept_row`): its row there, and its entries, `from` to `to` of
+/// the column vector's kept region.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Taken {
+    old: RowId,
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+}
+
+impl Taken {
+    /// Its entries.
+    pub(crate) fn len(self) -> usize {
+        self.to - self.from
+    }
+}
+
 impl Matrix {
     /// A matrix of the rows `given`, all of them given, with no columns yet:
     /// its rows' columns are to fill `cols`, cleared and made narrow, or,
@@ -111,7 +247,7 @@ impl Matrix {
     /// matrix's rows at its front at that matrix's width. A narrow build
     /// widens before a row that could take it past what its entries hold
     /// (`fit`).
-    fn new(given: Vec<RowSource>, mut cols: Columns, before: Option<Kept>) -> Matrix {
+    pub(crate) fn new(given: Vec<RowSource>, mut cols: Columns, before: Option<Kept>) -> Matrix {
         debug_assert!(
             before
                 .as_ref()
@@ -295,6 +431,8 @@ impl Matrix {
         let mut order = front;
         for start in (0..rows.len()).step_by(RUN) {
             let end = (start + RUN).min(rows.len());
+            blocks::room_for(&order, end - start)?;
+            order.reserve(end - start);
             order.extend(
                 (start..end)
                     .map(RowId::at)
@@ -326,63 +464,130 @@ impl Matrix {
     // sort-share-time.1 design-checked -- a kept row's entries stay the matrix before's columns through the build, and `columns` maps them to the round's columns through a table over the matrix before's columns, read at indices that increase within a row, not decoded to monomial ids here and mapped through the table's column slots as every other entry, which wrote every kept entry once and gathered it again at random over the table's size
     /// Takes `row`, the row last pushed, whose lead is `u`, a monomial of
     /// the round, from the matrix before where the build holds it under the
-    /// same (element, multiplier): the lead's column there is the slot it
-    /// held before the round (`previous`), its columns, that matrix's,
+    /// same (element, multiplier) (`kept_row`): its columns, that matrix's,
     /// become the row's as they stand, to be mapped to the round's columns
     /// at the numbering (`columns`), and each monomial among them enters
-    /// the round and is put on `work` where it was new to it, as the
-    /// products would have put it (`Table::enter`); a narrow vector widens
-    /// first where they could pass what its entries hold (`fit`). Then
-    /// spends `PRODUCT` units an entry. Whether the row was taken; a stop
-    /// where the budget's check stops the call.
-    fn take_kept<M: Format>(
+    /// the round where it was new to it, as the products would have entered
+    /// it (`Table::enter`); a narrow vector widens first where they could
+    /// pass what its entries hold (`fit`). Then spends `PRODUCT` units an
+    /// entry. Whether the row was taken; a stop where the budget's check
+    /// stops the call.
+    pub(crate) fn take_kept<M: Format>(
         &mut self,
         table: &mut Table<M>,
         u: MonoId,
         row: RowSource,
         round: u32,
-        work: &mut Vec<MonoId>,
         budget: &mut Budget,
     ) -> Result<bool, Stop> {
-        let Some(kept) = &mut self.before else {
+        let Some(kept) = &self.before else {
             return Ok(false);
         };
-        let column = self.previous[table.column(u).index()];
-        if column.index() >= kept.monomials.len() || kept.monomials[column.index()] != u {
+        let Some(taken) = kept.row_of(&self.previous, table, u, row) else {
             return Ok(false);
-        }
-        let old = kept.by_col[column.index()];
-        if old == RowId::NONE || kept.rows[old.index()] != row {
-            return Ok(false);
-        }
-        let (from, to) = kept.spans[old.index()];
-        debug_assert!(
-            to <= kept.len,
-            "the kept row's span {from} to {to} past the kept region's {len}",
-            len = kept.len
+        };
+        fit(&mut self.cols, self.monomials.len(), taken.len(), budget)?;
+        by_width!(
+            self.cols.row(taken.from, taken.to),
+            |cols| for &col in cols {
+                // SAFETY: the entries of a row the kept matrix holds are its
+                // columns.
+                let id = unsafe { kept.monomial(col.column()) };
+                table.enter(id, round, &mut self.monomials, &mut self.previous)?;
+            }
         );
-        fit(&mut self.cols, self.monomials.len(), to - from, budget)?;
-        let start = work.len();
-        by_width!(self.cols.row(from, to), |cols| for &col in cols {
-            let col = col.column();
-            debug_assert!(
-                col < kept.monomials.len(),
-                "column {col} past the kept matrix's {columns}",
-                columns = kept.monomials.len()
-            );
-            // SAFETY: an entry of the kept region is a column of the kept
-            // matrix, below its monomials' length, which its `columns`
-            // asserted.
-            let id = unsafe { *kept.monomials.get_unchecked(col) };
-            table.enter(id, round, work, &mut self.previous);
-        });
-        self.monomials.extend_from_slice(&work[start..]);
-        self.spans.push((from, to));
-        kept.taken[old.index()] = RowId::at(self.rows.len() - 1);
-        self.kept += 1;
+        blocks::room_for(&self.spans, 1)?;
+        self.took(taken);
         // rebuilt-reducer-time.7 design-checked -- a kept row ticks and spends what a built row ticks and spends, not a smaller spend for the copy, so that the budget's checks fall where they fall without kept rows
-        budget.spend((to - from) * PRODUCT, Site::Products)?;
+        budget.spend(taken.len() * PRODUCT, Site::Products)?;
         Ok(true)
+    }
+
+    /// The row of the matrix before that `row`, whose lead is `u`, a
+    /// monomial of the round, takes (`Kept::row_of`), where the build holds
+    /// that matrix. It reads the matrix alone.
+    pub(crate) fn kept_row<M: Format>(
+        &self,
+        table: &Table<M>,
+        u: MonoId,
+        row: RowSource,
+    ) -> Option<Taken> {
+        self.before.as_ref()?.row_of(&self.previous, table, u, row)
+    }
+
+    /// Whether the build holds the rows of the matrix before, which `room`
+    /// and the compaction drop.
+    pub(crate) fn holds_before(&self) -> bool {
+        self.before.is_some()
+    }
+
+    /// The writer of the marks of the rows a batch of symbolic preprocessing
+    /// takes from the matrix before, where the build holds it (`Marks`).
+    pub(crate) fn marks(&mut self) -> Option<Marks> {
+        let kept = self.before.as_mut()?;
+        Some(Marks {
+            at: kept.taken.as_mut_ptr(),
+            len: kept.taken.len(),
+        })
+    }
+
+    /// Counts `n` rows taken from the matrix before, which a batch of
+    /// symbolic preprocessing pushed with their spans and marked (`Marks`).
+    pub(crate) fn took_rows(&mut self, n: usize) {
+        self.kept += n;
+    }
+
+    /// Records `taken`, which `kept_row` found, as the row last pushed: its
+    /// span, the kept matrix's mark of the row that took it, and the count
+    /// of rows taken. The monomials of its entries are the caller's to
+    /// enter.
+    #[allow(
+        clippy::expect_used,
+        reason = "a row is found to take only in a matrix before, which no build drops between the find and the take"
+    )]
+    pub(crate) fn took(&mut self, taken: Taken) {
+        let kept = self
+            .before
+            .as_mut()
+            .expect("a row is found to take only in a matrix before");
+        kept.taken[taken.old.index()] = RowId::at(self.rows.len() - 1);
+        self.spans.push((taken.from, taken.to));
+        self.kept += 1;
+    }
+
+    /// The monomials of entries `k0` to `k1` of `taken`, in order: the kept
+    /// matrix's monomial at the column each entry holds, with no bounds
+    /// check outside the test profile, whose debug assertions check it.
+    ///
+    /// # Safety
+    ///
+    /// `kept_row` found `taken` in this build's matrix before, which the
+    /// build still holds, and k0 ≤ k1 ≤ `taken.len()`.
+    #[allow(
+        clippy::expect_used,
+        reason = "a row is found to take only in a matrix before, which no build drops between the find and the take"
+    )]
+    pub(crate) unsafe fn kept_monomials(
+        &self,
+        taken: Taken,
+        k0: usize,
+        k1: usize,
+    ) -> impl Iterator<Item = MonoId> + '_ {
+        let kept = self
+            .before
+            .as_ref()
+            .expect("a row is found to take only in a matrix before");
+        debug_assert!(
+            k0 <= k1 && k1 <= taken.len(),
+            "entries {k0} to {k1} of a row of {len}",
+            len = taken.len()
+        );
+        (taken.from + k0..taken.from + k1).map(move |i| {
+            // SAFETY: entry i lies in the span of a row of the kept matrix, by
+            // the caller's guarantee, and its entries are that matrix's
+            // columns.
+            unsafe { kept.monomial(self.cols.entry(i)) }
+        })
     }
 
     // rebuilt-reducer-time.5 design-checked -- where a row would take the vector past the most words a matrix of the run has held plus KEPT_SLACK, 2^20 words, past RESERVE_PAST while it holds no reservation, or past its capacity while it holds one, the untaken kept rows are dropped and the vector compacted before the growth, which is then decided on the compacted length, not the kept rows held whatever the length, a slack of 2^18 or 2^22 words, the growth decided on the length with the kept rows, nor the rows dropped before a doubling below the reservation, which stays below 2 MiB and turns no huge page on, as the build without kept rows grows (log 0102-1, _Step 0_, _The memory a design may hold_; log 0102-2, _Step 6_)
@@ -391,21 +596,40 @@ impl Matrix {
     /// past its bound, past `RESERVE_PAST` while it holds no reservation,
     /// or past its capacity while it holds one, spent as `drop_kept`
     /// spends; a stop where the budget's check stops the call.
-    fn room(&mut self, need: usize, budget: &mut Budget) -> Result<(), Stop> {
-        let Some(kept) = &self.before else {
-            return Ok(());
-        };
-        let (len, capacity) = (
-            self.cols.words_for(self.cols.len() + need),
-            self.cols.capacity(),
-        );
-        if len > kept.bound
-            || (capacity < RESERVATION && len > RESERVE_PAST)
-            || (capacity >= RESERVATION && len > capacity)
-        {
+    pub(crate) fn room(&mut self, need: usize, budget: &mut Budget) -> Result<(), Stop> {
+        if self.drops(self.cols.len(), need) {
             self.drop_kept(budget)?;
         }
         Ok(())
+    }
+
+    /// Whether `room` drops the rows of the matrix before at a row of `need`
+    /// entries where the vector holds `len` entries, at or past its length.
+    pub(crate) fn drops(&self, len: usize, need: usize) -> bool {
+        self.drop_bound().is_some_and(|bound| len + need > bound)
+    }
+
+    // symbolic-eight-threads-wall.4 design-checked -- the drop of the matrix before is one bound on the entries the column vector may reach, the most whose words stay within the kept bound and within RESERVE_PAST while the vector holds no reservation, else within its capacity, which `drops` reads and a batch's cut compares its rows' ends with, not the three tests asked of each built row's end (not measured)
+    /// The most entries the column vector may reach before `room` drops the
+    /// rows of the matrix before, at the vector's width and capacity now;
+    /// None where the build holds no matrix before. A row ending past it
+    /// drops them (`drops`).
+    pub(crate) fn drop_bound(&self) -> Option<usize> {
+        let kept = self.before.as_ref()?;
+        let capacity = self.cols.capacity();
+        let room = if capacity < RESERVATION {
+            RESERVE_PAST
+        } else {
+            capacity
+        };
+        Some(self.cols.entries_in(kept.bound.min(room)))
+    }
+
+    /// The words past which the build drops the rows of the matrix before
+    /// whatever the capacity (`Kept::bound`), None where it holds none.
+    #[cfg(test)]
+    pub(crate) fn kept_words(&self) -> Option<usize> {
+        self.before.as_ref().map(|kept| kept.bound)
     }
 
     // rebuilt-reducer-time.6 design-checked -- the untaken kept rows are dropped and the vector compacted at the end of every build, the taken rows slid down in the order of their columns and the new rows behind them, not the dead rows left as holes from round to round, nor the rows compacted into row order, which needs a permutation of segments of unequal length
@@ -418,7 +642,7 @@ impl Matrix {
     /// a span, `RUN` at a time, and the entries slid as `slide` spends. A
     /// stop where the budget's check stops the call, the matrix then part
     /// compacted, which the stopped build drops.
-    fn drop_kept(&mut self, budget: &mut Budget) -> Result<(), Stop> {
+    pub(crate) fn drop_kept(&mut self, budget: &mut Budget) -> Result<(), Stop> {
         let Some(kept) = self.before.take() else {
             return Ok(());
         };
@@ -447,6 +671,7 @@ impl Matrix {
                 };
                 run = Some((start, b));
                 self.spans[new.index()] = (write + a - start, write + b - start);
+                blocks::room_for(&self.front, 1)?;
                 self.front.push(new);
             }
             budget.spend(chunk.len(), Site::Kept)?;
@@ -531,11 +756,13 @@ thread_local! {
     /// Whether the builds on this thread take no row of the matrix before:
     /// `Buffers::take_last` then gives the column vector alone.
     pub(crate) static KEPT_OFF: Cell<bool> = const { Cell::new(false) };
-    // short-row-reduce-time.7 design-checked -- in the test profile a thread-local forced mode stands in for the probe's decision in every no-band round of BLOCK + PROBE rows to reduce or more, not a parameter of the call nor the probe's constants lowered
+    // short-row-reduce-time.7 design-checked -- in the test profile a thread-local forced mode stands in for the probe's decision in every no-band round of BLOCK + PROBE rows to reduce or more that takes no blocks at once, not a parameter of the call nor the probe's constants lowered
     /// The test profile's mode on this thread, where Some: what every
     /// round of `BLOCK + PROBE` rows to reduce or more whose matrix takes
-    /// no bands reduces the rows after its first block in, in place of the
-    /// run's decision (`round_mode`).
+    /// no bands and that takes no blocks at once (`Reducer::at_once_round`)
+    /// reduces the rows after its first block in, in place of the
+    /// probe, the run's decision, and the blocks' mode of a round whose
+    /// blocks fan out (`forced_mode`, `reduce`).
     pub(crate) static MODE_FORCED: Cell<Option<RoundMode>> = const { Cell::new(None) };
     // column-index-peak.15 design-checked -- in the test profile a thread-local bound stands in for NARROW_COLUMNS, Some(0) building every matrix wide, so that the test code compares a call with narrow matrices against the same call wide and widens builds at small rounds, not a parameter of the call nor the constant lowered (not measured)
     /// The test profile's bound on this thread, where Some: the round's
@@ -543,13 +770,24 @@ thread_local! {
     pub(crate) static NARROW_BOUND: Cell<Option<usize>> = const { Cell::new(None) };
     // gf2-forced-zeros-time.15 design-checked -- in the test profile a thread-local stands in for the rule on the rows' entries, and another for the echelon's cap, so that the test code takes the sketches on small systems and fills the echelon, not parameters of the call nor the constants lowered (not measured)
     /// The test profile's choice on this thread, where Some: whether a
-    /// plain round over a field that packs, whose run may combine rows,
+    /// plain round over a field that packs, whose run may rule rows zero,
     /// takes the sketches, in place of `SKETCH_ROW_ENTRIES` (`sketches`).
     pub(crate) static SKETCH_FORCED: Cell<Option<bool>> = const { Cell::new(None) };
     /// The test profile's cap on this thread, where Some: the residues the
     /// echelon holds before the sketch is drawn again, in place of
     /// `SKETCH_ECHELON`.
     pub(crate) static ECHELON_FORCED: Cell<Option<usize>> = const { Cell::new(None) };
+    // backsub-eight-threads.11 design-checked -- in the test profile a thread-local switch spreads every back-substitution on more than one thread that may spread, whatever its made rows and its rows that need it, as FANOUT_FORCED fans out the blocks, not BACK_ROWS lowered nor a parameter of the call (not measured)
+    // final-inter-threads.9 design-checked -- in the test profile BACK_FORCED makes the last inter-reduction on more than one thread run its batches whatever its rows, as it does the back-substitution, not a switch of its own (not measured)
+    /// Whether every round's back-substitution, and every last
+    /// inter-reduction, on this thread that may run in batches over the
+    /// call's crew does, whatever its made rows and its rows that need it
+    /// (`back_spreads`).
+    pub(crate) static BACK_FORCED: Cell<bool> = const { Cell::new(false) };
+    // blocks-at-once-threads.15 design-checked -- in the test profile the thread-local AT_ONCE_FORCED makes every plain round that may take blocks at once take them, whatever its rows, and FANOUT_FORCED alone fans a round's blocks out in the batches of one block, whatever its rows, not the bound lowered in the test profile nor a parameter of the call, as the earlier items' test code fans small systems' blocks out under FANOUT_FORCED and asserts the batches of one block (not measured)
+    /// Whether every plain round on this thread that may take blocks at once
+    /// takes them, whatever its rows (`takes_at_once`).
+    pub(crate) static AT_ONCE_FORCED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The slack past the most words a matrix of the run has held:
@@ -564,7 +802,7 @@ fn kept_slack() -> usize {
 
 /// The round's monomials a narrow build may hold: `NARROW_COLUMNS`, or in
 /// the test profile what `NARROW_BOUND` holds.
-fn narrow_bound() -> usize {
+pub(crate) fn narrow_bound() -> usize {
     #[cfg(test)]
     if let Some(bound) = NARROW_BOUND.get() {
         return bound;
@@ -580,7 +818,12 @@ fn narrow_bound() -> usize {
 /// lies below them. The widening spends a unit an entry at
 /// `Site::Products` after each `RUN` entries; a stop where the budget's
 /// check stops the call.
-fn fit(cols: &mut Columns, columns: usize, terms: usize, budget: &mut Budget) -> Result<(), Stop> {
+pub(crate) fn fit(
+    cols: &mut Columns,
+    columns: usize,
+    terms: usize,
+    budget: &mut Budget,
+) -> Result<(), Stop> {
     if cols.is_narrow() && columns + terms > narrow_bound() {
         cols.widen(RUN, |entries| budget.spend(entries, Site::Products))?;
     }
@@ -595,6 +838,7 @@ pub(crate) fn filled<T: Copy>(
     budget: &mut Budget,
     site: Site,
 ) -> Result<Vec<T>, Stop> {
+    blocks::room_of::<T>(n)?;
     let mut v = Vec::with_capacity(n);
     while v.len() < n {
         let filled = RUN.min(n - v.len());
@@ -609,12 +853,93 @@ pub(crate) fn filled<T: Copy>(
 /// capacity, reserves `RESERVATION` words, or the words of `cols.len() +
 /// need` entries where those are more. Else it leaves `cols` as it is, and
 /// `Table::row_products`, which reserves room for each row, grows it by
-/// doubling.
-pub(crate) fn make_room(cols: &mut Columns, need: usize) {
-    let words = cols.words_for(cols.len() + need);
+/// doubling. A stop where `blocks::room` refuses the reservation.
+pub(crate) fn make_room(cols: &mut Columns, need: usize) -> Result<(), Stop> {
+    make_room_at(cols, cols.len(), need)
+}
+
+/// `make_room` where `cols` holds `len` entries, at or past its length: the
+/// room a batch of symbolic preprocessing makes at a row whose entries
+/// before it are not yet written (symbolic-threads.13).
+pub(crate) fn make_room_at(cols: &mut Columns, len: usize, need: usize) -> Result<(), Stop> {
+    debug_assert!(
+        len >= cols.len(),
+        "a length of {len} entries below the vector's {held}",
+        held = cols.len()
+    );
+    let words = cols.words_for(len + need);
     if cols.capacity() < RESERVATION && words > RESERVE_PAST {
-        cols.reserve_exact(RESERVATION.max(words) - cols.words().len());
+        cols.reserve_exact(RESERVATION.max(words) - cols.words().len())?;
     }
+    Ok(())
+}
+
+// symbolic-eight-threads-wall.5 design-checked -- a batch's room is made at the points where the loop's room changes the capacity alone, the reservation at the first built row past RESERVE_PAST words while the capacity lies below RESERVATION and the growth at each first target past the capacity, each found by binary search over the rows' ends, not the room made row by row, nor the batch's end reserved once, which leaves another capacity where the end passes twice the capacity (not measured)
+/// The room the loop makes over the rows of a batch's `n` events, made at
+/// the points where it changes the capacity alone. Event i's row holds the
+/// entries from `end(i − 1)` to `end(i)`, `end(−1)` being `start`, the ends
+/// do not decrease, and an event of no entry builds no row and makes no
+/// room. The loop makes a built row's room by `make_room_at`, then by
+/// `reserve_to` at every `RUN` entries past its start and at its end, and
+/// each takes effect only past a bound: the reservation at the first row
+/// whose end passes `RESERVE_PAST` words while the capacity lies below
+/// `RESERVATION`, and the growth at the first target past the capacity.
+/// The replay makes the earlier of the two, the reservation where both
+/// fall in one row, each found by binary search over the ends, until
+/// neither is left. `start` lies at or past the vector's length, and its
+/// entries fit the capacity. A stop where `blocks::room` refuses a growth.
+pub(crate) fn replay_room(
+    cols: &mut Columns,
+    start: usize,
+    n: usize,
+    end: impl Fn(usize) -> usize,
+) -> Result<(), Stop> {
+    debug_assert!(
+        start >= cols.len() && cols.words_for(start) <= cols.capacity(),
+        "a batch from entry {start}, the vector's {len} entries in {capacity} words of room",
+        len = cols.len(),
+        capacity = cols.capacity()
+    );
+    let row_start = |i: usize| if i == 0 { start } else { end(i - 1) };
+    // A row of entries ends past `start`, so the first end past both
+    // `start` and the bound closes the first row of entries past the bound.
+    let reserve_past = cols.entries_in(RESERVE_PAST).max(start);
+    loop {
+        // The first end past the capacity closes a row of entries, as
+        // `start` lies within the capacity.
+        let capacity = cols.entries_in(cols.capacity());
+        let grown = least(n, |i| end(i) > capacity);
+        let reserved = if cols.capacity() < RESERVATION {
+            least(n, |i| end(i) > reserve_past)
+        } else {
+            n
+        };
+        if reserved < n && reserved <= grown {
+            let at = row_start(reserved);
+            make_room_at(cols, at, end(reserved) - at)?;
+        } else if grown < n {
+            let at = row_start(grown);
+            let target = at + ((capacity - at) / RUN + 1) * RUN;
+            cols.reserve_to(target.min(end(grown)))?;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
+/// The least i below n where `past(i)` holds, else n, by binary search:
+/// `past` fails below some i and holds from it on.
+fn least(n: usize, past: impl Fn(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = usize::midpoint(lo, hi);
+        if past(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    lo
 }
 
 // matrix-stop-latency.5 design-checked -- symbolic preprocessing spends 16 units a product, every row it multiplies, the given rows included, not ticks per reducer row alone nor 8 units a product (log 0055-2, 0056-1)
@@ -626,7 +951,7 @@ pub(crate) const PRODUCT: usize = 16;
 /// multiplier's quotient, its signature's product, and their comparison
 /// with the largest reductant signature, each a random access into the
 /// table.
-const FORMED: usize = 3 * crate::budget::PROBE;
+pub(crate) const FORMED: usize = 3 * crate::budget::PROBE;
 
 // round-memory-time.4 cited-checked: martani-2012 §3.9, attributes it to Lachartre 2008 [1] -- the original implementation reserves a big memory chunk at the start of the program and performs all the computations inside it, which eliminates the dynamic allocations and deallocations; monagan-2007 §2.2, independently -- the merge buffers are reused in the next call rather than freed each time
 // round-memory-time.6 cited-checked: monagan-2007 §2.2 -- to further amortize the cost of memory allocation, the merge buffers p and p' are reused in the next call to an algorithm rather than freed each time
@@ -635,9 +960,11 @@ const FORMED: usize = 3 * crate::budget::PROBE;
 /// The buffers the matrices of one run take in turn: the run's last
 /// matrix, whose column vector the next matrix's rows fill and whose
 /// reducer rows the next build may take, the dense row of the reductions,
-/// the two work vectors a reduction builds a row in, and the band of the
-/// reductions that take bands with its rows' work vectors. Each holds what
-/// the matrix before left, or nothing.
+/// the two work vectors a reduction builds a row in, the band of the
+/// reductions that take bands with its rows' work vectors, the lanes of
+/// the reductions whose blocks fan out, and the board of those whose blocks
+/// the call's threads reduce at once. Each holds what the matrix before
+/// left, or nothing.
 pub(crate) struct Buffers<F: Field> {
     // rebuilt-reducer-time.8 design-checked -- the buffers keep the last matrix whole, its rows, spans, and monomials beside its column vector, for the next build, dropped when that build ends, not the column vector alone (round-memory-time.10, which gives way)
     /// The run's last matrix, whole, for the next build (`take_last`);
@@ -658,6 +985,12 @@ pub(crate) struct Buffers<F: Field> {
     /// pair per band row.
     band_cols: [Vec<MonoId>; BAND],
     band_coefs: [Vec<F::Coef>; BAND],
+    // unshared-reduce-threads.13 cited-checked: monagan-2007 §2.2 -- to further amortize the cost of memory allocation the merge buffers are reused in the next call rather than freed each time
+    /// The lanes of the last reduction whose blocks fanned out.
+    fanout: Lanes<F>,
+    /// The board of the last reduction whose blocks the call's threads
+    /// reduced at once.
+    board: Board<F>,
     /// The scan of the reducers made from the buffers (`Reducer::new`).
     #[cfg(test)]
     pub(crate) scan: Scan,
@@ -680,6 +1013,8 @@ impl<F: Field> Buffers<F> {
             band: Vec::new(),
             band_cols: Default::default(),
             band_coefs: Default::default(),
+            fanout: Lanes::new(),
+            board: Board::new(),
             #[cfg(test)]
             scan: Scan::Chosen,
             #[cfg(test)]
@@ -704,7 +1039,10 @@ impl<F: Field> Buffers<F> {
     /// matrix has no reducer row, or, in the test profile, under
     /// `KEPT_OFF`. Spent as `Matrix::into_kept` spends; a stop where the
     /// budget's check stops the call.
-    fn take_last(&mut self, budget: &mut Budget) -> Result<(Columns, Option<Kept>), Stop> {
+    pub(crate) fn take_last(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<(Columns, Option<Kept>), Stop> {
         #[cfg(test)]
         if KEPT_OFF.get() {
             return Ok((self.take_cols(), None));
@@ -805,177 +1143,28 @@ impl<F: Field> Buffers<F> {
     }
 }
 
-// order-family.12 cited-checked: giovini-1991 §2 -- simplifying only where it does not increase the sugar was found often equivalent to the original strategy, and sometimes worse; bigatti-2025 §3.2, Remark 58 -- symPre ends, since every term it adds is strictly lower than the one it reduces, in any term order
-/// Builds the matrix of the rows `given` in the table's next round
-/// (`Table::open`): symbolic
-/// preprocessing adds a reducer row for every monomial of the matrix that a
-/// leading monomial of `G_min` divides, save the given rows' leading
-/// monomials, whatever the sugar of the reducer. Each reducer row ticks the budget. Overflow where a product
-/// passes the format. Every row spends its products, a given row's lead
-/// `PRODUCT` units, each divisor search its masks' blocks and the
-/// candidates it tests (`Divisors::find`), and the columns their
-/// sort and mapping (`multiply`, `columns`); a stop where the budget's
-/// check stops the call. The rows' columns fill the column vector of
-/// `bufs`, behind the rows of the run's last matrix where `bufs` keeps it
-/// (`Buffers::take_last`): a reducer row that matrix holds is taken from it
-/// as built (`Matrix::take_kept`), the rest of it is dropped before the
-/// columns are numbered (`Matrix::drop_kept`), and the numbering merges
-/// its columns with the new ones and maps the taken rows through it
-/// (`columns`).
-pub(crate) fn build<F: Field, M: Format, O: Order<M>, D: Module>(
+/// Enters the leading monomials of `m`'s given rows into the round
+/// `round`, which a build that searches its divisors in `G_min` takes as
+/// done from the start: no divisor search takes them. Each lead is formed
+/// in the table and spends `PRODUCT` units, `RUN` rows at a time; the limit
+/// a product reaches, or a stop where the budget's check stops the call.
+pub(crate) fn enter_leads<F: Field, M: Format, D: Module>(
     table: &mut Table<M>,
     basis: &Basis<F, D>,
-    order: &O,
-    given: Vec<RowSource>,
-    bufs: &mut Buffers<F>,
+    round: u32,
+    m: &mut Matrix,
     budget: &mut Budget,
-) -> Result<Matrix, Halt> {
-    build_searched(table, basis, order, given, bufs, budget, |_| true)
-}
-
-/// As `build`, where symbolic preprocessing searches a divisor for the
-/// monomials `searched` holds alone: the caller knows that no leading
-/// monomial of `G_min` divides a monomial `searched` refuses
-/// (gf2-tails-time.5).
-pub(crate) fn build_searched<F: Field, M: Format, O: Order<M>, D: Module>(
-    table: &mut Table<M>,
-    basis: &Basis<F, D>,
-    order: &O,
-    given: Vec<RowSource>,
-    bufs: &mut Buffers<F>,
-    budget: &mut Budget,
-    searched: impl Fn(MonoId) -> bool,
-) -> Result<Matrix, Halt> {
-    let round = table.open()?;
-    let (cols, before) = bufs.take_last(budget)?;
-    let mut m = Matrix::new(given, cols, before);
-    // The given rows' leading monomials are done from the start: they
-    // enter the round, and no divisor search takes them.
+) -> Result<(), Halt> {
     for start in (0..m.given).step_by(RUN) {
         let end = (start + RUN).min(m.given);
         for r in start..end {
             let row = m.rows[r];
             let lead = table.mul(row.multiplier, basis.lead(row.element), budget)?;
-            table.enter(lead, round, &mut m.monomials, &mut m.previous);
+            table.enter(lead, round, &mut m.monomials, &mut m.previous)?;
         }
         budget.spend((end - start) * PRODUCT, Site::Products)?;
     }
-    // Monomials new to the round wait in `work` for their divisor search.
-    let mut work: Vec<MonoId> = Vec::new();
-    for r in 0..m.given {
-        let row = m.rows[r];
-        multiply(table, basis, row, round, &mut m, &mut work, budget)?;
-    }
-    let divisors = Divisors::new(table, basis, budget)?;
-    while let Some(u) = work.pop() {
-        if !searched(u) {
-            continue;
-        }
-        // call-stop-latency.14 design-checked -- the divisor search of symbolic preprocessing spends a unit per block of G_min's masks a search may test, and the signature run's reducer search per block of the basis's, a search that finds none as one that finds one, not unspent (matrix-stop-latency.9), where stretches of searches that found none went 0.38 s between two checks on PHP(8,7) (log 0138-1)
-        // call-stop-latency.71 design-checked -- a search by find_passing spends PROBE units per candidate its test ran on beside its blocks of masks, the candidates counted in the test's closure, not the blocks alone (.14), as on few variables most masks pass and each candidate's test reads its words at a random place (log 0138-8)
-        let (found, units) = divisors.find(table, u);
-        budget.spend(units, Site::Divisors)?;
-        if let Some(g) = found {
-            budget.tick(Site::Products)?;
-            let row = RowSource {
-                element: g,
-                multiplier: table.div(u, basis.lead(g), budget)?,
-            };
-            m.rows.push(row);
-            if !m.take_kept(table, u, row, round, &mut work, budget)? {
-                multiply(table, basis, row, round, &mut m, &mut work, budget)?;
-            }
-        }
-    }
-    m.drop_kept(budget)?;
-    columns(table, order, &mut m, budget)?;
-    Ok(m)
-}
-
-// signature-pruning.8 cited-checked: albrecht-2010 §5 -- F5/Ars adds both components of an S-polynomial to the polynomials scheduled for reduction, while F4/5 adds only the component with the bigger signature and relies on Symbolic Preprocessing to find a reductor, which may have had more reductions applied to it already
-/// Builds the matrix of the table's next round (`Table::open`) from its
-/// reductants `given`, each with its signature: symbolic preprocessing adds, for every monomial of
-/// the matrix, the reductants' leading monomials among them, the reducer
-/// of least signature where that signature lies below the largest
-/// reductant signature. Each reducer row ticks the budget, every row spends
-/// its products, each reducer search the blocks of the basis's masks and
-/// the candidates it tests (`table::search_units`), each reducer found
-/// `FORMED` units, and the columns their sort and mapping
-/// (`multiply`, `columns`). The matrix, and each row's signature. Overflow where a
-/// product passes the format, a stop where the budget's check stops the
-/// call. The rows' columns fill the column vector of `bufs`, behind the
-/// rows of the run's last matrix where `bufs` keeps it, as in `build`: a
-/// reducer row that matrix holds is taken from it as built
-/// (`Matrix::take_kept`), and the rest of it is dropped before the
-/// columns are numbered (`Matrix::drop_kept`).
-// rebuilt-reducer-time.10 design-checked -- the signature run's build takes a reducer row from the matrix before by the plain run's rule, the row's signature formed and tested before the row is pushed as without kept rows, not the plain run's build alone (log 0102-1, _Step 0_, _The signature run's repeated rows_)
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the table, basis, signatures, and order the rows come from, the rows and the run's buffers, and the budget, none of which belongs with another"
-)]
-pub(crate) fn build_sig<F: Field, M: Format, O: Order<M>, D: Module>(
-    table: &mut Table<M>,
-    basis: &Basis<F, D>,
-    sigs: &Signatures,
-    order: &O,
-    given: Vec<(RowSource, Sig)>,
-    bufs: &mut Buffers<F>,
-    budget: &mut Budget,
-) -> Result<(Matrix, Vec<Sig>), Halt> {
-    #[allow(clippy::expect_used, reason = "the only caller skips an empty given")]
-    let largest = given
-        .iter()
-        .map(|&(_, s)| s)
-        .max_by(|a, b| a.cmp(*b, table, order))
-        .expect("a matrix has a reductant");
-    let (rows, mut row_sigs): (Vec<RowSource>, Vec<Sig>) = given.into_iter().unzip();
-    let round = table.open()?;
-    let (cols, before) = bufs.take_last(budget)?;
-    let mut m = Matrix::new(rows, cols, before);
-    // Every monomial new to the round waits in `work` for its reducer, the
-    // reductants' leading monomials among them.
-    let mut work: Vec<MonoId> = Vec::new();
-    for r in 0..m.given {
-        let row = m.rows[r];
-        multiply(table, basis, row, round, &mut m, &mut work, budget)?;
-    }
-    while let Some(u) = work.pop() {
-        // call-stop-latency.14 design-checked -- the divisor search of symbolic preprocessing spends a unit per block of G_min's masks a search may test, and the signature run's reducer search per block of the basis's, a search that finds none as one that finds one, not unspent (matrix-stop-latency.9), where stretches of searches that found none went 0.38 s between two checks on PHP(8,7) (log 0138-1)
-        // call-stop-latency.71 design-checked -- a search by find_passing spends PROBE units per candidate its test ran on beside its blocks of masks, the candidates counted in the test's closure, not the blocks alone (.14), as on few variables most masks pass and each candidate's test reads its words at a random place (log 0138-8)
-        let (found, tested) = sigs.reducer(table, u);
-        budget.spend(search_units(sigs.len(), tested), Site::Divisors)?;
-        let Some(g) = found else {
-            continue;
-        };
-        // call-stop-latency.72 design-checked -- a reducer the search finds spends FORMED, 3 · PROBE, units for its multiplier's quotient, its signature's product, and their comparison with the largest, before the tests that may reject it, not the tick of the row it adds alone, which a reducer rejected never reaches (log 0138-8)
-        budget.spend(FORMED, Site::Divisors)?;
-        let t = table.div(u, basis.lead(g), budget)?;
-        // signature-pruning.11 design-checked -- symbolic preprocessing adds no reducer whose signature reaches the largest reductant signature of the matrix (not measured)
-        // A signature the format cannot hold lies above the largest, which
-        // it holds.
-        let s = match sigs.sig(g).mul(t, table, budget) {
-            Ok(s) => s,
-            Err(Limit::Overflow) => continue,
-            Err(Limit::Size) => return Err(Halt::Size),
-            Err(Limit::Stop(stop)) => return Err(Halt::Stop(stop)),
-        };
-        if s.cmp(largest, table, order).is_ge() {
-            continue;
-        }
-        budget.tick(Site::Products)?;
-        let row = RowSource {
-            element: g,
-            multiplier: t,
-        };
-        m.rows.push(row);
-        row_sigs.push(s);
-        if !m.take_kept(table, u, row, round, &mut work, budget)? {
-            multiply(table, basis, row, round, &mut m, &mut work, budget)?;
-        }
-    }
-    m.drop_kept(budget)?;
-    columns(table, order, &mut m, budget)?;
-    Ok((m, row_sigs))
+    Ok(())
 }
 
 // trace-replay.1 cited-checked: berthomieu-2021 §4.3, via berthomieu-2022a §3.4 (3) -- the matrices are generated from the trace's polynomials, with no need of handling critical pairs or symbolic preprocessing
@@ -988,6 +1177,7 @@ pub(crate) fn build_sig<F: Field, M: Format, O: Order<M>, D: Module>(
 /// columns fill the column vector of `bufs`, cleared first
 /// (`Buffers::take_cols`).
 // rebuilt-reducer-time.11 design-checked -- the replays' builds and the inter-reduction's take no row of the matrix before, not the replays' rows kept too
+// symbolic-threads.19 design-checked -- the replays' builds stay on one thread, as the replays run T at a time over ℚ already and a job's budget holds no crew, not the replays' products spread over the crew (not measured)
 pub(crate) fn build_rows<F: Field, M: Format, O: Order<M>, D: Module>(
     table: &mut Table<M>,
     basis: &Basis<F, D>,
@@ -999,12 +1189,10 @@ pub(crate) fn build_rows<F: Field, M: Format, O: Order<M>, D: Module>(
     let round = table.open()?;
     let mut m = Matrix::new(rows, bufs.take_cols(), None);
     // No divisor search takes the monomials new to the round.
-    let mut work: Vec<MonoId> = Vec::new();
     for r in 0..m.given {
         budget.tick(Site::Products)?;
         let row = m.rows[r];
-        multiply(table, basis, row, round, &mut m, &mut work, budget)?;
-        work.clear();
+        multiply(table, basis, row, round, &mut m, budget)?;
     }
     columns(table, order, &mut m, budget)?;
     Ok(m)
@@ -1022,12 +1210,18 @@ pub(crate) fn build_rows<F: Field, M: Format, O: Order<M>, D: Module>(
 /// merge what `merge_columns` spends, the permutation `2 · budget::PROBE` units a
 /// monomial, its slot read and written and its local column's written,
 /// and the mapping a unit an entry, each after every `RUN`; a stop where
-/// the budget's check stops the call.
+/// the budget's check stops the call. On a budget of more than one thread
+/// the keyed sort spreads over the call's crew where it holds `SORT_MIN`
+/// keys, and the mapping where the column vector holds `MAP_MIN` entries
+/// (`sort::keyed_decreasing`, `map_entries`), at the same units;
+/// `Halt::Threads` where the system refuses the crew a helper.
 /// Size where the rows are more than a u32 id numbers: every row of the
 /// matrix is in, and a row's index is narrowed from here on. The call
 /// report's step ends its stage `Symbolic` as the numbering starts and
 /// `Encode` as it ends.
-fn columns<M: Format, O: Order<M>>(
+// columns-eight-threads.1 cited-checked: gokavarapu-2026 §13.3 -- symbolic preprocessing as a bulk pipeline whose passes the parallel machine runs: the dictionary's keys sorted, and the rows' keys mapped to the dictionary's indices by a join partitioned for load balance
+// columns-eight-threads.12 design-checked -- the merge with the old columns, the compaction of the new monomials, the permutation, and the ids' write-back stay on the call's thread, not each over the crew, as probe W3 put them at a small share of the call beside the sort and the map (log 0196-1)
+pub(crate) fn columns<M: Format, O: Order<M>>(
     table: &mut Table<M>,
     order: &O,
     m: &mut Matrix,
@@ -1050,6 +1244,17 @@ fn columns<M: Format, O: Order<M>>(
         len = m.cols.len(),
         width = before.len()
     );
+    // columns-eight-threads.15 design-checked -- the numbering takes the budget's crew, spawned at its first use, only where a step may spread, not the crew taken at every numbering of a budget of more than one thread, so that a call of small rounds spawns no crew for its numberings (not measured)
+    // The keyed sort holds the round's monomials, or the new ones of them
+    // where the merge runs, so a round of fewer takes no spread sort.
+    let may_spread = (O::KEYED && tasks::reaches(m.monomials.len(), SORT_MIN))
+        || tasks::reaches(m.cols.len(), MAP_MIN);
+    let crew = if budget.threads().get() > 1 && may_spread {
+        Some(budget.crew()?)
+    } else {
+        None
+    };
+    let over = crew.as_deref();
     // sort-share-time.7 design-checked -- the merge runs in keyed orders, and in an order without keys the columns are sorted as without the matrix before, not a merge by the order's comparison in every order, which would take up the unkeyed sort's runs and the budget's checks in them (matrix-stop-latency.6)
     let old_to_new = if O::KEYED && !before.is_empty() {
         Some(merge_columns(
@@ -1058,10 +1263,11 @@ fn columns<M: Format, O: Order<M>>(
             &mut m.monomials,
             &previous,
             &before,
+            over,
             budget,
         )?)
     } else {
-        sort_decreasing(table, order, &mut m.monomials, budget, Site::Columns)?;
+        sort_decreasing(table, order, &mut m.monomials, over, budget, Site::Columns)?;
         None
     };
     // column-index-peak.3 design-checked -- the build gives each monomial new to the round its local column, the count of the round's monomials before it in the order met, and writes that for every product, which the numbering maps to the sorted columns through a permutation, not the monomial id written and mapped through the table's column slot (monagan-2015 §2.1), the columns narrowed after the numbering (session 0113-1), nor the rows encoded after symbolic preprocessing by a second multiplication (pearce-2026 §2.1) (not measured)
@@ -1078,8 +1284,15 @@ fn columns<M: Format, O: Order<M>>(
         budget.spend(chunk.len() * 2 * crate::budget::PROBE, Site::Columns)?;
     }
     let table: &Table<M> = table;
+    let remap = Remap {
+        taken_end,
+        old_to_new: old_to_new.as_deref(),
+        before: &before,
+        perm: &perm,
+        table,
+    };
     let most = by_width!(mut m.cols.entries_mut(), |cols| {
-        map_rows(cols, taken_end, old_to_new.as_deref(), &before, &perm, table, budget)
+        map_entries(cols, &remap, over, budget)
     })?;
     // reduction-time.4 design-checked -- every column is asserted below the matrix's width once per matrix, where it is built, not trusted by construction alone; the row operations write the dense row unchecked (not measured)
     // It holds: an id joined `m.monomials` where it was new to the round, and
@@ -1100,80 +1313,158 @@ fn columns<M: Format, O: Order<M>>(
     Ok(())
 }
 
-/// Maps the entries of `cols`, a matrix's column vector at its width, to
-/// the round's columns (`columns`): the taken rows' entries, the first
-/// `taken_end`, columns of the matrix before, through `old_to_new` where
-/// the merge numbered them and else through the column of the matrix
-/// before's monomial at each, `before` (sort-share-time.1); the built
-/// rows' entries, local columns, through `perm`. The largest column
-/// written, as `map_columns` gives it; a stop where the budget's check
-/// stops the call.
-fn map_rows<I: Column, M: Format>(
-    cols: &mut [I],
+/// What the numbering maps a matrix's entries through to the round's
+/// columns (`columns`): the taken rows' entries, the column vector's first
+/// `taken_end`, columns of the matrix before, through `old_to_new` where the
+/// merge numbered them and else through the column of the matrix before's
+/// monomial at each, `before` (sort-share-time.1); the built rows' entries,
+/// local columns, through `perm`.
+struct Remap<'a, M: Format> {
     taken_end: usize,
-    old_to_new: Option<&[MonoId]>,
-    before: &[MonoId],
-    perm: &[MonoId],
-    table: &Table<M>,
-    budget: &mut Budget,
-) -> Result<usize, Stop> {
-    let (taken, built) = cols.split_at_mut(taken_end);
-    let most = match old_to_new {
-        Some(old_to_new) => map_columns(
-            taken,
+    old_to_new: Option<&'a [MonoId]>,
+    before: &'a [MonoId],
+    perm: &'a [MonoId],
+    table: &'a Table<M>,
+}
+
+// columns-eight-threads.16 design-checked -- the map's functions, Remap::rows and map_columns, take a Spend in place of the budget, so that a helper's piece of a spread map runs the code of one thread on its Units, not copies of them for the helpers' pieces (not measured)
+impl<M: Format> Remap<'_, M> {
+    /// Maps `cols`, the column vector's entries from entry `first` on, at
+    /// its width, spending on `spend`: those before `taken_end` as the taken
+    /// rows', the rest as the built rows'. The largest column written, as
+    /// `map_columns` gives it; a stop where the spend stops the call.
+    fn rows<I: Column, S: Spend>(
+        &self,
+        cols: &mut [I],
+        first: usize,
+        spend: &mut S,
+    ) -> Result<usize, Stop> {
+        let &Remap {
+            taken_end,
+            old_to_new,
+            before,
+            perm,
+            table,
+        } = self;
+        let (taken, built) = cols.split_at_mut(taken_end.saturating_sub(first).min(cols.len()));
+        let most = match old_to_new {
+            Some(old_to_new) => map_columns(
+                taken,
+                |c| {
+                    debug_assert!(
+                        c < old_to_new.len(),
+                        "column {c} past the matrix before's {width}",
+                        width = old_to_new.len()
+                    );
+                    // SAFETY: a taken row's entry is a column of the matrix
+                    // before, below its width, which that matrix's `columns`
+                    // asserted, and `old_to_new` holds an entry per column of
+                    // it.
+                    let new = unsafe { *old_to_new.get_unchecked(c) };
+                    debug_assert!(
+                        new != MonoId::NONE,
+                        "column {c} of the matrix before, an entry of a taken row, is no column of the round"
+                    );
+                    new.index()
+                },
+                spend,
+            )?,
+            None => map_columns(taken, |c| table.column(before[c]).index(), spend)?,
+        };
+        // column-index-peak.18 design-checked -- a built row's local column is read from the permutation unchecked, not with a bounds check per entry, which slowed the numbering markedly, nor read by `get` with a column past it mapped to `MonoId::NONE`, no faster (log 0115-3)
+        Ok(most.max(map_columns(
+            built,
             |c| {
                 debug_assert!(
-                    c < old_to_new.len(),
-                    "column {c} past the matrix before's {width}",
-                    width = old_to_new.len()
+                    c < perm.len(),
+                    "local column {c} past the round's {len} monomials",
+                    len = perm.len()
                 );
-                // SAFETY: a taken row's entry is a column of the matrix
-                // before, below its width, which that matrix's `columns`
-                // asserted, and `old_to_new` holds an entry per column of it.
-                let new = unsafe { *old_to_new.get_unchecked(c) };
-                debug_assert!(
-                    new != MonoId::NONE,
-                    "column {c} of the matrix before, an entry of a taken row, is no column of the round"
-                );
-                new.index()
+                // SAFETY: a built row's entry is the column slot of a monomial
+                // that bears the round's stamp, which only its entry into this
+                // build gave it, as the table opened the round for this build
+                // (`Table::open`): its local column, below the round's
+                // monomials, the length of `perm`.
+                unsafe { perm.get_unchecked(c) }.index()
             },
-            budget,
-        )?,
-        None => map_columns(taken, |c| table.column(before[c]).index(), budget)?,
+            spend,
+        )?))
+    }
+}
+
+// columns-eight-threads.11 tuned-checked -- a map of the entries given the crew spreads where the column vector holds MAP_MIN, 2^16, entries, not 2^18 or 2^20 nor every map on more than one thread, as a task's hand-off costs microseconds that a small map does not earn back: on eight threads 2^16 led both larger bounds over GF(65521) and ran within their noise over GF(2) and ℚ (log 0196-1, 0196-4)
+/// Entries of the column vector from which the numbering's map given the
+/// call's crew spreads over it (`map_entries`).
+pub(crate) const MAP_MIN: usize = 1 << 16;
+
+// columns-eight-threads.10 design-checked -- the map runs over the crew in pieces of MAP_PIECE, 2^13, entries of the column vector, a piece across taken_end mapping its two parts, the largest column kept by a fetch_max, not pieces at row bounds nor the vector cut at taken_end into two tasks, as the map reads each entry alone and a piece of 2^13 entries takes a few microseconds (not measured)
+/// Entries a piece of a spread map holds (`map_entries`).
+const MAP_PIECE: usize = 1 << 13;
+
+/// Maps the entries of `cols`, a matrix's column vector at its width,
+/// through `remap` to the round's columns, a unit an entry: on the calling
+/// thread, or over `over`, the call's crew, where it is given and the
+/// entries reach `MAP_MIN`, in pieces of `MAP_PIECE` (`Entries`), each
+/// helper's units spent after the task (`tasks::run`). The largest column
+/// written, 0 where `cols` is empty; a stop where the budget's check stops
+/// the call.
+fn map_entries<I: Column, M: Format>(
+    cols: &mut [I],
+    remap: &Remap<'_, M>,
+    over: Option<&Crew>,
+    budget: &mut Budget,
+) -> Result<usize, Stop> {
+    let Some(crew) = over.filter(|_| tasks::reaches(cols.len(), MAP_MIN)) else {
+        return remap.rows(cols, 0, budget);
     };
-    // column-index-peak.18 design-checked -- a built row's local column is read from the permutation unchecked, not with a bounds check per entry, which slowed the numbering markedly, nor read by `get` with a column past it mapped to `MonoId::NONE`, no faster (log 0115-3)
-    Ok(most.max(map_columns(
-        built,
-        |c| {
-            debug_assert!(
-                c < perm.len(),
-                "local column {c} past the round's {len} monomials",
-                len = perm.len()
-            );
-            // SAFETY: a built row's entry is the column slot of a monomial
-            // that bears the round's stamp, which only its entry into this
-            // build gave it, as the table opened the round for this build
-            // (`Table::open`): its local column, below the round's
-            // monomials, the length of `perm`.
-            unsafe { perm.get_unchecked(c) }.index()
-        },
-        budget,
-    )?))
+    let size = tasks::piece(MAP_PIECE);
+    blocks::room_of::<Mutex<&mut [I]>>(cols.len().div_ceil(size))?;
+    let entries = Entries {
+        remap,
+        size,
+        pieces: cols.chunks_mut(size).map(Mutex::new).collect(),
+        most: AtomicUsize::new(0),
+    };
+    tasks::run(&entries, crew, Site::Columns, budget)?;
+    Ok(entries.most.into_inner())
+}
+
+/// The map's task over the crew: piece k maps the column vector's entries
+/// from k·`size` on through `remap`, and keeps the largest column it wrote
+/// in `most`.
+struct Entries<'a, I, M: Format> {
+    remap: &'a Remap<'a, M>,
+    size: usize,
+    pieces: Vec<Mutex<&'a mut [I]>>,
+    most: AtomicUsize,
+}
+
+impl<I: Column, M: Format> Work for Entries<'_, I, M> {
+    fn count(&self) -> usize {
+        self.pieces.len()
+    }
+
+    fn run<S: Spend>(&self, k: usize, spend: &mut S) -> Result<(), Stop> {
+        let mut piece = lock(&self.pieces[k]);
+        let most = self.remap.rows(&mut piece, k * self.size, spend)?;
+        self.most.fetch_max(most, atomic::Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 // column-index-peak.21 design-checked -- the numbering's map keeps the largest column it gives before the column is narrowed to the entry's width, not the largest entry written, which a narrow entry would cut below the width's check (not measured)
 /// Maps every entry of `cols` through `column`, which takes and gives a
-/// column as an index, and spends a unit an entry after every `RUN`
-/// entries: the largest column `column` gave, 0 where `cols` is empty. A
-/// stop where the budget's check stops the call. Not inlined, so that the
+/// column as an index, and spends a unit an entry on `spend` after every
+/// `RUN` entries: the largest column `column` gave, 0 where `cols` is
+/// empty. A stop where the spend stops the call. Not inlined, so that the
 /// pass compiles the same whatever its caller holds: inlined into
 /// `columns`, one build of it took a fifth more instructions an entry than
 /// another of the same source (log 0105-3, _Step 6_).
 #[inline(never)]
-fn map_columns<I: Column>(
+fn map_columns<I: Column, S: Spend>(
     cols: &mut [I],
     column: impl Fn(usize) -> usize,
-    budget: &mut Budget,
+    spend: &mut S,
 ) -> Result<usize, Stop> {
     let mut most = 0;
     for chunk in cols.chunks_mut(RUN) {
@@ -1182,7 +1473,7 @@ fn map_columns<I: Column>(
             most = most.max(new);
             *c = I::of(new);
         }
-        budget.spend(chunk.len(), Site::Columns)?;
+        spend.spend(chunk.len(), Site::Columns)?;
     }
     Ok(most)
 }
@@ -1195,26 +1486,32 @@ fn map_columns<I: Column>(
 /// decreasing: the monomials that were its columns, found through the
 /// column slot each held before the round, `previous` at its local column,
 /// checked against `before` at it, come in its order, the others are
-/// sorted as `sort_decreasing` sorts them, and the two lists merge by key,
-/// the order's comparison deciding where two keys agree. Per column of the
+/// sorted as `sort_decreasing` sorts them, over `over` where it is given,
+/// and the two lists merge by key, the order's comparison deciding where
+/// two keys agree. Per column of the
 /// matrix before, the round's column it became, or `MonoId::NONE` where it
 /// is no column of the round. The sort spends what `sort_decreasing`
 /// spends over the new monomials; the lookup of the old columns present
 /// `budget::PROBE` units a round monomial, and the merge `KEY` units an old column
 /// and a unit a new monomial it places, each after every `RUN`, at
 /// `Site::Columns`; a stop where the budget's check stops the call. In a
-/// keyed order alone.
-fn merge_columns<M: Format, O: Order<M>>(
+/// keyed order alone. Not inlined, so that its loops compile the same
+/// whatever `columns` holds (columns-eight-threads.22).
+// columns-eight-threads.22 design-checked -- merge_columns is kept out of line, not inlined into columns, so that its loops compile the same whatever columns holds: inlined, the build that gave columns the crew compiled the compaction loop with register moves around each round monomial's compare that the build before did not hold (log 0196-3)
+#[inline(never)]
+pub(crate) fn merge_columns<M: Format, O: Order<M>>(
     table: &Table<M>,
     order: &O,
     monomials: &mut Vec<MonoId>,
     previous: &[MonoId],
     before: &[MonoId],
+    over: Option<&Crew>,
     budget: &mut Budget,
 ) -> Result<Vec<MonoId>, Stop> {
     debug_assert!(O::KEYED, "a merge by keys");
     debug_assert!(!before.is_empty(), "a matrix before with columns");
     // sort-share-time.11 design-checked -- the bit set and the table over the matrix before's columns are allocated per build and dropped with the numbering, not kept in the run's buffers: they hold a bit and 4 bytes a column of the matrix before, and the instances whose rounds share few columns, where the allocation has nothing to pay for, ran within +0.002 in ln of their instructions against the base (log 0105-3, _Step 6_)
+    blocks::room_of::<u64>(before.len().div_ceil(MARK_BITS))?;
     let mut present = vec![0u64; before.len().div_ceil(MARK_BITS)];
     let mut old_to_new = filled(before.len(), MonoId::NONE, budget, Site::Columns)?;
     // The monomials that were no column of the matrix before, compacted to
@@ -1235,7 +1532,7 @@ fn merge_columns<M: Format, O: Order<M>>(
         }
         budget.spend(chunk.len() * crate::budget::PROBE, Site::Columns)?;
     }
-    let keyed = keyed_decreasing(table, order, &monomials[..new], budget, Site::Columns)?;
+    let keyed = keyed_decreasing(table, order, &monomials[..new], over, budget, Site::Columns)?;
     monomials.clear();
     // The marks read in increasing column order are the old columns in
     // decreasing order of their monomials. Before each old column come the
@@ -1317,31 +1614,29 @@ fn prefix_len<T>(v: &[T], holds: impl Fn(&T) -> bool) -> usize {
 }
 
 /// Appends the monomials of t·g to the matrix's columns, as local columns
-/// until the columns are numbered, and puts those new to the round on
-/// `work` (`Table::row_products`), `RUN` terms of g at a time, each chunk
-/// spending `PRODUCT` units a product after it. Overflow where a product passes
-/// the format, a stop where the budget's check stops the call. Where the
-/// vector is narrow and the row could take the round's monomials past what
-/// its entries hold, the vector widens first (`fit`). Where the
-/// row would take the vector past what it may hold with the rows of the
-/// matrix before, those are dropped first (`Matrix::room`).
-fn multiply<F: Field, M: Format, D: Module>(
+/// until the columns are numbered, and those new to the round to the
+/// round's monomials (`Table::row_products`), `RUN` terms of g at a time,
+/// each chunk spending `PRODUCT` units a product after it. Overflow where a
+/// product passes the format, a stop where the budget's check stops the
+/// call. Where the vector is narrow and the row could take the round's
+/// monomials past what its entries hold, the vector widens first (`fit`).
+/// Where the row would take the vector past what it may hold with the rows
+/// of the matrix before, those are dropped first (`Matrix::room`).
+pub(crate) fn multiply<F: Field, M: Format, D: Module>(
     table: &mut Table<M>,
     basis: &Basis<F, D>,
     row: RowSource,
     round: u32,
     m: &mut Matrix,
-    work: &mut Vec<MonoId>,
     budget: &mut Budget,
 ) -> Result<(), Halt> {
-    let start = work.len();
     let monomials = &basis.element(row.element).monomials;
     fit(&mut m.cols, m.monomials.len(), monomials.len(), budget)?;
-    // matrix-slack.1 practice-checked: address-space reservation -- a matrix's columns that would pass RESERVE_PAST entries take a reservation of RESERVATION entries, whose pages the rows write as they are appended, not columns growing by doubling throughout
+    // matrix-slack.1 practice-checked: address-space reservation -- a matrix's columns that would pass RESERVE_PAST words take a reservation of RESERVATION words, whose pages the rows write as they are appended, not columns growing by doubling throughout
     // matrix-slack.4 design-checked -- the reservation is the capacity of the columns' Vec, reserved exactly and mapped by the allocator, not a buffer of the crate's own over mmap, mremap, and munmap (not measured)
     // matrix-slack.7 design-checked -- the reservation is made before the row whose products would pass RESERVE_PAST, not before a matrix's first row where the run's matrix before it passed RESERVE_PAST (log 0041-1)
     m.room(monomials.len(), budget)?;
-    make_room(&mut m.cols, monomials.len());
+    make_room(&mut m.cols, monomials.len())?;
     let start_col = m.cols.len();
     // product-lookup-time.2 design-checked -- the lookup runs with no check of its ids, the construction of the row's multiplier and of the element's monomials as its guarantee, not one assert on both ids per lookup (log 0031-1)
     // product-lookup-time.3 design-checked -- nor are a row's ids checked once as a batch, by their maximum, before its lookups (log 0031-1)
@@ -1362,7 +1657,7 @@ fn multiply<F: Field, M: Format, D: Module>(
                 chunk,
                 round,
                 &mut m.cols,
-                work,
+                &mut m.monomials,
                 &mut m.previous,
                 budget,
             )
@@ -1371,20 +1666,9 @@ fn multiply<F: Field, M: Format, D: Module>(
         // gf2-build-rest-time.2 design-checked -- a row by the unit monomial spends PRODUCT units a term as every row does, not fewer for its terms' entry with no lookup, so that the run's work, which its handovers and bounded runs read, and with it every call's path stay as they are (log 0161-1, 0161-2)
         budget.spend(chunk.len() * PRODUCT, Site::Products)?;
     }
-    m.monomials.extend_from_slice(&work[start..]);
+    blocks::room_for(&m.spans, 1)?;
     m.spans.push((start_col, m.cols.len()));
     Ok(())
-}
-
-// column-index-peak.13 design-checked -- the rows a reduction makes keep 4-byte columns, whatever their matrix's width, a row taken as it stands copied wide, not made rows in their matrix's width: a made row's column vector becomes its polynomial's monomial vector in place (round-memory-time.3) (not measured)
-/// A row the reduction made: the row of the matrix it was made from, its
-/// columns, increasing, its coefficients, and the index of its last keeping
-/// by the cofactor tracking.
-pub(crate) struct Reduced<F: Field> {
-    pub(crate) row: RowId,
-    pub(crate) cols: Vec<MonoId>,
-    pub(crate) coefs: Vec<F::Coef>,
-    pub(crate) kept: KeepId,
 }
 
 impl<F: Field> Reduced<F> {
@@ -1467,6 +1751,125 @@ pub(crate) struct Reduction<F: Field> {
     /// The sketches' draws where the reduction took the sketches
     /// (`Zeros::Sketches`), None where it did not.
     pub(crate) sketches: Option<u32>,
+    /// The sweeps the reduction shared over the call's threads
+    /// (`Share::sweeps`), 0 where it shared none.
+    pub(crate) shared: u64,
+    /// The jobs the call's helpers ran in the batches of the reduction's
+    /// blocks or runs (`fanout::run`), and the parts they ran in its flow
+    /// and batches in packed rows (`packed::Rows::jobs`), 0 where none ran.
+    pub(crate) fanned: u64,
+    /// The jobs the call's helpers ran in the batches of the reduction's
+    /// back-substitution (`Reducer::back_batches`), and the parts they ran
+    /// in its split in packed rows (`packed::Rows::back_substitute_split`),
+    /// 0 where none ran.
+    pub(crate) backsub_fanned: u64,
+}
+
+/// A batch of a round's rows to reduce in packed rows (`Reducer::cut`): the
+/// positions of the rows to reduce or of the signature round's order it was
+/// cut from, from `from` on, and per position the index of its row among the
+/// rows handed to the crew, None where the sketch at the cut ruled the row
+/// zero or the signature round passes the row.
+struct Cut {
+    from: usize,
+    slots: Vec<Option<usize>>,
+    handed: Vec<RowId>,
+}
+
+impl Cut {
+    /// A cut of no row.
+    fn new() -> Cut {
+        Cut {
+            from: 0,
+            slots: Vec::new(),
+            handed: Vec::new(),
+        }
+    }
+}
+
+/// What a round in packed rows that batches cuts its batches from
+/// (`Reducer::cut`).
+#[derive(Clone, Copy)]
+enum CutFrom<'c> {
+    /// A plain round's rows to reduce, and the round's sketch as it stands.
+    Plain(&'c [RowId], Option<&'c Sketch>),
+    /// A signature round's order.
+    Order(SigOrder<'c>),
+}
+
+impl CutFrom<'_> {
+    /// The row at position k.
+    fn row(self, k: usize) -> RowId {
+        match self {
+            CutFrom::Plain(rows, _) => rows[k],
+            CutFrom::Order(order) => order.rows[k],
+        }
+    }
+}
+
+/// A batch of a signature round's run in sparse rows (`Reducer::sig_cut`):
+/// each job's rows, the positions of the order from its first row to past
+/// its last, the next job to take, and the rows the reduction had made
+/// before the batch.
+struct SigCut {
+    jobs: Vec<(usize, usize)>,
+    next: usize,
+    made: usize,
+}
+
+impl SigCut {
+    /// A cut of no job.
+    fn new() -> SigCut {
+        SigCut {
+            jobs: Vec::new(),
+            next: 0,
+            made: 0,
+        }
+    }
+}
+
+/// A signature round's order as its reduction takes it (`reduce_sig`): the
+/// rows by signature, every row's signature, the matrix's given rows, which
+/// are the reductants, and whether the round takes bands.
+#[derive(Clone, Copy)]
+struct SigOrder<'o> {
+    rows: &'o [RowId],
+    sigs: &'o [Sig],
+    given: usize,
+    bands: bool,
+}
+
+impl SigOrder<'_> {
+    /// The position past the unit of the order that starts at position k:
+    /// past a band of reductants where the round takes bands (`band_end`),
+    /// k + 1 for any other row.
+    fn unit_end(self, k: usize) -> usize {
+        debug_assert!(
+            k < self.rows.len(),
+            "position {k} past the order's {len} rows",
+            len = self.rows.len()
+        );
+        // row-traffic-time.1 cited-checked: martani-2012 §3.5.1, via boyer-2016 §2 and §4.2 -- the multiline row reduction reduces two rows at the same time, each entry of the reducer read once for both
+        if self.bands && self.rows[k].index() < self.given {
+            band_end(self.rows, self.given, k)
+        } else {
+            k + 1
+        }
+    }
+}
+
+/// What a signature round does with a row of its order at its turn
+/// (`Reducer::turn`).
+#[derive(Clone, Copy, Debug)]
+enum Turn {
+    /// A reducer row whose leading column has no pivot sets it, and a run
+    /// ends before it.
+    Sets,
+    /// A reducer row of the signature of the row before it is passed.
+    Passes,
+    /// A reductant, or a reducer row whose leading column has a pivot, is
+    /// reduced.
+    Reduces,
 }
 
 /// What a reduction's rows have made beside the pivots, for `Reduction`:
@@ -1491,6 +1894,7 @@ struct Tested {
 // gfp-unsolved.7 design-checked -- a combination's coefficients are uniform in [1, p), from a Xoshiro256PlusPlus seeded by the call's generator after its other draws, not a generator of its own seeded by a constant or coefficients in [0, p) (not measured)
 /// The random combinations of a reduction (gfp-unsolved.2): the
 /// coefficients' generator.
+#[derive(Clone)]
 pub(crate) struct Combine {
     rng: Xoshiro256PlusPlus,
 }
@@ -1505,7 +1909,7 @@ impl Combine {
     // gfp-unsolved.18 practice-checked: Lemire's multiply-shift range reduction -- a coefficient in [1, p) is the high word of a 64-bit draw times p − 1, plus 1, not the draw reduced mod p − 1 nor a draw rejected and drawn again
     /// A coefficient of [1, p), for 2 ≤ p < 2^64: each value has a
     /// probability within 2^−64 of 1/(p − 1).
-    fn coef(&mut self, p: u64) -> u64 {
+    pub(crate) fn coef(&mut self, p: u64) -> u64 {
         debug_assert!(p >= 2, "p ≥ 2");
         1 + ((u128::from(self.rng.next_u64()) * u128::from(p - 1)) >> 64) as u64
     }
@@ -1515,12 +1919,44 @@ impl Combine {
     fn word(&mut self) -> u128 {
         (u128::from(self.rng.next_u64()) << 64) | u128::from(self.rng.next_u64())
     }
+
+    // blocks-at-once-threads.8 practice-checked: the generator's jump-ahead into non-overlapping streams -- lane i's generator is the call's jumped i + 1 times
+    /// The generator `k` jumps ahead of this one, a jump as far as 2^128
+    /// draws (`Xoshiro256PlusPlus::jump`): generators jumped apart draw
+    /// sequences that do not overlap within 2^128 draws.
+    pub(crate) fn jumped(&self, k: usize) -> Combine {
+        let mut out = self.clone();
+        for _ in 0..k {
+            out.rng.jump();
+        }
+        out
+    }
 }
 
-// gfp-unsolved.3 tuned-checked -- a block of BLOCK rows is 64 consecutive rows of those to reduce, by leading column, not 16, 32, 128, or 256 rows, nor the rows in another order (log 0014-1)
+// gfp-unsolved.3 tuned-checked -- a block of BLOCK rows is 64 consecutive rows of those to reduce, by leading column, not 16, 32, 128, or 256 rows, nor the rows in another order; a round whose blocks fan out and whose matrix takes bands cuts them at FAN_BLOCK (fanned-blocks-eight-threads.1) (log 0014-1)
 /// The rows of a matrix's first block of combinations (gfp-unsolved.2),
-/// and of every block after one that made a pivot.
+/// and of every block after one that made a pivot, save in a round whose
+/// blocks fan out and whose matrix takes bands (`Reducer::block_rows`).
 pub(crate) const BLOCK: usize = 64;
+
+// fanned-blocks-eight-threads.1 tuned-checked -- a round whose blocks fan out and whose matrix takes bands cuts its first block, and each block after one that made a pivot, at 256 rows, not BLOCK's 64, 128, 512, or 1024 rows, nor ⌈√n⌉ or 3⌈∛n⌉ of its n rows to reduce (log 0204-1)
+// fanned-blocks-eight-threads.2 design-checked -- a round whose blocks fan out and whose matrix takes no bands keeps blocks of BLOCK rows, its single combinations on the one-thread call's draws and path, not FAN_BLOCK in every round that fans out (not measured)
+/// The rows of the first block of combinations of a round whose blocks fan
+/// out over the call's crew and whose matrix takes bands, and of every
+/// block after one that made a pivot (`Reducer::block_rows`).
+pub(crate) const FAN_BLOCK: usize = 256;
+
+// blocks-at-once-threads.7 tuned-checked -- a block at once holds 64 base rows, not 128 or FAN_BLOCK's 256 of the batches of one block, as the work of a combination grows with its block in a wide matrix and blocks at once need no large block to feed the threads (log 0224-4)
+/// The rows of a thread's first block of a round whose blocks the call's
+/// threads reduce at once, and of each block after one that made a pivot or
+/// stopped (`Reducer::at_once`).
+pub(crate) const AT_ONCE_ROWS: usize = 64;
+
+// blocks-at-once-threads.14 tuned-checked -- a round takes blocks at once where its rows to reduce number AT_ONCE_BLOCKS × T × AT_ONCE_ROWS or more, T the call's threads, AT_ONCE_BLOCKS 2, not 4 or 8, which ran slower, nor 1, which ran as fast in the mean, as the larger bound keeps the batches of one block in the rounds of about a block a thread, where blocks at once leave threads idle at the cursor's end; every other round whose blocks fan out keeps the batches of one block (log 0224-4)
+/// The least blocks of `AT_ONCE_ROWS` rows a thread of the call that a
+/// round's rows to reduce make where it takes blocks at once
+/// (`takes_at_once`).
+pub(crate) const AT_ONCE_BLOCKS: usize = 2;
 
 // gf2-bound-losses.3 design-checked -- the projection holds once the reduction has begun PROJECTED_ROWS of its rows to reduce, a block's, not from the first row, one row's work projected over the round (log 0131-2)
 /// The rows to reduce a round's reduction has begun before its row work
@@ -1539,8 +1975,9 @@ pub(crate) const REPROBE: u32 = 4;
 
 /// A plain run's choice between the two modes (`RoundMode`), one per run that
 /// combines rows (`f4::run`): the last decision, which a round of
-/// `BLOCK + PROBE` rows to reduce or more whose matrix takes no bands
-/// reduces the rows after its first block in (`reduce`), and what a probe
+/// `BLOCK + PROBE` rows to reduce or more whose matrix takes no bands and
+/// whose blocks do not fan out reduces the rows after its first block in
+/// (`reduce`), and what a probe
 /// reads beside the round's own figures: the rows to reduce the run's
 /// rounds have reduced and the pivots they made, the rows to reduce of the
 /// last probed round, and the rounds since it.
@@ -1579,6 +2016,7 @@ impl Modes {
     }
 
     /// Whether a round of `rest` rows to reduce whose matrix takes no bands
+    /// and whose blocks do not fan out (`reduce`)
     /// probes: it holds `BLOCK + PROBE` rows or more, and no round has
     /// probed, or its rows number twice the last probed round's or more, or
     /// half or fewer, or `REPROBE` rounds have passed without a probe.
@@ -1637,6 +2075,25 @@ impl Modes {
     }
 }
 
+/// Whether a plain round of a call on `threads` threads whose blocks may
+/// fan out takes them at once by its `rows` rows to reduce
+/// (`Reducer::at_once_round`): `AT_ONCE_BLOCKS` blocks of `AT_ONCE_ROWS`
+/// rows a thread or more. In the test profile always where
+/// `AT_ONCE_FORCED` holds on this thread, and else never where
+/// `fanout::FANOUT_FORCED` does, which fans a round's blocks out in the
+/// batches of one block.
+fn takes_at_once(rows: usize, threads: usize) -> bool {
+    #[cfg(test)]
+    if AT_ONCE_FORCED.get() {
+        return true;
+    }
+    #[cfg(test)]
+    if fanout::FANOUT_FORCED.get() {
+        return false;
+    }
+    rows >= threads.saturating_mul(AT_ONCE_BLOCKS * AT_ONCE_ROWS)
+}
+
 /// The test profile's mode where `MODE_FORCED` holds one, which stands in
 /// for the probe and the run's decision; None outside the test profile.
 fn forced_mode() -> Option<RoundMode> {
@@ -1647,9 +2104,10 @@ fn forced_mode() -> Option<RoundMode> {
     None
 }
 
-// plain-zero-time.6 tuned-checked -- a grown block that has made more than 16 pivots stops before its next band or combination, its rows taken again from its first, in a block of BLOCK rows, not a grown block reduced to its end, nor a stop past 4, 8, or 32 pivots (log 0077-1)
-/// The pivots past which a block of more than `BLOCK` rows stops before
-/// its next band or combination (`reduce`).
+// plain-zero-time.6 tuned-checked -- a grown block that has made more than 16 pivots stops before its next band or combination, its rows taken again from its first, in a block of BLOCK rows, not a grown block reduced to its end, nor a stop past 4, 8, or 32 pivots; in a round whose blocks fan out and whose matrix takes bands the block taken again holds FAN_BLOCK rows (fanned-blocks-eight-threads.1) (log 0077-1)
+/// The pivots past which a block of more than its round's base rows,
+/// `BLOCK` or `FAN_BLOCK` (`Reducer::block_rows`), stops before its next
+/// band or combination (`reduce`).
 pub(crate) const GROWN_PIVOTS: usize = 16;
 
 // gfp-unsolved.4 cited-checked: monagan-2017 §2, via berthomieu-2021 §4.2 -- zero comes by chance with probability about 1/p, so a set of rows is discarded once zero is obtained k times in a row, with a probability of error of 1/p^k
@@ -1715,7 +2173,7 @@ const _: () = assert!(
 pub(crate) const SKETCH_ROW_ENTRIES: usize = 16;
 
 /// Whether the plain round of `matrix` over a field that packs, whose run
-/// may combine rows, takes the sketches: its rows hold `SKETCH_ROW_ENTRIES`
+/// may rule rows zero, takes the sketches: its rows hold `SKETCH_ROW_ENTRIES`
 /// entries or more in the mean. In the test profile `SKETCH_FORCED`
 /// decides where it holds a choice.
 fn sketches(matrix: &Matrix) -> bool {
@@ -1751,43 +2209,6 @@ pub(crate) enum Zeros<'c> {
     Sketches(&'c mut Combine),
 }
 
-/// Where the pivot of a column is: a row of the matrix, or a row the
-/// reduction made.
-#[derive(Clone, Copy)]
-pub(crate) enum Pivot {
-    None,
-    Row(RowId),
-    New(MadeId),
-}
-
-impl Pivot {
-    /// Whether the column has no pivot.
-    #[inline]
-    fn is_none(self) -> bool {
-        match self {
-            Pivot::None => true,
-            Pivot::Row(_) | Pivot::New(_) => false,
-        }
-    }
-
-    /// Whether the pivot is a row the reduction made.
-    #[inline]
-    fn is_new(self) -> bool {
-        match self {
-            Pivot::New(_) => true,
-            Pivot::None | Pivot::Row(_) => false,
-        }
-    }
-}
-
-/// A row that a band takes with its leading entry before the sweep
-/// (`Reducer::sweep_led`): a made row, or a given row of the matrix.
-#[derive(Clone, Copy)]
-enum Led {
-    Made(MadeId),
-    Given(RowId),
-}
-
 // row-traffic-time.7 tuned-checked -- a signature round takes bands only where its matrix's rows hold 64 entries or more in the mean, not in every matrix, nor from 32 or 128 entries a row (log 0044-1)
 /// The fewest entries a matrix's rows hold in the mean for its signature
 /// round to reduce its reductants in bands, and its plain run its
@@ -1819,10 +2240,10 @@ const _: () = assert!(
     "COMBINES_FROM is the least p with p² ≥ ZERO_BOUND"
 );
 
-// signature-zero-time.10 design-checked -- the tests run where no cofactors are tracked, neither the trace nor the learner listens, and the field has one lane, not in a learn run as well (log 0049-1)
+// signature-zero-time.10 design-checked -- the tests run where neither the trace nor the learner listens and the field has one lane, not in a learn run as well (log 0049-1)
 // call-report.11 design-checked -- the run line names the reduction's mode and what decided it, from functions the engine decides by too, not the mode stated per round nor the engine writing a line of its own (not measured)
 /// Whether a signature round rules rows zero by tests over `F` at p, where
-/// its hooks allow it (`f4::combines`): the field has one lane, and p
+/// its hooks allow it (`f4::rules_zero`): the field has one lane, and p
 /// takes a test (`zero_combinations`).
 pub(crate) fn tests_rows<F: Field>(p: u64) -> bool {
     F::LANES == 1 && zero_combinations(p).is_some()
@@ -1842,6 +2263,80 @@ pub(crate) fn takes_bands<F: Field, M: Format, C: Cofactors<F, M>>(matrix: &Matr
 fn may_band<F: Field, M: Format, C: Cofactors<F, M>>() -> bool {
     // row-traffic-time.9 design-checked -- a round that tracks cofactors reduces each reductant alone, not bands with their cofactors tracked by a start, a subtraction, and a keep per band row (not measured)
     F::BANDS && !C::TRACKS
+}
+
+/// The field a reduction under `budget` computes in, `reduce` and
+/// `reduce_sig`: `field`, its row operations asking for the lines of the
+/// rows they subtract (`Field::asking`) where the budget may use more than
+/// one thread. On one thread, in a job's budget, and inside `Budget::alone`
+/// it is `field` as the run made it.
+fn streamed<F: Field>(field: &F, budget: &Budget) -> F {
+    field.asking(budget.threads().get() > 1)
+}
+
+// unshared-rounds-eight-threads.8 design-checked -- a signature round in sparse rows batches its runs where its estimated work, the mass at each given row's leading column summed, reaches SIG_WORK, 2^22, not 2^20, nor 2^24 or 2^26, nor every round that may batch, nor the rounds of FANOUT_ENTRIES matrix entries or more, nor those of 64 reductants or more (log 0195-1, 0195-4)
+/// The estimated work (`sig_work`) a signature round in sparse rows must
+/// reach for its runs to batch (`sig_reaches`): 2^22.
+pub(crate) const SIG_WORK: u64 = 1 << 22;
+
+// unshared-rounds-eight-threads.17 tuned-checked -- in a signature round that batches its runs and shares its sweeps, a cut of fewer than SIG_JOBS = 3 jobs runs no batch, its units reduced on the spot with their sweeps shared, not every cut of two jobs or more batched there, nor cuts of fewer than 4 or 6 jobs on the spot, nor no batch in a round that shares (log 0195-4)
+/// The fewest jobs of a cut that runs a batch in a signature round whose
+/// sweeps are shared (`Reducer::sig_least`): 3. A short run's cut of few
+/// jobs reduces only that many rows at once, where the share runs each of
+/// their sweeps on every thread.
+pub(crate) const SIG_JOBS: usize = 3;
+
+// unshared-rounds-eight-threads.12 design-checked -- in the test profile FANOUT_FORCED batches every signature round in sparse rows that may batch, whatever its work, and BATCH_FORCED every one in packed rows, in batches of the rows it names, as they fan out the plain run's blocks and batch its rounds in packed rows, not switches of their own, nor the bounds lowered (not measured)
+/// Whether a signature round in sparse rows that may batch its runs, of
+/// estimated work `work` (`sig_work`), does (`Reducer::sig_batch_round`):
+/// `work` reaches `SIG_WORK`, and always where the test profile's
+/// `fanout::FANOUT_FORCED` holds on this thread. A round in packed rows
+/// batches as `packed::batches` says.
+fn sig_reaches(work: u64) -> bool {
+    #[cfg(test)]
+    if fanout::FANOUT_FORCED.get() {
+        return true;
+    }
+    work >= SIG_WORK
+}
+
+/// The estimated work of a signature round's reductions in sparse rows: per
+/// given row of `matrix`, the lengths of the reducer rows that lead at its
+/// leading column or right of it (`mass`, `share::mass`), summed. It lies
+/// below the given rows times the matrix's entries. The given rows spend
+/// `budget::PROBE` units each, `RUN` at a time, at `Site::Setup`; a stop where the
+/// budget's check stops the call.
+fn sig_work(matrix: &Matrix, mass: &[u64], budget: &mut Budget) -> Result<u64, Stop> {
+    debug_assert_eq!(mass.len(), matrix.columns() + 1, "a mass a column and one");
+    let mut work = 0u64;
+    for start in (0..matrix.given).step_by(RUN) {
+        let end = (start + RUN).min(matrix.given);
+        for r in (start..end).map(RowId::at) {
+            work = work.saturating_add(mass[matrix.lead(r).index()]);
+        }
+        budget.spend((end - start) * crate::budget::PROBE, Site::Setup)?;
+    }
+    Ok(work)
+}
+
+// backsub-eight-threads.5 design-checked -- a round's back-substitution spreads where its rows that need it number BACK_ROWS = 64 or more, not every banded back-substitution on more than one thread, nor 32 or 128 rows (log 0206-3)
+/// The fewest rows that need back-substitution, and the fewest made rows,
+/// for a round's back-substitution to run in batches over the call's crew
+/// (`back_spreads`, `Reducer::back_round`), and the fewest given rows that
+/// need reduction for the last inter-reduction to (`inter_reduce`).
+pub(crate) const BACK_ROWS: usize = 64;
+
+/// Whether a round's back-substitution of `rows` rows, its made rows or
+/// the rows of them that need it, or the last inter-reduction of `rows`
+/// given rows that need reduction, runs in batches over the call's crew
+/// where it may: `BACK_ROWS` rows or more, and always where the test
+/// profile's `BACK_FORCED` holds on this thread.
+fn back_spreads(rows: usize) -> bool {
+    #[cfg(test)]
+    if BACK_FORCED.get() {
+        return true;
+    }
+    rows >= BACK_ROWS
 }
 
 // row-traffic-time.1 cited-checked: martani-2012 §3.5.1, via boyer-2016 §2 and §4.2 -- the multiline row reduction reduces two rows at the same time, each entry of the reducer read once for both
@@ -1932,51 +2427,174 @@ pub(crate) const MARKED_ROWS: u64 = 4;
 /// Both counts are halved after every `MARKED_DECAY` rows: 64.
 pub(crate) const MARKED_DECAY: u64 = 64;
 
-// row-scan-time.6 design-checked -- the marks are one level of words, read word by word from the word of the row's start, not a second level of a bit per word of marks (log 0072-1)
-/// The columns a word of the marks holds.
-const MARK_BITS: usize = u64::BITS as usize;
-
-/// Sets the mark of every column of `cols`: bit c mod `MARK_BITS` of word
-/// c / `MARK_BITS`. The writes have no bounds check outside the test
-/// profile, whose debug assertions check them.
+// table-read-time.6 design-checked -- a matrix's row reads its span and slices its columns, and the reduction reads a row's source, with no bounds check outside the test profile, not a bounds check per read (log 0045-1)
+/// Row r of `matrix`'s coefficients, its element's in `basis`. The read of
+/// row r's source has no bounds check outside the test profile, whose debug
+/// assertions check it.
 #[inline(always)]
-pub(crate) fn mark<I: Column>(marks: &mut [u64], cols: &[I]) {
-    for &c in cols {
-        let c = c.column();
+fn row_coefs<'m, F: Field, D: Module>(
+    matrix: &'m Matrix,
+    basis: &'m Basis<F, D>,
+    r: RowId,
+) -> &'m [F::Coef] {
+    let rows = &matrix.rows;
+    debug_assert!(
+        r.index() < rows.len(),
+        "row {r} past the matrix's {len}",
+        len = rows.len()
+    );
+    // SAFETY: a row index lies below the rows.
+    &basis
+        .element(unsafe { rows.get_unchecked(r.index()) }.element)
+        .coefs
+}
+
+/// A reducer's pivots as its sweeps read them: the pivot of each column,
+/// and each pivot row's columns and coefficients, a matrix row's or a made
+/// row's (`share::Pivots`).
+struct Pivoted<'r, F: Field, D: Module> {
+    matrix: &'r Matrix,
+    basis: &'r Basis<F, D>,
+    pivot: &'r [Pivot],
+    made: &'r [Reduced<F>],
+}
+
+impl<F: Field, D: Module> Pivots<F> for Pivoted<'_, F, D> {
+    /// The pivot of column c, with no bounds check outside the test
+    /// profile, whose debug assertions check it.
+    #[inline(always)]
+    fn at(&self, c: usize) -> Pivot {
         debug_assert!(
-            c / MARK_BITS < marks.len(),
-            "column {c} past the marks' {len} words",
-            len = marks.len()
+            c < self.pivot.len(),
+            "column {c} past the matrix's {len}",
+            len = self.pivot.len()
         );
-        // SAFETY: a matrix's columns lie below its width, and the marks
-        // hold a word per `MARK_BITS` columns of it (`Reducer::take_marked`,
-        // `merge_columns`).
-        unsafe { *marks.get_unchecked_mut(c / MARK_BITS) |= 1 << (c % MARK_BITS) };
+        // SAFETY: the pivot array holds an entry per column of the matrix
+        // (`Reducer::new`), and c is one.
+        unsafe { *self.pivot.get_unchecked(c) }
+    }
+
+    /// The pivot row's columns and coefficients, read with no bounds check
+    /// outside the test profile, whose debug assertions check them.
+    #[inline(always)]
+    fn row(&self, p: Pivot) -> (Row<'_>, &[F::Coef]) {
+        match p {
+            Pivot::None => (Row::Wide(&[]), &[]),
+            Pivot::Row(q) => (self.matrix.row(q), row_coefs(self.matrix, self.basis, q)),
+            Pivot::New(k) => {
+                debug_assert!(
+                    k.index() < self.made.len(),
+                    "made row {k} past the {len} made",
+                    len = self.made.len()
+                );
+                // SAFETY: `keep` names a made row a pivot as it pushes the
+                // row, and no made row goes.
+                let row = unsafe { self.made.get_unchecked(k.index()) };
+                (Row::Wide(&row.cols), &row.coefs)
+            }
+        }
     }
 }
 
-// row-scan-time.1 practice-checked: sparse accumulator -- the marked scan visits the columns whose mark a load, an addition, or a row operation of the row set, in increasing column order, each mark cleared as read, not every column from the row's start, the row's reach in the graph of the pivot rows found before the numerical work, a heap of the columns written, nor the scan ended at the last column a row operation reached (log 0072-1)
-/// The lowest marked column from word `*w` on, its mark cleared and `*w`
-/// its word; None, `*w` the marks' length, where no mark is set from word
-/// `*w` on. The word is read again at each call, so that a mark set past
-/// the column returned in the same word is found.
+/// What a reducer's cofactor tracking `cof` hears of a subtraction of v
+/// times pivot row `p`, a matrix row or one of the made rows `made`
+/// (`cancel_at`): a stop where the budget's check stops the call.
 #[inline(always)]
-fn next_marked(marks: &mut [u64], w: &mut usize) -> Option<usize> {
-    while let Some(word) = marks.get_mut(*w) {
-        if *word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            *word &= *word - 1;
-            return Some(*w * MARK_BITS + bit);
+fn heard<F: Field, M: Format, C: Cofactors<F, M>>(
+    (cof, made): (&mut C, &[Reduced<F>]),
+    p: Pivot,
+    v: F::Coef,
+    budget: &mut Budget,
+) -> Result<(), Stop> {
+    match p {
+        Pivot::None => Ok(()),
+        Pivot::Row(q) => {
+            cof.sub_row(q, v);
+            Ok(())
         }
-        *w += 1;
+        Pivot::New(k) => {
+            debug_assert!(
+                k.index() < made.len(),
+                "made row {k} past the {len} made",
+                len = made.len()
+            );
+            // SAFETY: `Reducer::keep` names a made row a pivot as it pushes
+            // the row, and no made row goes.
+            let kept = unsafe { made.get_unchecked(k.index()) }.kept;
+            cof.sub_kept(kept, v, budget)
+        }
     }
-    None
+}
+
+/// Whether the row work lies past its bound (`Budget::outworked`), or, where
+/// the round reduces in sparse rows, `sparse`, and has begun `reached` of
+/// its `to_reduce` rows to reduce, `PROJECTED_ROWS` or more, its row work
+/// from `start` on projected over them and over its sugar passes the bound
+/// (`Budget::projected_past`): the test of `Reducer::within_bound`.
+#[inline]
+fn past_bound(
+    budget: &Budget,
+    sparse: bool,
+    (start, reached, to_reduce): (u64, usize, usize),
+) -> bool {
+    let projected =
+        sparse && reached >= PROJECTED_ROWS && budget.projected_past(start, reached, to_reduce);
+    budget.outworked() || projected
+}
+
+// reduce-threads.30 design-checked -- the shared sweeps of a row and a band are called out of line with the boxed share and the reducer's slices alone, and the sweeps on one thread test only whether the reducer shares before their loops, not the shared sweeps called inline in `cancel` and `sweep_band` with the share in the reducer, after which their scans on one thread loaded the reducer's fields again at each column (log 0185-4)
+/// The dense row `dense` reduced by `pivots` in every column from `from`
+/// on, shared over the call's threads, where `share` shares a row's sweep
+/// from `from` (`Share::shares`, `Share::sweep_row`), its entries at the
+/// columns without a pivot joining `out`: whether it was shared, and a stop
+/// where the budget's check stops the call.
+#[inline(never)]
+fn share_row<F: Field, D: Module>(
+    share: &mut Share<F>,
+    field: &F,
+    pivots: &Pivoted<'_, F, D>,
+    dense: &mut [F::Acc],
+    from: MonoId,
+    out: &mut Reduced<F>,
+    budget: &mut Budget,
+) -> Result<bool, Stop> {
+    if !share.shares(from, 1) {
+        return Ok(false);
+    }
+    share.sweep_row(field, pivots, dense, from, budget, |_, cols, coefs| {
+        out.cols.extend_from_slice(cols);
+        out.coefs.extend_from_slice(coefs);
+    })
+}
+
+/// Band rows 0 to n − 1 of `band` reduced by `pivots` in every column from
+/// `from` on, shared over the call's threads, where `share` shares a sweep
+/// of n rows from `from` (`Share::shares`, `Share::sweep_band`), each row's
+/// entries at the columns without a pivot joining its result in `out`,
+/// spent at `site`: whether it was shared, and a stop where the budget's
+/// check stops the call.
+#[inline(never)]
+fn share_band<F: Field, D: Module>(
+    share: &mut Share<F>,
+    field: &F,
+    pivots: &Pivoted<'_, F, D>,
+    (band, n, from): (&mut [[F::Acc; BAND]], usize, MonoId),
+    out: &mut [Reduced<F>],
+    budget: (&mut Budget, Site),
+) -> Result<bool, Stop> {
+    if !share.shares(from, n) {
+        return Ok(false);
+    }
+    share.sweep_band(field, pivots, (band, n), from, budget, |k, cols, coefs| {
+        out[k].cols.extend_from_slice(cols);
+        out[k].coefs.extend_from_slice(coefs);
+    })
 }
 
 /// The reduction of a matrix's rows by its pivots. The dense row, the
-/// work vectors, the band, and the band rows' work vectors come from the
-/// buffers the caller passes, the run's or the inter-reduction's own, and
-/// go back to them where the reduction returns its result.
+/// work vectors, the band, the band rows' work vectors, and the lanes come
+/// from the buffers the caller passes, the run's or the inter-reduction's
+/// own, and go back to them where the reduction returns its result.
 pub(crate) struct Reducer<'a, F: Field, D: Module> {
     field: &'a F,
     basis: &'a Basis<F, D>,
@@ -2038,6 +2656,45 @@ pub(crate) struct Reducer<'a, F: Field, D: Module> {
     start: u64,
     to_reduce: usize,
     reached: usize,
+    /// The shared sweeps over the call's threads where the reducer shares
+    /// them (`sharing`), None where it does not.
+    pub(crate) share: Option<Box<Share<F>>>,
+    /// The call's crew where a plain round's blocks (`fan_round`) or a
+    /// signature round's runs in sparse rows (`sig_batch_round`) reduce in
+    /// batches over it, None where they do not.
+    fans: Option<Arc<Crew>>,
+    /// Whether the round's blocks, which fan out over `fans`, the call's
+    /// threads reduce at once (`at_once_round`).
+    at_once: bool,
+    // unshared-reduce-threads.13 cited-checked: monagan-2007 §2.2 -- to further amortize the cost of memory allocation the merge buffers are reused in the next call rather than freed each time
+    /// The lanes of the batches of the blocks or the runs, from the buffers.
+    fanout: Lanes<F>,
+    /// The board of the blocks the call's threads reduce at once, from the
+    /// buffers.
+    board: Board<F>,
+    /// The jobs the call's helpers ran in the batches of the blocks or the
+    /// runs.
+    fanned: u64,
+    /// The batch the call's thread cut last from a signature round's run in
+    /// sparse rows (`sig_cut`), None before the round's first and after a
+    /// test of a run's rest started.
+    sig_cut: Option<SigCut>,
+    /// The call's crew where a plain round's rows to reduce in packed rows
+    /// (`batch_round`) or a signature round's runs in packed rows
+    /// (`sig_batch_round`) reduce in batches over it, None where they do not.
+    batches: Option<Arc<Crew>>,
+    /// The batch the call's thread cut last from the round's rows to reduce
+    /// or the signature round's order in packed rows (`cut`), None before the
+    /// round's first.
+    cut: Option<Cut>,
+    /// The call's crew where the round's back-substitution runs in batches
+    /// over it or splits over it in packed rows (`back_round`), None where
+    /// it does not.
+    backs: Option<Arc<Crew>>,
+    /// The jobs the call's helpers ran in the batches of the round's
+    /// back-substitution (`back_batches`), and the parts they ran in its
+    /// split in packed rows (`back_substitute_packed`).
+    back_fanned: u64,
     /// The scan the buffers asked for.
     #[cfg(test)]
     scan: Scan,
@@ -2048,23 +2705,28 @@ pub(crate) struct Reducer<'a, F: Field, D: Module> {
 }
 
 impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
-    /// Takes the dense row, the work vectors, the band, and the band rows'
-    /// work vectors out of `bufs`: the dense row cleared and resized to the
-    /// matrix's width, every entry zero, and the others cleared, their
-    /// capacity kept. The counts start at none, the budget's entries
-    /// subtracted and added as `budget` holds them: the reducer's rows run
-    /// under it. The first row takes the dense scan, in the test profile the
-    /// marked scan where `bufs` asks for it.
+    /// Takes the dense row, the work vectors, the band, the band rows' work
+    /// vectors, the lanes, and the board out of `bufs`: the dense row
+    /// cleared and resized to the matrix's width, every entry zero, the
+    /// others cleared, their capacity kept, no lane zeroed for the
+    /// reduction yet (`Lanes::begin`), and the board as the reduction before
+    /// left it (`Board::reset`). The counts start at none, the budget's
+    /// entries subtracted and added as `budget` holds them: the reducer's
+    /// rows run under it. The first row takes the dense scan, in the test
+    /// profile the marked scan where `bufs` asks for it. A stop where
+    /// `blocks::room` refuses the dense row or the pivot array.
     pub(crate) fn new(
         field: &'a F,
         basis: &'a Basis<F, D>,
         matrix: &'a Matrix,
         bufs: &mut Buffers<F>,
         budget: &Budget,
-    ) -> Reducer<'a, F, D> {
+    ) -> Result<Reducer<'a, F, D>, Stop> {
         // round-memory-time.5 design-checked -- a reduction takes the dense row zeroed whole, every entry up to the matrix's width written zero, not the dense row the reduction before left trusted to be zero and only the entries past its length written (log 0051-1)
         let mut dense = std::mem::take(&mut bufs.dense);
         dense.clear();
+        blocks::room_for(&dense, matrix.columns())?;
+        blocks::room_of::<Pivot>(matrix.columns())?;
         dense.resize(matrix.columns(), F::Acc::default());
         let mut row_cols = std::mem::take(&mut bufs.row_cols);
         let mut row_coefs = std::mem::take(&mut bufs.row_coefs);
@@ -2076,6 +2738,9 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         let mut band_coefs = std::mem::take(&mut bufs.band_coefs);
         band_cols.iter_mut().for_each(Vec::clear);
         band_coefs.iter_mut().for_each(Vec::clear);
+        let mut fanout = std::mem::replace(&mut bufs.fanout, Lanes::new());
+        fanout.begin();
+        let board = std::mem::replace(&mut bufs.board, Board::new());
         let (subtracted, added) = budget.counts();
         let red = Reducer {
             field,
@@ -2101,6 +2766,17 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             start: 0,
             to_reduce: 0,
             reached: 0,
+            share: None,
+            fans: None,
+            at_once: false,
+            fanout,
+            board,
+            fanned: 0,
+            sig_cut: None,
+            batches: None,
+            cut: None,
+            backs: None,
+            back_fanned: 0,
             #[cfg(test)]
             scan: bufs.scan,
             #[cfg(test)]
@@ -2112,18 +2788,305 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             red.take_marked(red.scan.marks(false));
             red
         };
-        red
+        Ok(red)
+    }
+
+    /// Sets whether the next row takes the marked scan, and where it does
+    /// makes the marks (`make_marks`).
+    fn take_marked(&mut self, marked: bool) {
+        if marked {
+            self.make_marks();
+        }
+        self.marked = marked;
     }
 
     // row-scan-time.8 design-checked -- the marks are the reducer's own, allocated at its first marked row, not marks taken from the run's buffers and kept from round to round, which a stopped reduction leaves set (not measured)
-    /// Sets whether the next row takes the marked scan, and where it does
-    /// and the marks are empty, makes them: a word per `MARK_BITS` columns of
-    /// the matrix, every mark clear.
-    fn take_marked(&mut self, marked: bool) {
-        if marked && self.marks.is_empty() {
+    /// Makes the marks where they are empty: a word per `MARK_BITS` columns
+    /// of the matrix, every mark clear.
+    fn make_marks(&mut self) {
+        if self.marks.is_empty() {
             self.marks = vec![0; self.dense.len().div_ceil(MARK_BITS)];
         }
-        self.marked = marked;
+    }
+
+    /// Makes the reducer share its long sweeps over the threads of `share`,
+    /// a share of its matrix, from its first made row on (reduce-threads.1):
+    /// a row's sweep in the dense scan where no cofactors are tracked, and a
+    /// band's where no band row has its lead yet, each where `share` shares
+    /// it (`Share::shares`).
+    pub(crate) fn sharing(&mut self, share: Share<F>) {
+        debug_assert!(
+            self.made.is_empty(),
+            "a reducer shares from before its first made row"
+        );
+        self.share = Some(Box::new(share));
+    }
+
+    /// Makes the reducer of a round share its long sweeps over the call's
+    /// threads (`sharing`) where the call may use more than one, `C` tracks
+    /// no cofactors, the round reduces in no packed rows, its matrix's rows
+    /// hold `entries` entries a range in the mean (`share::long`), the bound
+    /// its caller asks for, `share::SHARE_ENTRIES` or
+    /// `share::BLOCK_SHARE_ENTRIES`, and a sweep of its matrix may be
+    /// shared (`share::worth`), its matrix's mass
+    /// (`share::mass`) and its share (`Share::new`) spent as they say. The
+    /// mass is `mass` where the round made it already (`sig_batch_round`).
+    /// A round that takes blocks at once (`at_once_round`) shares nothing.
+    /// The call's crew is spawned at the call's first round that shares
+    /// (`Budget::crew`), `Halt::Threads` where the system refuses a helper.
+    /// A stop where the budget's check stops the call.
+    fn share_round<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        mass: Option<Vec<u64>>,
+        entries: u64,
+        budget: &mut Budget,
+    ) -> Result<(), Halt> {
+        let threads = budget.threads().get();
+        // unshared-rounds-eight-threads.9 design-checked -- a signature round whose runs reduce in batches shares its sweeps by the share's own rule, as every other round does, a cut of few jobs reducing its units on the spot with their sweeps shared (sig_least), not the jobs' sweeps shared, nor no share in a round that batches, nor no batch in a round that shares (log 0195-1, 0195-4)
+        if threads == 1
+            || C::TRACKS
+            || self.packs.is_some()
+            || self.at_once
+            || !share::long(self.matrix, threads, entries)
+        {
+            return Ok(());
+        }
+        let mass = match mass {
+            Some(mass) => mass,
+            None => share::mass(self.matrix, budget)?,
+        };
+        if !share::worth(&mass) {
+            return Ok(());
+        }
+        let crew = budget.crew()?;
+        let share = Share::new(crew, self.matrix, mass, budget)?;
+        self.sharing(share);
+        Ok(())
+    }
+
+    /// Makes the reducer's blocks fan out over the call's crew
+    /// (`reduce_blocks`) where the call may use more than one thread, `C`
+    /// tracks no cofactors, the round reduces in no packed rows, the reducer
+    /// shares no sweep (`share_round`), which a round whose matrix takes
+    /// bands asks for by `share::BLOCK_SHARE_ENTRIES` (`reduce`), and the
+    /// matrix holds
+    /// `fanout::FANOUT_ENTRIES` entries or more (`fanout::reaches`). The
+    /// call's crew is spawned at the call's first round that shares or fans
+    /// out (`Budget::crew`), `Halt::Threads` where the system refuses a
+    /// helper.
+    fn fan_round<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<(), Halt> {
+        if budget.threads().get() == 1
+            || C::TRACKS
+            || self.packs.is_some()
+            || self.share.is_some()
+            || !fanout::reaches(self.matrix.entries())
+        {
+            debug_assert!(!self.at_once, "a round that takes blocks at once fans out");
+            return Ok(());
+        }
+        self.fans = Some(budget.crew()?);
+        Ok(())
+    }
+
+    // blocks-at-once-threads.19 design-checked -- a round reduces its blocks at once over a field of one lane alone, at which every nonzero leading entry has an inverse, so that no thread of the blocks meets a misfit, not over every field with a misfit raised by the thread that meets it and returned once every thread has left; a plain run combines rows over a field of one lane alone, its learn runs over two lanes listening (not measured)
+    /// Makes the round reduce its rows to reduce in blocks at once over the
+    /// call's threads (`at_once`), in place of a share of its sweeps
+    /// (`share_round`) and of the batches of one block (`fan_block`), where
+    /// the call may use more than one thread, `C` tracks no cofactors, the
+    /// round reduces in no packed rows, the field has one lane, the matrix
+    /// holds `fanout::FANOUT_ENTRIES` entries or more (`fanout::reaches`),
+    /// and its `rows` rows to reduce take blocks at once (`takes_at_once`).
+    /// The round's run combines rows. Its blocks then fan out over the
+    /// call's crew (`fan_round`).
+    fn at_once_round<M: Format, C: Cofactors<F, M>>(&mut self, rows: usize, budget: &Budget) {
+        let threads = budget.threads().get();
+        self.at_once = threads > 1
+            && !C::TRACKS
+            && self.packs.is_none()
+            && F::LANES == 1
+            && fanout::reaches(self.matrix.entries())
+            && takes_at_once(rows, threads);
+    }
+
+    /// The rows of a plain round's first block of combinations and of every
+    /// block after one that made a pivot (`reduce_blocks`): `FAN_BLOCK` where
+    /// the blocks fan out (`fan_round`) and `bands` holds, `BLOCK` else. A
+    /// block of more rows has grown.
+    fn block_rows(&self, bands: bool) -> usize {
+        if bands && self.fans.is_some() {
+            FAN_BLOCK
+        } else {
+            BLOCK
+        }
+    }
+
+    /// Makes the reducer of a signature round reduce its runs in batches
+    /// over the call's crew where the call may use more than one thread and
+    /// `C` tracks no cofactors: in packed rows by the batches of `cut` where
+    /// its reductants batch (`packed::batches`), in sparse rows by the jobs
+    /// of `sig_take` where its estimated work does (`sig_work`,
+    /// `sig_reaches`). A round in sparse rows whose given rows times entries
+    /// fall short of it takes no mass. The call's crew is spawned at the
+    /// call's first round that shares, fans out, or batches (`Budget::crew`),
+    /// `Halt::Threads` where the system refuses a helper. Returns the
+    /// matrix's mass (`share::mass`) where the round made it, for
+    /// `share_round`, and a stop where the budget's check stops the call.
+    fn sig_batch_round<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<Option<Vec<u64>>, Halt> {
+        let threads = budget.threads().get();
+        if threads == 1 || C::TRACKS {
+            return Ok(None);
+        }
+        if self.packs.is_some() {
+            if packed::batches(threads, self.matrix.given) {
+                self.batches = Some(budget.crew()?);
+            }
+            return Ok(None);
+        }
+        let bound = (self.matrix.given as u64).saturating_mul(self.matrix.entries() as u64);
+        if !sig_reaches(bound) {
+            return Ok(None);
+        }
+        let mass = share::mass(self.matrix, budget)?;
+        if sig_reaches(sig_work(self.matrix, &mass, budget)?) {
+            self.fans = Some(budget.crew()?);
+        }
+        Ok(Some(mass))
+    }
+
+    // gf2-packed-reduce-threads.15 design-checked -- a round batches where its rows to reduce number BATCH_ROWS = 128 or more, not every round in packed rows on more than one thread, nor from 256 rows (log 0193-3)
+    /// Makes the reducer of a plain round in packed rows reduce its rows to
+    /// reduce in batches over the call's crew (`cut`) where the round's
+    /// `rows` rows to reduce batch on the call's threads (`packed::batches`).
+    /// The call's crew is spawned at the call's first round that shares,
+    /// fans out, or batches (`Budget::crew`), `Halt::Threads` where the
+    /// system refuses a helper.
+    fn batch_round(&mut self, rows: usize, budget: &mut Budget) -> Result<(), Halt> {
+        if self.packs.is_none() || !packed::batches(budget.threads().get(), rows) {
+            return Ok(());
+        }
+        self.batches = Some(budget.crew()?);
+        Ok(())
+    }
+
+    // backsub-eight-threads.6 design-checked -- matrix::reduce takes the call's crew for the back-substitution before it, where the call may use more than one thread, the back-substitution takes bands, the round reduced in no packed rows, and it made BACK_ROWS rows or more, not the crew taken inside back_substitute, which returns Stop and not Halt::Threads, nor taken at every round on more than one thread (not measured)
+    // gf2-packed-backsub-threads.10 design-checked -- matrix::reduce takes the call's crew for the back-substitution of a round in packed rows before it, by back_round, where the call may use more than one thread and the round made SPLIT_ROWS rows or more, not the crew taken inside back_substitute_packed, which returns Stop and not Halt::Threads (not measured)
+    /// Makes the round's back-substitution run over the call's crew. A
+    /// round that reduced in packed rows splits it (`back_substitute_packed`,
+    /// `packed::Rows::back_substitute_split`) where the call may use more
+    /// than one thread and the round made `packed::split::SPLIT_ROWS` rows
+    /// or more (`packed::split::spreads`). Any other round runs it in
+    /// batches (`back_substitute`, `back_batches`) where the call may use
+    /// more than one thread, the back-substitution takes bands
+    /// (`bands_in_echelon`), which it takes in no round that tracks
+    /// cofactors, and the round made `BACK_ROWS` rows or more
+    /// (`back_spreads`). The call's crew is spawned at its first use
+    /// (`Budget::crew`), `Halt::Threads` where the system refuses a helper.
+    fn back_round<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<(), Halt> {
+        let threads = budget.threads().get();
+        let spreads = if self.packed.is_some() {
+            packed::split::spreads(threads, self.made.len())
+        } else {
+            threads > 1 && self.bands_in_echelon::<M, C>() && back_spreads(self.made.len())
+        };
+        if spreads {
+            self.backs = Some(budget.crew()?);
+        }
+        Ok(())
+    }
+
+    // gf2-packed-reduce-threads.16 design-checked -- the round line's fanned counts the helpers' parts of the packed batches and flow beside the jobs of the blocks' batches, not a field of their own (not measured)
+    // unshared-rounds-eight-threads.11 design-checked -- the round line's fanned of a signature round counts the jobs its helpers ran and the parts of its packed batches and flow, one sum the plain round takes too, not a field of its own, nor the sum written twice (not measured)
+    /// The jobs the call's helpers ran in the reduction's batches of blocks
+    /// or runs (`fanout::run`), and the parts they ran in its flow and
+    /// batches in packed rows (`packed::Rows::jobs`).
+    fn fanned(&self) -> u64 {
+        self.fanned + self.packed.as_ref().map_or(0, Rows::jobs)
+    }
+
+    /// The fewest jobs of a cut of a signature round's run in sparse rows
+    /// that runs a batch (`sig_cut`, `sig_take`): `SIG_JOBS` where the round
+    /// shares its sweeps (`share_round`), else 2. A cut of fewer jobs has its
+    /// units reduced on the spot, each sweep shared where the round shares.
+    fn sig_least(&self) -> usize {
+        if self.share.is_some() { SIG_JOBS } else { 2 }
+    }
+
+    /// What the signature round of `order` does with the row at position k
+    /// at its turn, by the pivots as set now (`Turn`).
+    fn turn(&self, order: SigOrder<'_>, k: usize) -> Turn {
+        debug_assert!(
+            k < order.rows.len(),
+            "position {k} past the order's {len} rows",
+            len = order.rows.len()
+        );
+        let r = order.rows[k];
+        if r.index() < order.given {
+            return Turn::Reduces;
+        }
+        if self.pivot[self.matrix.lead(r).index()].is_none() {
+            return Turn::Sets;
+        }
+        // gfp-unsolved.13 cited-checked: eder-2017 §6.2, Lemma (singular criterion) -- for any signature T exactly one element needs to be handled
+        if k > 0 && order.sigs[order.rows[k - 1].index()] == order.sigs[r.index()] {
+            return Turn::Passes;
+        }
+        Turn::Reduces
+    }
+
+    // unshared-rounds-eight-threads.2 design-checked -- a batch holds the run's next units from the row the order reaches, passing the rows the round passes, and ends before the first reducer row whose column has no pivot as set at the cut, which may set its pivot at its turn, not a batch across such a row with its pivot set between two jobs, nor the run's end found after the batch (not measured)
+    // unshared-rounds-eight-threads.14 design-checked -- the cut's walk over the order spends nothing, each row it walks spent at its turn as one thread spends it, not PROBE units a position at the cut as the scan of a run's rest spends them (not measured)
+    /// The rows of the signature round's run of `order` from position `at`
+    /// on, as the pivots stand now (`turn`), the walk of a cut (`sig_cut`,
+    /// `cut`): None for each row the round passes, and the positions of each
+    /// unit it reduces, from its first row to past its last
+    /// (`SigOrder::unit_end`), ending before the first row that sets its
+    /// pivot or at the order's end. The walk spends nothing.
+    fn run_units<'s>(
+        &'s self,
+        order: SigOrder<'s>,
+        at: usize,
+    ) -> impl Iterator<Item = Option<(usize, usize)>> + 's {
+        let mut k = at;
+        std::iter::from_fn(move || {
+            if k >= order.rows.len() {
+                return None;
+            }
+            match self.turn(order, k) {
+                Turn::Sets => None,
+                Turn::Passes => {
+                    k += 1;
+                    Some(None)
+                }
+                Turn::Reduces => {
+                    let end = order.unit_end(k);
+                    let unit = (k, end);
+                    k = end;
+                    Some(Some(unit))
+                }
+            }
+        })
+    }
+
+    /// The sweeps the reducer shared, its share dropped: 0 where it did not
+    /// share. A made row's offsets at the cuts are its keep's, so no sweep
+    /// shares after the back-substitution, which rewrites the made rows.
+    fn unshare(&mut self) -> u64 {
+        self.share.take().map_or(0, |share| share.sweeps)
+    }
+
+    /// Whether every entry of the dense row is zero.
+    #[cfg(test)]
+    pub(crate) fn dense_is_zero(&self) -> bool {
+        self.dense.iter().all(|e| *e == F::Acc::default())
     }
 
     // row-scan-time.2 tuned-checked -- a row takes the marked scan where the columns the dense scans of the rows before it would pass exceed twice the entries those rows wrote, once four rows are counted, not the marked scan for the rest of the matrix once the counts first say so, a ratio of 8 or 1, nor the scan chosen once per matrix from its shape (log 0072-1)
@@ -2167,8 +3130,8 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         self.take_marked(chosen);
     }
 
-    /// Gives the dense row, the work vectors, the band, and the band rows'
-    /// work vectors back to `bufs`.
+    /// Gives the dense row, the work vectors, the band, the band rows' work
+    /// vectors, the lanes, and the board back to `bufs`.
     pub(crate) fn give_back(&mut self, bufs: &mut Buffers<F>) {
         bufs.dense = std::mem::take(&mut self.dense);
         bufs.row_cols = std::mem::take(&mut self.row_cols);
@@ -2176,6 +3139,8 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         bufs.band = std::mem::take(&mut self.band);
         bufs.band_cols = std::mem::take(&mut self.band_cols);
         bufs.band_coefs = std::mem::take(&mut self.band_coefs);
+        bufs.fanout = std::mem::replace(&mut self.fanout, Lanes::new());
+        bufs.board = std::mem::replace(&mut self.board, Board::new());
     }
 
     // gf2-signature-losses.5 design-checked -- the bound on the row work is read once per row, or per combination or band of combinations, before it is reduced, in the plain round's row loops, not at the budget's full checks, which return the caller's Stop, nor at a round's end (not measured)
@@ -2188,10 +3153,8 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// gf2-build-time.3).
     #[inline]
     fn within_bound(&mut self, budget: &Budget, bufs: &mut Buffers<F>) -> Result<(), Halt> {
-        let projected = self.packs.is_none()
-            && self.reached >= PROJECTED_ROWS
-            && budget.projected_past(self.start, self.reached, self.to_reduce);
-        if budget.outworked() || projected {
+        let sparse = self.packs.is_none();
+        if past_bound(budget, sparse, (self.start, self.reached, self.to_reduce)) {
             self.give_back(bufs);
             return Err(Halt::Outworked);
         }
@@ -2232,31 +3195,20 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     // round-memory-time.2 design-checked -- a nonzero row is copied into vectors of its length when its reduction ends, and a row that reduced to zero allocates nothing, not the row handed the work vectors themselves with new ones taken for the next row, nor the work vectors shrunk in place (log 0051-1)
     /// The row `out` with its entries copied into vectors of its length, and
     /// the work vectors back in the reducer. A row of no entry allocates
-    /// nothing.
-    fn end(&mut self, mut out: Reduced<F>) -> Reduced<F> {
+    /// nothing. A stop where `blocks::room` refuses the copies.
+    fn end(&mut self, mut out: Reduced<F>) -> Result<Reduced<F>, Stop> {
+        blocks::room(size_of_val(out.cols.as_slice()))?;
+        blocks::room(size_of_val(out.coefs.as_slice()))?;
         let cols = out.cols.as_slice().to_vec();
         let coefs = out.coefs.as_slice().to_vec();
         self.row_cols = std::mem::replace(&mut out.cols, cols);
         self.row_coefs = std::mem::replace(&mut out.coefs, coefs);
-        out
+        Ok(out)
     }
 
-    // table-read-time.6 design-checked -- a matrix's row reads its span and slices its columns, and the reduction reads a row's source, with no bounds check outside the test profile, not a bounds check per read (log 0045-1)
-    /// Row r's coefficients, its element's. The read of row r's source has
-    /// no bounds check outside the test profile, whose debug assertions
-    /// check it.
+    /// Row r's coefficients (`row_coefs`).
     fn coefs(&self, r: RowId) -> &'a [F::Coef] {
-        let rows = &self.matrix.rows;
-        debug_assert!(
-            r.index() < rows.len(),
-            "row {r} past the matrix's {len}",
-            len = rows.len()
-        );
-        // SAFETY: a row index lies below the rows.
-        &self
-            .basis
-            .element(unsafe { rows.get_unchecked(r.index()) }.element)
-            .coefs
+        row_coefs(self.matrix, self.basis, r)
     }
 
     // f4-gfp.7 cited-checked: monagan-2015 §2.2 -- a row is cancelled wherever a pivot is known, a nonzero result made monic and inserted as a pivot; it does not pay to perform only top reductions
@@ -2301,7 +3253,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             out.coefs.push(f.take(&mut self.dense[lead.index()]));
         }
         self.cancel(from, &mut out, cof, budget)?;
-        Ok(self.end(out))
+        self.end(out)
     }
 
     /// Makes the reducer reduce in packed rows from its first reduced row
@@ -2342,21 +3294,51 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         } else {
             cols
         };
+        self.packed_rows()?
+            .reduce(rest, |q| matrix.row(q), &mut out.cols, budget)?;
+        out.coefs.resize(out.cols.len(), f.coef(1));
+        self.end(out)
+    }
+
+    /// The round's packed rows, made from the pivots set now where the
+    /// reducer has none yet: at its first reduced row, or at its first
+    /// batch (`cut`). The reducer packs. A stop where `blocks::room` refuses
+    /// the rows' tables.
+    fn packed_rows(&mut self) -> Result<&mut Rows, Stop> {
         let pivot = &self.pivot;
-        let packed = self.packed.get_or_insert_with(|| {
-            Rows::new(pivot.iter().map(|p| match *p {
+        let packed = match &mut self.packed {
+            Some(packed) => packed,
+            slot @ None => slot.insert(Rows::new(pivot.iter().map(|p| match *p {
                 Pivot::Row(q) => Some(q),
                 Pivot::None | Pivot::New(_) => None,
-            }))
-        });
+            }))?),
+        };
         debug_assert_eq!(
             self.packs.map(|words| words as usize),
             Some(packed.words()),
             "the K columns' words where the reducer packs"
         );
-        packed.reduce(rest, |q| matrix.row(q), &mut out.cols, budget)?;
+        Ok(packed)
+    }
+
+    /// Row r of the last batch, the batch's i-th row handed to the crew
+    /// (`cut`), finished in the round's packed rows
+    /// (`packed::Rows::finish`): the entries left of its reduction by every
+    /// pivot set before it, in increasing column order, each coefficient 1,
+    /// the row `reduce_packed` makes of it from its leading column. The row
+    /// is built in the work vectors and copied at its length (`end`). A stop
+    /// where the budget's check stops the call.
+    fn finish_packed(
+        &mut self,
+        r: RowId,
+        i: usize,
+        budget: &mut Budget,
+    ) -> Result<Reduced<F>, Stop> {
+        let f = self.field;
+        let mut out = self.begin(r);
+        self.packed_rows()?.finish(i, &mut out.cols, budget)?;
         out.coefs.resize(out.cols.len(), f.coef(1));
-        Ok(self.end(out))
+        self.end(out)
     }
 
     /// Sets row r as the pivot of column c, its leading column, which has
@@ -2394,19 +3376,12 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         Ok(row)
     }
 
-    // table-read-time.7 design-checked -- the scan reads its dense row, its pivot array, and its made rows with no bounds check outside the test profile, not a bounds check per read (log 0045-1)
-    // table-read-time.8 design-checked -- the scan reads the dense row at its column unchecked, not the dense row padded to a power of two and indexed by the column masked with its length less one (log 0030-1)
     /// The entry at column c of the dense row, set to zero and cancelled by
-    /// the pivot of c: v times the pivot row's tail subtracted, which clears
-    /// the column as every pivot is monic, and where `MARKED` holds the
-    /// tail's columns marked. The entry's value where it is nonzero and c has
-    /// no pivot, None else. The cofactor tracking hears of the subtraction,
-    /// and the budget is spent the subtracted row's length, counted as
-    /// subtracted (`Budget::spend_subtracted`). The reads have no bounds
-    /// check outside the test profile, whose debug assertions check c
-    /// against the dense row's length, the pivot array's against it, and
-    /// each made row's index. A stop where the budget's check stops the
-    /// call.
+    /// the pivot of c, and where `MARKED` holds the pivot row's tail marked
+    /// (`cancel_at`): the entry's value where it is nonzero and c has no
+    /// pivot, None else. The cofactor tracking hears of the subtraction, and
+    /// the budget is spent the subtracted row's length, counted as
+    /// subtracted. A stop where the budget's check stops the call.
     #[inline(always)]
     fn cancel_entry<const MARKED: bool, M: Format, C: Cofactors<F, M>>(
         &mut self,
@@ -2414,71 +3389,35 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         cof: &mut C,
         budget: &mut Budget,
     ) -> Result<Option<F::Coef>, Stop> {
-        let field = self.field;
-        debug_assert!(
-            c < self.dense.len(),
-            "column {c} past the matrix's {len}",
-            len = self.dense.len()
-        );
-        // SAFETY: c lies below the dense row's length: the dense scan's
-        // bound, or a mark's column (`mark`).
-        let v = field.take(unsafe { self.dense.get_unchecked_mut(c) });
-        if v == F::Coef::default() {
-            return Ok(None);
-        }
-        // SAFETY: the pivot array holds an entry per column, as the dense
-        // row does (`new`).
-        match unsafe { *self.pivot.get_unchecked(c) } {
-            Pivot::None => return Ok(Some(v)),
-            Pivot::Row(q) => {
-                let (pc, pv) = (self.matrix.row(q), self.coefs(q));
-                by_width!(pc.tail(), |tail| {
-                    // SAFETY: as in `reduce`.
-                    unsafe { field.sub_mul(&mut self.dense, tail, &pv[1..], v) };
-                    // row-scan-time.5 design-checked -- the marked scan subtracts by the field's sub_mul and then marks the subtracted row's columns in a pass of its own, not a row operation of each field that marks as it writes (not measured)
-                    if MARKED {
-                        mark(&mut self.marks, tail);
-                    }
-                });
-                cof.sub_row(q, v);
-                // matrix-stop-latency.3 design-checked -- each row operation spends its row's length right after it, not a spend per reduced row of what it subtracted nor a count kept here and spent once it passes 2^12 (log 0056-1)
-                budget.spend_subtracted(pc.len(), Site::Row)?;
-            }
-            Pivot::New(k) => {
-                debug_assert!(
-                    k.index() < self.made.len(),
-                    "made row {k} past the {len} made",
-                    len = self.made.len()
-                );
-                // SAFETY: `keep` names a made row a pivot as it pushes the
-                // row, and no made row goes.
-                let row = unsafe { self.made.get_unchecked(k.index()) };
-                // SAFETY: a made row's columns are a matrix row's leading
-                // column and columns of the dense row's scan, a coefficient
-                // each.
-                unsafe { field.sub_mul(&mut self.dense, &row.cols[1..], &row.coefs[1..], v) };
-                // row-scan-time.5 design-checked -- the marked scan subtracts by the field's sub_mul and then marks the subtracted row's columns in a pass of its own, not a row operation of each field that marks as it writes (not measured)
-                if MARKED {
-                    mark(&mut self.marks, &row.cols[1..]);
-                }
-                cof.sub_kept(row.kept, v, budget)?;
-                // matrix-stop-latency.3 design-checked -- each row operation spends its row's length right after it, not a spend per reduced row of what it subtracted nor a count kept here and spent once it passes 2^12 (log 0056-1)
-                budget.spend_subtracted(row.cols.len(), Site::Row)?;
-            }
-        }
-        Ok(None)
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let made = &self.made;
+        cancel_at::<MARKED, F, _, Budget>(
+            self.field,
+            &pivots,
+            (&mut self.dense, &mut self.marks),
+            c,
+            &mut |p, v, budget| heard::<F, M, C>((&mut *cof, made), p, v, budget),
+            budget,
+        )
     }
 
     /// Reduces the dense row by the pivots in every column from `from` on:
     /// an entry at a column with a pivot is cancelled, and one at a column
-    /// without joins `out` (`cancel_entry`). The cofactor tracking hears of
+    /// without joins `out` (`sweep_row_from`). The cofactor tracking hears of
     /// every subtraction, and each subtraction spends the subtracted row's
     /// length. The row takes the scan the counts chose before it: every
     /// column from `from` on, or the marked columns alone, which hold every
-    /// entry the row's writes may have left. Then the row is counted
-    /// (`count`), and its scan spent at `Site::Scan` (`scanned`). A stop
-    /// where the budget's check stops the call, the dense row and the marks
-    /// then not zero.
+    /// entry the row's writes may have left. Where the reducer shares
+    /// (`sharing`) and `C` tracks no cofactors, the dense scan is shared
+    /// over the call's threads where the share shares it
+    /// (`Share::sweep_row`). The scan is spent at `Site::Scan` (`scanned`),
+    /// and then the row is counted (`count`). A stop where the budget's
+    /// check stops the call, the dense row and the marks then not zero.
     fn cancel<M: Format, C: Cofactors<F, M>>(
         &mut self,
         from: MonoId,
@@ -2487,83 +3426,55 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         budget: &mut Budget,
     ) -> Result<(), Stop> {
         debug_assert_eq!(self.pivot.len(), self.dense.len(), "a pivot a column");
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let made = &self.made;
+        let mut hear =
+            |p, v, budget: &mut Budget| heard::<F, M, C>((&mut *cof, made), p, v, budget);
+        let row = (&mut self.dense[..], &mut self.marks[..]);
         if self.marked {
-            // row-scan-time.1 practice-checked: sparse accumulator -- the marked scan visits the columns whose mark a load, an addition, or a row operation of the row set, in increasing column order, each mark cleared as read, not every column from the row's start, the row's reach in the graph of the pivot rows found before the numerical work, a heap of the columns written, nor the scan ended at the last column a row operation reached (log 0072-1)
-            let mut w = self.first_word(from);
-            while let Some(c) = next_marked(&mut self.marks, &mut w) {
-                if let Some(v) = self.cancel_entry::<true, M, C>(c, cof, budget)? {
-                    out.cols.push(MonoId::at(c));
-                    out.coefs.push(v);
-                }
-            }
+            sweep_row_from::<true, F, _, _>(
+                self.field, &pivots, row, from, out, &mut hear, budget,
+            )?;
         } else {
-            for c in from.index()..self.dense.len() {
-                if let Some(v) = self.cancel_entry::<false, M, C>(c, cof, budget)? {
-                    out.cols.push(MonoId::at(c));
-                    out.coefs.push(v);
+            let shared = match self.share.as_deref_mut() {
+                Some(share) if !C::TRACKS => {
+                    share_row(share, self.field, &pivots, row.0, from, out, budget)?
                 }
+                Some(_) | None => false,
+            };
+            if shared {
+                // call-stop-latency.16 design-checked -- a scan of a row spends what it reads, the columns it passes, the words of the marks, or the entries of a made row's tail, a unit each, once per row, not the scan unspent and bounded by the rows' ticks (matrix-stop-latency.4) (not measured)
+                budget.spend(scanned(false, (row.0.len(), row.1.len()), from), Site::Scan)?;
+            } else {
+                sweep_row_from::<false, F, _, _>(
+                    self.field, &pivots, row, from, out, &mut hear, budget,
+                )?;
             }
         }
         // The scan the row took: `count` chooses the next row's.
-        let scanned = self.scanned(from);
         self.count(from, budget);
-        // call-stop-latency.16 design-checked -- a scan of a row spends what it reads, the columns it passes, the words of the marks, or the entries of a made row's tail, a unit each, once per row, not the scan unspent and bounded by the rows' ticks (matrix-stop-latency.4) (not measured)
-        budget.spend(scanned, Site::Scan)
+        Ok(())
     }
 
     /// The units of the scan of a row from `from`, in the scan the counts
-    /// chose for it: the columns from `from` to the matrix's width,
-    /// or where it takes the marked scan the words of the marks from the
-    /// one that holds `from`, which the scan reads to the marks' end.
+    /// chose for it (`scanned`).
     fn scanned(&self, from: MonoId) -> usize {
-        debug_assert!(
-            from.index() <= self.dense.len(),
-            "a start of {from} past the matrix's {len} columns",
-            len = self.dense.len()
-        );
-        if self.marked {
-            self.marks.len() - from.index() / MARK_BITS
-        } else {
-            self.dense.len() - from.index()
-        }
-    }
-
-    /// The word of the marks the marked scan from `from` starts at. The
-    /// test profile's debug assertions check that the marks hold a word per
-    /// `MARK_BITS` columns, and none before `from`.
-    fn first_word(&self, from: MonoId) -> usize {
-        let w = from.index() / MARK_BITS;
-        debug_assert_eq!(
-            self.marks.len(),
-            self.dense.len().div_ceil(MARK_BITS),
-            "a mark a column"
-        );
-        debug_assert!(
-            self.marks
-                .get(w)
-                .is_none_or(|&word| word & ((1 << (from.index() % MARK_BITS)) - 1) == 0),
-            "a mark before the start {from}"
-        );
-        w
+        scanned(self.marked, (self.dense.len(), self.marks.len()), from)
     }
 
     /// The dense row gains k times row r, its columns marked where the row
     /// takes the marked scan, and the budget is spent the row's length,
-    /// counted as added (`Budget::spend_added`). A stop where the budget's
-    /// check stops the call.
-    fn add(&mut self, r: RowId, k: F::Coef, budget: &mut Budget) -> Result<(), Stop> {
-        let (f, matrix) = (self.field, self.matrix);
-        let (cols, coefs) = (matrix.row(r), self.coefs(r));
-        let k = f.neg(k);
-        by_width!(cols, |c| {
-            // SAFETY: as in `reduce`.
-            unsafe { f.sub_mul(&mut self.dense, c, coefs, k) };
-            if self.marked {
-                mark(&mut self.marks, c);
-            }
-        });
-        // matrix-stop-latency.3 design-checked -- each row operation spends its row's length right after it, not a spend per reduced row of what it subtracted nor a count kept here and spent once it passes 2^12 (log 0056-1)
-        budget.spend_added(cols.len(), Site::Row)
+    /// counted as added (`load_row`). A stop where the budget's check stops
+    /// the call.
+    pub(crate) fn add(&mut self, r: RowId, k: F::Coef, budget: &mut Budget) -> Result<(), Stop> {
+        let row = (self.matrix.row(r), self.coefs(r));
+        let marks = self.marked.then_some(&mut self.marks[..]);
+        load_row(self.field, (&mut self.dense, marks), row, k, budget)
     }
 
     /// Reduces the dense row as loaded, a combination of rows, by the pivots
@@ -2571,7 +3482,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// `from` must hold no entry. The entries left, in increasing column
     /// order, not made monic, as made from row `r`, built as `reduce` builds
     /// it, and spent as `reduce` spends. `C` tracks no cofactors.
-    fn reduce_loaded<M: Format, C: Cofactors<F, M>>(
+    pub(crate) fn reduce_loaded<M: Format, C: Cofactors<F, M>>(
         &mut self,
         r: RowId,
         from: MonoId,
@@ -2580,7 +3491,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     ) -> Result<Reduced<F>, Stop> {
         let mut out = self.begin(r);
         self.cancel(from, &mut out, cof, budget)?;
-        Ok(self.end(out))
+        self.end(out)
     }
 
     // signature-zero-time.7 design-checked -- a combination stops at its first nonzero entry in a column without a pivot, which shows it nonzero, not reduced to its end (log 0049-1)
@@ -2605,7 +3516,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         let zero = 'scan: {
             if self.marked {
                 // row-scan-time.1 practice-checked: sparse accumulator -- the marked scan visits the columns whose mark a load, an addition, or a row operation of the row set, in increasing column order, each mark cleared as read, not every column from the row's start, the row's reach in the graph of the pivot rows found before the numerical work, a heap of the columns written, nor the scan ended at the last column a row operation reached (log 0072-1)
-                let mut w = self.first_word(from);
+                let mut w = first_word(&self.marks, self.dense.len(), from);
                 while let Some(c) = next_marked(&mut self.marks, &mut w) {
                     let left =
                         self.cancel_entry::<true, M, NoCofactors>(c, &mut NoCofactors, budget)?;
@@ -2730,13 +3641,21 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// `size` rows, as `reduce` states: each combination a tick of the
     /// budget, in bands where `bands`, a block done after `ZEROS` zeros or
     /// as many pivots as it has rows, a block after one that made no pivot
-    /// twice its rows, and a grown block stopped past `GROWN_PIVOTS`
-    /// pivots. The size of the block after the last, for a caller that
-    /// goes on in blocks. `Halt::Misfit(0)` where a row to keep has no
+    /// twice its rows, a block after one that made a pivot and a stopped
+    /// block taken again `block_rows(bands)` rows, and a block of more rows,
+    /// a grown block, stopped past `GROWN_PIVOTS` pivots. Where the round
+    /// fans out (`fan_round`), each block's combinations are reduced in
+    /// batches over the call's crew instead (`fan_block`). The size of the
+    /// block after the last, for a caller
+    /// that goes on in blocks. `Halt::Misfit(0)` where a row to keep has no
     /// inverse at its leading entry, `Halt::Outworked` where the row work,
     /// done or projected over the round, lies past its bound before a band or
     /// a combination (`within_bound`), the buffers given back at either, and
-    /// a stop where the budget's check stops the call.
+    /// a stop where the budget's check stops the call. Where the round takes
+    /// blocks at once (`at_once_round`) and a claim of the call's crew holds
+    /// a helper, the rows are reduced in blocks at once over the claim
+    /// instead (`at_once`), and the size is `block_rows(bands)`; where the
+    /// claim holds none, the blocks fan out (crew-tasks-at-once.7).
     #[allow(
         clippy::too_many_arguments,
         reason = "the rows, the first block's size, whether bands are taken, the combinations, the cofactors, the budget, the buffers, and the tally, none of which belongs with another"
@@ -2752,11 +3671,19 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         bufs: &mut Buffers<F>,
         tally: &mut Tally,
     ) -> Result<usize, Halt> {
+        if let Some(crew) = self.fans.clone().filter(|_| self.at_once) {
+            let claim = crew.claim(crew.helpers());
+            if claim.helpers() > 0 {
+                self.at_once(claim, rows, bands, combine, cof, budget, bufs, tally)?;
+                return Ok(self.block_rows(bands));
+            }
+        }
         let f = self.field;
         let p = f.characteristic();
         // cyclic-gap.2 design-checked -- the blocks are cut from the start of that order, the first the BLOCK rows that lead farthest right, not cut by increasing leading column and taken last to first (log 0066-1)
         // plain-zero-time.8 design-checked -- blocks grow in every matrix that combines rows, not only where the matrix takes bands (log 0077-1)
         let (mut start, mut size) = (0, size);
+        let base = self.block_rows(bands);
         // The rows of `rows` some block has begun: a stopped block begun
         // again from its first row counts none of them twice.
         let mut begun = 0;
@@ -2769,95 +3696,615 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
                 self.reached += start - begun;
                 begun = start;
             }
-            let grown = block.len() > BLOCK;
-            // Every row of the block leads at or right of its last.
-            let from = self.matrix.lead(block[block.len() - 1]);
-            let (mut pivots, mut done, mut stopped) = (0, 0, false);
-            // plain-reduction-time.1 cited-checked: martani-2012 §3.5.1.1 -- the axpy reduces two rows at the same time, the dense arrays temp1 and temp2, in one pass over a multiline row, each of its positions and values fetched once from memory and used twice
-            // plain-reduction-time.4 design-checked -- a block takes bands of min(BAND, n − pivots) combinations while none has reduced to zero and two pivots or more are left to make, then one at a time, not bands to the block's end, bands of BAND always, nor one band and then one at a time (not measured)
-            // plain-zero-time.9 design-checked -- after a band whose combinations all made pivots the block takes another band, not one combination alone that tests whether the block is spent (log 0077-1)
-            while bands && done == 0 && block.len() - pivots >= 2 {
-                if grown && pivots > GROWN_PIVOTS {
-                    stopped = true;
-                    break;
+            let (pivots, stopped) = if let Some(crew) = self.fans.clone() {
+                // unshared-reduce-threads.1 design-checked -- on more than one thread a plain round's block reduces its combinations in batches over the crew, up to T jobs swept by the pivots set before the batch and each finished in order by the pivots the batch made (martani-2012 §2.2, boyer-2016 §5.1), not the rows inserted by compare and swap and reduced again where it fails, each thread a block of its own, nor the share's column ranges for short rows (log 0189-1, 0189-3)
+                self.fan_block(&crew, block, bands, combine, cof, budget, bufs, tally)?
+            } else {
+                let grown = block.len() > base;
+                // Every row of the block leads at or right of its last.
+                let from = self.matrix.lead(block[block.len() - 1]);
+                let mut counts =
+                    fanout::Tally::new(block.len(), grown, (0, 0), (ZEROS, GROWN_PIVOTS));
+                let mut stopped = false;
+                // plain-reduction-time.1 cited-checked: martani-2012 §3.5.1.1 -- the axpy reduces two rows at the same time, the dense arrays temp1 and temp2, in one pass over a multiline row, each of its positions and values fetched once from memory and used twice
+                // plain-reduction-time.4 design-checked -- a block takes bands of min(BAND, n − pivots) combinations while none has reduced to zero and two pivots or more are left to make, then one at a time, not bands to the block's end, bands of BAND always, nor one band and then one at a time (not measured)
+                // plain-zero-time.9 design-checked -- after a band whose combinations all made pivots the block takes another band, not one combination alone that tests whether the block is spent (log 0077-1)
+                while bands && counts.bands() {
+                    if counts.stops() {
+                        stopped = true;
+                        break;
+                    }
+                    let lanes = counts.band_lanes();
+                    // A bound that stops the call at a band combination's
+                    // tick stops it as at that combination's own: the
+                    // round keeps nothing.
+                    for _ in 0..lanes {
+                        budget.tick(Site::Row)?;
+                    }
+                    self.within_bound(budget, bufs)?;
+                    for &r in block {
+                        // plain-reduction-time.3 design-checked -- a block row's coefficients are drawn together, one for each band row in band-row order, not combination by combination (not measured)
+                        let k: [F::Coef; BAND] = std::array::from_fn(|j| {
+                            if j < lanes {
+                                f.coef(combine.coef(p))
+                            } else {
+                                F::Coef::default()
+                            }
+                        });
+                        self.add_band(r, &k, budget)?;
+                    }
+                    // Kept in band order, the band rows set the pivots the
+                    // same combinations reduced one after another set: the
+                    // sweep reduced each by the band rows before it.
+                    for row in self.reduce_band_loaded(lanes, block[0], from, budget)? {
+                        tally.reductions += 1;
+                        let zero = row.cols.is_empty();
+                        counts.count(zero);
+                        if zero {
+                            tally.zeros += 1;
+                        } else if !self.keep(row, cof, budget)? {
+                            self.give_back(bufs);
+                            return Err(Halt::Misfit(0));
+                        }
+                    }
                 }
-                let lanes = BAND.min(block.len() - pivots);
-                // A bound that stops the call at a band combination's
-                // tick stops it as at that combination's own: the
-                // round keeps nothing.
-                for _ in 0..lanes {
+                // gfp-unsolved.19 design-checked -- a block is also done once its combinations have made as many pivots as it has rows, which span it, and not after as many combinations as it has rows, where a combination of a full block that reduces to zero by chance leaves it a pivot short (log 0014-2)
+                // plain-zero-time.3 design-checked -- each block ends after ZEROS of its combinations reduce to zero, not at its first zero with two combinations of every row to reduce at the round's end (log 0077-1)
+                while !stopped && !counts.ended() {
+                    if counts.stops() {
+                        stopped = true;
+                        break;
+                    }
                     budget.tick(Site::Row)?;
+                    self.within_bound(budget, bufs)?;
+                    for &r in block {
+                        let k = f.coef(combine.coef(p));
+                        self.add(r, k, budget)?;
+                    }
+                    let row = self.reduce_loaded(block[0], from, cof, budget)?;
+                    tally.reductions += 1;
+                    let zero = row.cols.is_empty();
+                    counts.count(zero);
+                    if zero {
+                        tally.zeros += 1;
+                    } else if !self.keep(row, cof, budget)? {
+                        self.give_back(bufs);
+                        return Err(Halt::Misfit(0));
+                    }
                 }
-                self.within_bound(budget, bufs)?;
-                for &r in block {
-                    // plain-reduction-time.3 design-checked -- a block row's coefficients are drawn together, one for each band row in band-row order, not combination by combination (not measured)
-                    let k: [F::Coef; BAND] = std::array::from_fn(|j| {
+                (counts.pivots(), stopped)
+            };
+            if stopped {
+                start = first;
+            }
+            size = fanout::next_rows(block.len(), (pivots, stopped), base);
+        }
+        Ok(size)
+    }
+
+    // blocks-at-once-threads.1 cited-checked: pearce-2026 §2.2 -- each thread acquires a block of rows to reduce by atomically incrementing a counter and reduces random linear combinations of its rows, a non-zero remainder added to the pivots array by compare and swap
+    /// Reduces `rows`, rows to reduce by decreasing leading column, in
+    /// blocks at once over `claim`, of one helper or more of the call's crew
+    /// (`fans`): the call's thread and every helper of the claim, T threads,
+    /// take their blocks from the rows, a stopped block's rows before the
+    /// cursor's (`fanout::Supply`), and reduces each block's random
+    /// combinations as `reduce_blocks` reduces a block, in
+    /// bands where `bands`, by the pivots set before the blocks and those
+    /// the threads publish on the board meanwhile (`board::Joined`,
+    /// `fanout::at_once`), a block of `AT_ONCE_ROWS` rows after a block that
+    /// made a pivot or stopped. Thread i draws its coefficients from
+    /// `combine` jumped i + 1 times, and `combine` is jumped once past the
+    /// last thread's after the blocks, T + 1 times. The lanes are readied for single
+    /// combinations, and for bands where `bands`, and the board for the
+    /// matrix's width and the rows, its fill spent at `Site::Setup`. After
+    /// the blocks the board's rows become made rows in the order of their
+    /// slots, each kept as `keep` keeps a monic row (`keep_monic`), and the
+    /// rows begun, the combinations, the zeros, and the blocks the helpers
+    /// took (`fanned`) are counted. `Halt::Size` where the rows pass what the
+    /// board's words number, `Halt::Outworked` where the row work lies past
+    /// its bound before a band or a combination of the call's thread
+    /// (`past_bound`), the buffers given back, and a stop where the budget's
+    /// check stops the call.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the claim, the rows, whether bands are taken, the combinations, the cofactors, the budget, the buffers, and the tally, none of which belongs with another"
+    )]
+    fn at_once<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        claim: Claim<'_>,
+        rows: &[RowId],
+        bands: bool,
+        combine: &mut Combine,
+        cof: &mut C,
+        budget: &mut Budget,
+        bufs: &mut Buffers<F>,
+        tally: &mut Tally,
+    ) -> Result<(), Halt> {
+        debug_assert!(!C::TRACKS, "no cofactors of a combination");
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (f, matrix, basis) = (self.field, self.matrix, self.basis);
+        let p = f.characteristic();
+        let threads = claim.helpers() + 1;
+        let width = matrix.columns();
+        self.fanout.ready(threads, Job::Single, width, budget)?;
+        if bands {
+            self.fanout.ready(threads, Job::Band, width, budget)?;
+        }
+        self.board.reset(width, rows.len())?;
+        // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
+        budget.spend(width + rows.len(), Site::Setup)?;
+        let mut gens: Vec<Combine> =
+            std::iter::successors(Some(combine.jumped(1)), |g| Some(g.jumped(1)))
+                .take(threads)
+                .collect();
+        let (made, begun) = (self.made.len(), self.reached);
+        let (start, to_reduce, sparse) = (self.start, self.to_reduce, self.packs.is_none());
+        let base = Pivoted {
+            matrix,
+            basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let pivots = Joined::new(base, made, &self.board);
+        let source = |r: RowId| (matrix.row(r), row_coefs(matrix, basis, r));
+        let draw = |g: &mut Combine| f.coef(g.coef(p));
+        let round = fanout::AtOnce {
+            rows,
+            base: AT_ONCE_ROWS,
+            bands,
+            ends: (ZEROS, GROWN_PIVOTS),
+            board: &self.board,
+            draw: &draw,
+        };
+        // blocks-at-once-threads.11 design-checked -- the bound on the row work reads the helpers' work at the round's end, when their units are spent, and the call's thread checks it before each of its bands and combinations with the rows begun read from the cursor, not an atomic sum of the helpers' units read before each check, as the bound decides a handover between runs and a late read changes the run's path, not its result (not measured)
+        let outworked =
+            |b: &Budget, taken: usize| past_bound(b, sparse, (start, begun + taken, to_reduce));
+        let ran = fanout::at_once(
+            claim,
+            &mut self.fanout,
+            &round,
+            (self.marked, f, &pivots, &source),
+            &mut gens,
+            budget,
+            &outworked,
+        );
+        let took = match ran {
+            Ok(took) => took,
+            Err(Halt::Outworked) => {
+                self.give_back(bufs);
+                return Err(Halt::Outworked);
+            }
+            Err(
+                halt @ (Halt::Overflow
+                | Halt::Size
+                | Halt::Stop(_)
+                | Halt::Misfit(_)
+                | Halt::Handover
+                | Halt::Threads),
+            ) => return Err(halt),
+        };
+        self.reached = begun + rows.len();
+        tally.reductions += took.reductions;
+        tally.zeros += took.zeros;
+        // blocks-at-once-threads.12 design-checked -- the round line's fanned counts the blocks the helpers took, and its reductions and zeros every thread's, not a field of its own for the blocks at once, as the field counts the helpers' work in every fanned round (not measured)
+        self.fanned += took.blocks;
+        for (c, row) in self.board.drain() {
+            debug_assert!(
+                self.pivot[c].is_none(),
+                "column {c} of a board row has a pivot"
+            );
+            self.keep_monic(row, cof, budget)?;
+        }
+        *combine = combine.jumped(threads + 1);
+        Ok(())
+    }
+
+    /// Reduces the random combinations of `block`, rows to reduce by
+    /// decreasing leading column, in batches over `crew`, the call's
+    /// (`fans`), as `reduce_blocks` reduces a block, until `ZEROS` of them
+    /// have reduced to zero or they have made as many pivots as the block has
+    /// rows, or a block of more than `block_rows(bands)` rows has made more
+    /// than `GROWN_PIVOTS` pivots before its next job, by the block's counts
+    /// (`fanout::Tally`). A batch holds min(T, ⌈w / l⌉) jobs, T the call's
+    /// thread and the helpers a claim of the crew's holds, the claim taken
+    /// before the batch is cut and of at most ⌈w / l⌉ − 1 helpers
+    /// (crew-tasks-at-once.7), l a job's combinations, `BAND` where `bands`
+    /// holds and 1 where it does not (`Job`), and w the most
+    /// combinations the block may still take. The call's thread draws every
+    /// job's coefficients, job by job, before the crew runs them
+    /// (`fanout::run`), each swept from the block's last row's leading column
+    /// by the pivots set before the batch, and then takes the jobs'
+    /// combinations in order, each finished by the pivots the batch made
+    /// before it and then a zero or a pivot kept, until the block is done or
+    /// stops: a band job's together in its lane's band before its first is
+    /// taken (`finish_band`), a single combination on its own (`finish`).
+    /// The draw after the batch is the draw after the last
+    /// job taken. Job 0's ticks and the bound before it come before the
+    /// batch, and every other job's before its take, a tick a combination;
+    /// a helper's units are spent at its job's take (`budget::Spent::spend`),
+    /// and a single combination taken is counted (`count`). The pivots the
+    /// block made, and whether it stopped. `Halt::Misfit(0)` where a row to
+    /// keep has no inverse at its leading entry, `Halt::Outworked` where the
+    /// row work lies past its bound before a job (`within_bound`), the
+    /// buffers given back at either, and a stop where the budget's check
+    /// stops the call.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the crew, the block, whether bands are taken, the combinations, the cofactors, the budget, the buffers, and the tally, none of which belongs with another"
+    )]
+    fn fan_block<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        crew: &Crew,
+        block: &[RowId],
+        bands: bool,
+        combine: &mut Combine,
+        cof: &mut C,
+        budget: &mut Budget,
+        bufs: &mut Buffers<F>,
+        tally: &mut Tally,
+    ) -> Result<(usize, bool), Halt> {
+        let (f, matrix, basis) = (self.field, self.matrix, self.basis);
+        let p = f.characteristic();
+        // fanned-blocks-eight-threads.3 design-checked -- a block of a round whose blocks fan out and whose matrix takes bands counts as grown past FAN_BLOCK rows and stops past GROWN_PIVOTS pivots, not past BLOCK rows as on one thread, at which every block of FAN_BLOCK rows would stop past 16 pivots and begin again from its first row (log 0204-1)
+        let grown = block.len() > self.block_rows(bands);
+        // Every row of the block leads at or right of its last.
+        let from = matrix.lead(block[block.len() - 1]);
+        let job = if bands { Job::Band } else { Job::Single };
+        let lanes = job.lanes();
+        let threads = budget.threads().get();
+        let source = |r: RowId| (matrix.row(r), row_coefs(matrix, basis, r));
+        // The draw's states: before the batch, and after each job.
+        let mut states: Vec<Combine> = Vec::with_capacity(threads + 1);
+        let mut counts = fanout::Tally::new(block.len(), grown, (0, 0), (ZEROS, GROWN_PIVOTS));
+        while !counts.ended() {
+            if counts.stops() {
+                return Ok((counts.pivots(), true));
+            }
+            // shared-round-setup.6 design-checked -- a block of a round that fans out below BLOCK_SHARE_ENTRIES takes its batches as every fanned block does, not its first band swept with its sweep shared before its batches, which would take a block that makes a pivot of each row a batch more, where the rounds whose blocks make few pivots lost less than the rounds that fanned out gained (log 0203-1)
+            // unshared-reduce-threads.6 design-checked -- a batch holds min(T, ⌈w / l⌉) jobs, w the most combinations the block may still take, its rows less its pivots plus ZEROS less its zeros, less one, not T jobs always, nor a count predicted from the combinations the block before took (log 0189-3)
+            let w = block.len() - counts.pivots() + ZEROS - counts.zeros() - 1;
+            // unshared-reduce-threads.18 design-checked -- job 0's ticks and the bound on the row work come before the batch, and every other job's before its take, not job 0's at its take, after the batch has run its work, which would check the bound a job late (not measured)
+            for _ in 0..lanes {
+                budget.tick(Site::Row)?;
+            }
+            self.within_bound(budget, bufs)?;
+            let claim = crew.claim(w.div_ceil(lanes).saturating_sub(1));
+            let jobs = claim.helpers() + 1;
+            self.fanout.ready(jobs, job, matrix.columns(), budget)?;
+            // unshared-reduce-threads.8 design-checked -- the call's thread draws every job's coefficients before the crew runs, job by job in the one-thread order of each, keeps the draw's state after each job, and sets it after the batch to the state after the last job taken, not the draws of the jobs not taken left drawn, nor a draw of its own for each block or job (not measured)
+            states.clear();
+            states.push(combine.clone());
+            for i in 0..jobs {
+                let lane = self.fanout.lane_mut(i);
+                lane.coefs.clear();
+                // plain-reduction-time.3 design-checked -- a block row's coefficients are drawn together, one for each band row in band-row order, not combination by combination (not measured)
+                lane.coefs.extend(block.iter().map(|_| {
+                    std::array::from_fn(|j| {
                         if j < lanes {
                             f.coef(combine.coef(p))
                         } else {
                             F::Coef::default()
                         }
-                    });
-                    self.add_band(r, &k, budget)?;
-                }
-                // Kept in band order, the band rows set the pivots the
-                // same combinations reduced one after another set: the
-                // sweep reduced each by the band rows before it.
-                for row in self.reduce_band_loaded(lanes, block[0], from, budget)? {
-                    tally.reductions += 1;
-                    if row.cols.is_empty() {
-                        done += 1;
-                        tally.zeros += 1;
-                        continue;
-                    }
-                    pivots += 1;
-                    if !self.keep(row, cof, budget)? {
-                        self.give_back(bufs);
-                        return Err(Halt::Misfit(0));
-                    }
-                }
+                    })
+                }));
+                states.push(combine.clone());
             }
-            // gfp-unsolved.19 design-checked -- a block is also done once its combinations have made as many pivots as it has rows, which span it, and not after as many combinations as it has rows, where a combination of a full block that reduces to zero by chance leaves it a pivot short (log 0014-2)
-            // plain-zero-time.3 design-checked -- each block ends after ZEROS of its combinations reduce to zero, not at its first zero with two combinations of every row to reduce at the round's end (log 0077-1)
-            while !stopped && pivots < block.len() && done < ZEROS {
-                if grown && pivots > GROWN_PIVOTS {
+            let made = self.made.len();
+            let pivoted = Pivoted {
+                matrix,
+                basis,
+                pivot: &self.pivot,
+                made: &self.made,
+            };
+            // unshared-reduce-threads.12 design-checked -- a single combination's job takes the scan the reducer's counts chose for its next row, the marked scan in its lane's marks where they chose it, and the call's thread counts each single combination it takes once its units are spent, not the dense scan in every job, nor no count of the combinations fanned out (not measured)
+            let load = Load::Block {
+                rows: block,
+                job,
+                from,
+            };
+            fanout::run(
+                Some(claim),
+                &mut self.fanout,
+                jobs,
+                (load, self.marked),
+                f,
+                &pivoted,
+                &source,
+                budget,
+            )?;
+            self.fanned += (jobs - 1) as u64;
+            // unshared-reduce-threads.2 design-checked -- a combination of a batch is finished on the call's thread by the pivots the batch made before it, in the order the reduction one at a time takes them, not the jobs waiting each for the jobs before it on their own threads, a pipeline as martani-2012 §2.2's waiting queue, nor the batch's made rows inter-reduced after it (not measured)
+            // The combinations in the order the reduction one at a time takes
+            // them: job by job, and a band's in band order.
+            let mut taken = 0;
+            let mut stopped = false;
+            'take: for i in 0..jobs {
+                if !counts.takes(i) {
                     stopped = true;
                     break;
                 }
-                budget.tick(Site::Row)?;
-                self.within_bound(budget, bufs)?;
-                for &r in block {
-                    let k = f.coef(combine.coef(p));
-                    self.add(r, k, budget)?;
+                if i > 0 {
+                    for _ in 0..lanes {
+                        budget.tick(Site::Row)?;
+                    }
+                    self.within_bound(budget, bufs)?;
+                    // unshared-reduce-threads.9 design-checked -- job 0 spends on the call's budget as it runs, and a helper counts its job's units, which the call's thread spends at the job's first combination taken, a job not taken never spent, not every job's units spent after the batch, nor every job spent whether taken or not (not measured)
+                    self.fanout.lane(i).units().spend(job.site(), budget)?;
                 }
-                let row = self.reduce_loaded(block[0], from, cof, budget)?;
-                tally.reductions += 1;
-                if row.cols.is_empty() {
-                    done += 1;
-                    tally.zeros += 1;
-                    continue;
+                taken = i + 1;
+                match job {
+                    // fanned-blocks-eight-threads.7 design-checked -- the band finish finishes all of a job's results before its first is taken, those past the block's end among them, not each result at its take, as the band rows are swept together and a block ends inside a job at most once, at its last (not measured)
+                    Job::Band => self.finish_band(i, made, budget)?,
+                    Job::Single => {}
                 }
-                pivots += 1;
-                if !self.keep(row, cof, budget)? {
-                    self.give_back(bufs);
-                    return Err(Halt::Misfit(0));
+                for k in 0..self.fanout.lane(i).results().len() {
+                    let row = self.fanout.lane(i).results()[k].clone();
+                    let row = match job {
+                        Job::Band => row,
+                        // fanned-blocks-eight-threads.6 design-checked -- a band job whose results hold no entry at a column of a row made since the batch is taken as the job made it, and a single combination keeps the finish one result at a time, as it fills one band row of four, not every band job's results swept again in their band (not measured)
+                        // unshared-reduce-threads.12 design-checked -- a single combination's job takes the scan the reducer's counts chose for its next row, the marked scan in its lane's marks where they chose it, and the call's thread counts each single combination it takes once its units are spent, not the dense scan in every job, nor no count of the combinations fanned out (not measured)
+                        Job::Single => {
+                            let row = self.finish(row, made, budget)?;
+                            self.count(from, budget);
+                            row
+                        }
+                    };
+                    tally.reductions += 1;
+                    let zero = row.cols.is_empty();
+                    let ended = counts.count(zero);
+                    if zero {
+                        tally.zeros += 1;
+                    } else if !self.keep(row, cof, budget)? {
+                        self.give_back(bufs);
+                        return Err(Halt::Misfit(0));
+                    }
+                    if ended {
+                        break 'take;
+                    }
                 }
             }
+            // unshared-reduce-threads.8 design-checked -- the call's thread draws every job's coefficients before the crew runs, job by job in the one-thread order of each, keeps the draw's state after each job, and sets it after the batch to the state after the last job taken, not the draws of the jobs not taken left drawn, nor a draw of its own for each block or job (not measured)
+            mem::swap(combine, &mut states[taken]);
             if stopped {
-                start = first;
-                size = BLOCK;
-            } else if pivots == 0 {
-                // plain-zero-time.1 transferred-checked: search algorithms, exponential search -- carried into the sizes of the blocks: a block after a block that made no pivot holds twice that block's rows, not every block BLOCK rows (log 0077-1)
-                // plain-zero-time.2 design-checked -- the grown block is a block, its combinations making its pivots until ZEROS reduce to zero, not a test group of two combinations that rules it zero or hands its rows to blocks of BLOCK (log 0077-1)
-                // plain-zero-time.4 tuned-checked -- twice the rows, not four times (log 0077-1)
-                // plain-zero-time.5 design-checked -- a block holds at most the rows left, not at most 1024 rows (log 0077-1)
-                size = 2 * block.len();
-            } else {
-                // plain-zero-time.7 tuned-checked -- a block after a block that made a pivot holds BLOCK rows, not twice the rows where the block made one or two pivots (log 0077-1)
-                size = BLOCK;
+                return Ok((counts.pivots(), true));
             }
         }
-        Ok(size)
+        Ok((counts.pivots(), false))
+    }
+
+    // unshared-reduce-threads.2 design-checked -- a combination of a batch is finished on the call's thread by the pivots the batch made before it, in the order the reduction one at a time takes them, not the jobs waiting each for the jobs before it on their own threads, a pipeline as martani-2012 §2.2's waiting queue, nor the batch's made rows inter-reduced after it (not measured)
+    // unshared-reduce-threads.3 design-checked -- the finish takes a combination as it is where none of its columns holds a pivot the batch made, and otherwise loads it into the dense row with its columns marked and cancels its marked columns in increasing order, not the combination loaded and swept by the dense scan from its first column to the width, nor every combination loaded and marked; it finishes the single combinations and the signature rounds' rows, a band job's results being finished together by fanned-blocks-eight-threads.4 (not measured)
+    /// The result `row` of a batch's job, a single combination of a block
+    /// (`fan_block`) or a row of a signature round's run (`sig_take`), swept
+    /// by the pivots set before the
+    /// batch, `made` the made rows then, finished by the pivots the batch
+    /// has made since: as it is where the batch has made none; as it is, its
+    /// columns' read spent at `Site::Scan`, where none of its columns holds
+    /// one; else
+    /// loaded into the dense row with its columns marked and reduced by the
+    /// marked scan from its first column (`sweep_row_from`), which cancels
+    /// its entries at those pivots' columns in increasing order, each
+    /// subtraction spent as subtracted, and the scan spent at `Site::Scan`,
+    /// the result copied at its length (`end`). A swept result holds
+    /// no entry at a column with a pivot set before the batch, and neither
+    /// does a pivot the batch made, so the finished row is the reduction of
+    /// the combination or row by every pivot before it, which is unique. No
+    /// cofactor tracking hears of it. A stop where the budget's check stops
+    /// the call, the dense row and the marks then not zero.
+    fn finish(
+        &mut self,
+        row: Reduced<F>,
+        made: usize,
+        budget: &mut Budget,
+    ) -> Result<Reduced<F>, Stop> {
+        if row.cols.is_empty() || self.made.len() == made {
+            return Ok(row);
+        }
+        let pivot = &self.pivot;
+        let new = row.cols.iter().any(|c| pivot[c.index()].made_since(made));
+        budget.spend(row.cols.len(), Site::Scan)?;
+        if !new {
+            return Ok(row);
+        }
+        let f = self.field;
+        // SAFETY: a made row's columns lie below the matrix's width, the
+        // dense row's length, a coefficient each.
+        unsafe { f.load(&mut self.dense, &row.cols[..], &row.coefs) };
+        self.make_marks();
+        mark(&mut self.marks, &row.cols[..]);
+        let mut out = self.begin(row.row);
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        sweep_row_from::<true, F, _, Budget>(
+            f,
+            &pivots,
+            (&mut self.dense, &mut self.marks),
+            row.cols[0],
+            &mut out,
+            &mut |_, _, _| Ok(()),
+            budget,
+        )?;
+        self.end(out)
+    }
+
+    /// Finishes the results of the band job in lane `lane` of a block's
+    /// batch (`fan_block`), swept by the pivots set before the batch, `made`
+    /// the made rows then, by the pivots the batch has made since, together
+    /// in the lane's band (`fanout::Lane::finish`), the marks made where
+    /// they are empty (`make_marks`): nothing where the batch has made none.
+    /// Each result is then the reduction of its combination by every pivot
+    /// set now and by the results before it. A stop where the budget's check
+    /// stops the call, the lane's band and the marks then not zero.
+    fn finish_band(&mut self, lane: usize, made: usize, budget: &mut Budget) -> Result<(), Stop> {
+        if self.made.len() == made {
+            return Ok(());
+        }
+        self.make_marks();
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let lane = self.fanout.lane_mut(lane);
+        lane.finish(self.field, &pivots, made, &mut self.marks, budget)
+    }
+
+    /// The results of the unit of `order` from position `at` to `end`, a
+    /// band of reductants or a row the signature round reduces, where the
+    /// round's runs reduce in batches over `crew` (`sig_batch_round`). Where
+    /// the last batch holds no job left to take, the call's thread first
+    /// cuts the next batch from `at` (`sig_cut`). The unit is the batch's
+    /// next job: its results as the job made them, by the pivots set before
+    /// the batch, with the rows the reduction had made then, the caller
+    /// finishing each in order before it keeps it (`finish`). A helper's
+    /// units are spent at the take, and a single row taken is counted
+    /// (`count`). Where the cut holds fewer jobs than a batch takes
+    /// (`sig_least`), the unit is reduced on the spot as one thread reduces
+    /// it (`reduce_band`, `reduce`), its sweeps shared where the round shares,
+    /// with None. A stop where the budget's check stops the call.
+    fn sig_take<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        crew: &Crew,
+        order: SigOrder<'_>,
+        (at, end): (usize, usize),
+        cof: &mut C,
+        budget: &mut Budget,
+    ) -> Result<(Vec<Reduced<F>>, Option<usize>), Stop> {
+        debug_assert!(
+            at < end && end <= order.rows.len(),
+            "a unit from {at} to {end} of the order's {len} rows",
+            len = order.rows.len()
+        );
+        let held = self.sig_cut.take_if(|cut| cut.next < cut.jobs.len());
+        let mut cut = if let Some(cut) = held {
+            cut
+        } else {
+            let last = self.sig_cut.take();
+            self.sig_cut(crew, order, at, last, budget)?
+        };
+        let job = cut.next;
+        debug_assert_eq!(
+            cut.jobs.get(job),
+            Some(&(at, end)),
+            "the round's next unit is the cut's next job"
+        );
+        cut.next += 1;
+        let (jobs, made) = (cut.jobs.len(), cut.made);
+        self.sig_cut = Some(cut);
+        if jobs < self.sig_least() {
+            // unshared-rounds-eight-threads.13 design-checked -- a cut of one job batches nothing, its band or row reduced on the spot as one thread reduces it, not a crew run of one job, the reduction of one thread with a hand-off more (not measured)
+            let unit = if end - at >= 2 {
+                self.reduce_band(&order.rows[at..end], budget)?
+            } else {
+                let r = order.rows[at];
+                vec![self.reduce(r, self.matrix.lead(r), cof, budget)?]
+            };
+            return Ok((unit, None));
+        }
+        let kind = Job::of_rows(end - at);
+        if job > 0 {
+            // unshared-rounds-eight-threads.6 design-checked -- job 0's ticks come before the batch and every other job's before its take, a tick a row, job 0 spends on the call's budget as it runs, and a helper counts its units, spent at the take of its job's first row, a job not taken never spent, not every job's units spent after the batch, nor each helper on a budget of its own (not measured)
+            self.fanout.lane(job).units().spend(kind.site(), budget)?;
+        }
+        match kind {
+            // unshared-reduce-threads.12 design-checked -- a single combination's job takes the scan the reducer's counts chose for its next row, the marked scan in its lane's marks where they chose it, and the call's thread counts each single combination it takes once its units are spent, not the dense scan in every job, nor no count of the combinations fanned out (not measured)
+            Job::Single => {
+                let r = order.rows[at];
+                self.written += self.matrix.row(r).len() as u64;
+                self.count(self.matrix.lead(r), budget);
+            }
+            Job::Band => {}
+        }
+        Ok((self.fanout.lane(job).results().to_vec(), Some(made)))
+    }
+
+    // unshared-rounds-eight-threads.3 design-checked -- a job is a unit of the round's order, a band of up to BAND consecutive reductants where the round takes bands and a single row where it does not, and a batch at most T jobs, not one reductant a job in every round, T rows a batch, nor several rows a job taken from a cursor the jobs share (log 0195-1)
+    // unshared-rounds-eight-threads.15 design-checked -- a batch mixes bands and single rows, each lane readied for the kinds of the jobs it may run, the bands up to the last band's lane and the dense rows up to the last single row's, not a batch cut where its jobs' kind changes, nor every lane of the batch readied for both kinds (not measured)
+    /// Cuts the next batch of a signature round's run in sparse rows from
+    /// position `at` of `order` into the vectors of `last`, the last batch
+    /// where there is one: the run's units from the one at `at`, each a job,
+    /// at most T, the call's thread and the helpers a claim of `crew`'s
+    /// holds, of at most the units after the first of the call's threads
+    /// (`run_units`, crew-tasks-at-once.7), and the rows the reduction has
+    /// made. Where the batch holds as many jobs as a batch takes or more
+    /// (`sig_least`), the call's thread and the claim reduce them
+    /// by the pivots set now (`fanout::run`,
+    /// `Load::Own`), job i in lane i, job 0 on the call's thread, the lanes
+    /// readied for bands up to the last band's and for single rows up to the
+    /// last single row's (`Lanes::ready`). The cut, none of its jobs taken. A
+    /// stop where the budget's check stops the call.
+    fn sig_cut(
+        &mut self,
+        crew: &Crew,
+        order: SigOrder<'_>,
+        at: usize,
+        last: Option<SigCut>,
+        budget: &mut Budget,
+    ) -> Result<SigCut, Stop> {
+        debug_assert!(
+            at < order.rows.len(),
+            "a cut from {at} past the order's {len} rows",
+            len = order.rows.len()
+        );
+        let threads = budget.threads().get();
+        let mut cut = last.unwrap_or_else(SigCut::new);
+        cut.jobs.clear();
+        cut.next = 0;
+        cut.made = self.made.len();
+        cut.jobs
+            .extend(self.run_units(order, at).flatten().take(threads));
+        debug_assert!(
+            cut.jobs.first().is_some_and(|&(start, _)| start == at),
+            "a cut from a row the round reduces"
+        );
+        let claim = crew.claim(cut.jobs.len().saturating_sub(1));
+        cut.jobs.truncate(claim.helpers() + 1);
+        let jobs = cut.jobs.len();
+        if jobs < self.sig_least() {
+            return Ok(cut);
+        }
+        let (f, matrix, basis) = (self.field, self.matrix, self.basis);
+        let (mut bands, mut singles) = (0, 0);
+        for (i, &(start, end)) in cut.jobs.iter().enumerate() {
+            match Job::of_rows(end - start) {
+                Job::Band => bands = i + 1,
+                Job::Single => singles = i + 1,
+            }
+        }
+        self.fanout
+            .ready(bands, Job::Band, matrix.columns(), budget)?;
+        self.fanout
+            .ready(singles, Job::Single, matrix.columns(), budget)?;
+        for (i, &(start, end)) in cut.jobs.iter().enumerate() {
+            self.fanout.lane_mut(i).own(&order.rows[start..end]);
+        }
+        let pivoted = Pivoted {
+            matrix,
+            basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let source = |r: RowId| (matrix.row(r), row_coefs(matrix, basis, r));
+        // unshared-reduce-threads.12 design-checked -- a single combination's job takes the scan the reducer's counts chose for its next row, the marked scan in its lane's marks where they chose it, and the call's thread counts each single combination it takes once its units are spent, not the dense scan in every job, nor no count of the combinations fanned out (not measured)
+        fanout::run(
+            Some(claim),
+            &mut self.fanout,
+            jobs,
+            (Load::Own, self.marked),
+            f,
+            &pivoted,
+            &source,
+            budget,
+        )?;
+        self.fanned += (jobs - 1) as u64;
+        Ok(cut)
     }
 
     /// Reduces `rows`, rows to reduce by decreasing leading column, each on
@@ -2870,8 +4317,11 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// row after it is tested by its residue (`Sketch::residue`): a row of
     /// residue 0 is ruled zero, a tick and its entries spent, and every other
     /// row is reduced and makes a pivot, its residue kept in the echelon. Once
-    /// the echelon holds its cap the sketch is drawn again. The rows a test or
-    /// a sketch rules zero join the tally's zero rows. The draws, where
+    /// the echelon holds its cap the sketch is drawn again. Where the round
+    /// batches (`batch_round`), each row takes its batch's result or is
+    /// reduced on the spot (`reduce_batched`), the same row either way. The
+    /// rows a test or a sketch rules zero join the tally's zero rows. The
+    /// draws, where
     /// `zeros` is `Zeros::Sketches`. `Halt::Misfit(0)` where a row to keep
     /// has no inverse at its leading entry, `Halt::Outworked` where the row
     /// work, done or projected over the round, lies past its bound before a
@@ -2897,6 +4347,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         let (mut streak, mut failed) = (0, false);
         // gf2-forced-zeros-time.6 design-checked -- a sketch is drawn once STREAK rows have reduced to zero one after another and again once its echelon is full, not where the rows left times the zero rows' recent or mean row work exceed the draw's entries (log 0134-1, 0134-2)
         let mut sketch: Option<Sketch> = None;
+        let batches = self.batches.clone();
         let mut next = 0;
         while next < rows.len() {
             let r = rows[next];
@@ -2920,8 +4371,18 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             // gf2-forced-zeros-time.8 design-checked -- the rows a sketch rules zero count as no row begun, so that the projection of the row work over the round reads the rows reduced, not the rows ruled counted as begun at no row work, nor charged the mean zero row's work (log 0134-1, 0134-2)
             self.reached += 1;
             self.within_bound(budget, bufs)?;
-            let lead = self.matrix.lead(r);
-            let row = self.reduce(r, lead, cof, budget)?;
+            let row = if let Some(crew) = &batches {
+                self.reduce_batched(
+                    crew,
+                    CutFrom::Plain(rows, sketch.as_ref()),
+                    next - 1,
+                    cof,
+                    budget,
+                )?
+            } else {
+                let lead = self.matrix.lead(r);
+                self.reduce(r, lead, cof, budget)?
+            };
             tally.reductions += 1;
             if !row.cols.is_empty() {
                 streak = 0;
@@ -2981,6 +4442,136 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         Ok(sketches.map(|_| sketch.as_ref().map_or(0, Sketch::draws)))
     }
 
+    /// Reduces the row at position `at` of `from`, a plain round's rows to
+    /// reduce or a signature round's order, of a round in packed rows that
+    /// batches over `crew` (`batch_round`, `sig_batch_round`), from its
+    /// leading column: where the last batch does not hold the position, the
+    /// call's thread first cuts the next batch from it (`cut`). The row then
+    /// takes its batch result where the batch handed it to the crew
+    /// (`finish_packed`), and is reduced on the spot where it did not
+    /// (`reduce`). A stop where the budget's check stops the call.
+    fn reduce_batched<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        crew: &Crew,
+        from: CutFrom<'_>,
+        at: usize,
+        cof: &mut C,
+        budget: &mut Budget,
+    ) -> Result<Reduced<F>, Stop> {
+        let r = from.row(at);
+        if let Some(i) = self.handed(crew, from, at, budget)? {
+            self.finish_packed(r, i, budget)
+        } else {
+            let lead = self.matrix.lead(r);
+            self.reduce(r, lead, cof, budget)
+        }
+    }
+
+    /// The index among the last batch's rows handed to the crew of the row
+    /// at position `at` of `from`, None where the batch holds the position
+    /// and did not hand its row: the round's sketch at the cut ruled the row
+    /// zero, or the signature round passes it. Where the last batch does not
+    /// hold the position, the call's thread first cuts the next batch from
+    /// it (`cut`). A stop where the budget's check stops the call.
+    fn handed(
+        &mut self,
+        crew: &Crew,
+        from: CutFrom<'_>,
+        at: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<usize>, Stop> {
+        if let Some(cut) = &self.cut
+            && let Some(&slot) = at.checked_sub(cut.from).and_then(|k| cut.slots.get(k))
+        {
+            return Ok(slot);
+        }
+        self.cut(crew, from, at, budget)?;
+        // A cut hands the row it is cut from first.
+        Ok(Some(0))
+    }
+
+    // gf2-packed-reduce-threads.8 design-checked -- the sketch rules a row at its turn on the call's thread, as one thread rules it, and at the cut the rows the sketch as it stands rules zero are not handed to the crew, such a row whose residue at its turn is not 0 then reduced on the call's thread, not the residues at the cut deciding the rows (not measured)
+    // gf2-packed-reduce-threads.18 design-checked -- a batch is the next PACKED_BATCH = 64 rows of the order, not batches of 32 or 128 rows (log 0193-3)
+    /// Cuts the next batch of a round in packed rows from position `at` of
+    /// `from`, and has `crew` reduce its rows by the pivots set now
+    /// (`packed::Rows::batch`). Of a plain round's rows to reduce the batch
+    /// takes the next `packed::batch_rows()` positions: the row at `at`, and
+    /// each row after it that the round's sketch as it stands does not rule
+    /// zero, each such test spending the row's entries at `Site::Row` as a
+    /// test at the row's turn spends them. Of a signature round's order it
+    /// takes the run's rows from `at` that the round reduces, up to
+    /// `packed::batch_rows()`, passing the rows the round passes and ending
+    /// before the first row that sets its pivot (`run_units`). At the
+    /// round's first cut the round's packed rows are made and every early
+    /// pivot's reduced row is computed, by the flow over the crew
+    /// (`packed::Rows::reach_flow`). A stop where the budget's check stops
+    /// the call.
+    fn cut(
+        &mut self,
+        crew: &Crew,
+        from: CutFrom<'_>,
+        at: usize,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        let matrix = self.matrix;
+        let first = self.cut.is_none();
+        let mut cut = self.cut.take().unwrap_or_else(Cut::new);
+        cut.from = at;
+        cut.slots.clear();
+        cut.handed.clear();
+        match from {
+            CutFrom::Plain(rows, sketch) => {
+                let end = rows.len().min(at + packed::batch_rows());
+                for (k, &r) in rows[at..end].iter().enumerate() {
+                    // gf2-packed-reduce-threads.22 design-checked -- at a cut each row after the first that the round's sketch tests spends its entries at Site::Row, as a row's test at its turn spends them, and the row the batch is cut from, which passed its test, is not tested again, not the cut's tests unspent (not measured)
+                    let ruled = match sketch {
+                        // The row the batch is cut from passed its test.
+                        Some(sk) if k > 0 => {
+                            let cols = matrix.row(r);
+                            budget.spend(cols.len(), Site::Row)?;
+                            sk.residue(cols) == 0
+                        }
+                        Some(_) | None => false,
+                    };
+                    if ruled {
+                        cut.slots.push(None);
+                    } else {
+                        cut.slots.push(Some(cut.handed.len()));
+                        cut.handed.push(r);
+                    }
+                }
+            }
+            // unshared-rounds-eight-threads.16 design-checked -- in packed rows a cut of one row is handed to the batch as every cut is, reduced in lane 0 on the call's thread and finished at its turn, not reduced on the spot as a sparse cut of one job is (not measured)
+            CutFrom::Order(order) => {
+                debug_assert!(!order.bands, "a round in packed rows takes no bands");
+                for unit in self.run_units(order, at) {
+                    let Some((k, _)) = unit else {
+                        cut.slots.push(None);
+                        continue;
+                    };
+                    cut.slots.push(Some(cut.handed.len()));
+                    cut.handed.push(order.rows[k]);
+                    if cut.handed.len() >= packed::batch_rows() {
+                        break;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(
+            cut.slots.first(),
+            Some(&Some(0)),
+            "a cut hands the row it is cut from first"
+        );
+        let source = |q: RowId| matrix.row(q);
+        let packed = self.packed_rows()?;
+        if first {
+            packed.reach_flow(Some(crew), &source, budget)?;
+        }
+        packed.batch(crew, &cut.handed, &source, budget)?;
+        self.cut = Some(cut);
+        Ok(())
+    }
+
     // gf2-forced-zeros-time.2 practice-checked: back substitution -- a sketch's words are drawn by one pass from the matrix's last column to its first, a random word at a column without a pivot and the exclusive or of the words of the pivot row's tail at a column with one, not from the packed rows' reduced rows over the K columns, which a round in sparse rows lacks (log 0134-1, 0134-2)
     /// Draws `sketch` over the pivots as set now (`Sketch::draw`): a
     /// matrix row's tail or a made row's at each column that has a pivot, the
@@ -3020,13 +4611,23 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         let f = self.field;
         // q-learn-time.4 cited-checked: dekleine-2001 §3 -- on each division with a nonzero remainder the list of leading coefficients is checked, and a c_i = 0 means the leading term of r is lost under p_i, with very high probability a bad prime; graebe-1993 §4, independently -- a leading coefficient detected as nonzero that is zero mod p_i shows p_i unlucky
         // q-learn-time.5 design-checked -- a disagreement of the lanes halts the run with Halt::Misfit(0), and the call returns Error::Misfit { step: 0 }, not the lane at 0 switched out and the run continued at the other prime, nor a halt of a variant of its own (not measured)
-        let Some(s) = f.inv(row.coefs[0]) else {
+        let Some(s) = monic(f, &mut row.coefs) else {
             return Ok(false);
         };
-        for c in &mut row.coefs {
-            *c = f.mul(*c, s);
-        }
         cof.scale(s);
+        self.keep_monic(row, cof, budget)?;
+        Ok(true)
+    }
+
+    /// Keeps a nonzero reduced row that is monic, its cofactors scaled with
+    /// it: the pivot of its leading column, and kept as `keep` keeps it. A
+    /// stop where the budget's check stops the call.
+    fn keep_monic<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        mut row: Reduced<F>,
+        cof: &mut C,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
         cof.keep(budget)?;
         row.kept = KeepId::at(self.kept);
         self.kept += 1;
@@ -3034,8 +4635,12 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         if let Some(packed) = self.packed.as_mut() {
             packed.keep(&row.cols);
         }
+        // reduce-threads.5 design-checked -- each pivot row's offsets at the cuts are found once, the matrix's rows' when the round's reducer starts to share, over the crew by chunks of rows, and a made row's at its keep, not a binary search of the row's columns at each application (not measured)
+        if let Some(share) = self.share.as_mut() {
+            share.keep(&row.cols);
+        }
         self.made.push(row);
-        Ok(true)
+        Ok(())
     }
 
     /// Band row k's result, made from row `r` of the matrix: its vectors
@@ -3075,6 +4680,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         // buffers held is trusted to be zero.
         if self.band.is_empty() {
             let columns = self.matrix.columns();
+            blocks::room_for(&self.band, columns)?;
             self.band.resize(columns, [F::Acc::default(); BAND]);
             // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
             budget.spend(BAND * columns, Site::Setup)?;
@@ -3118,30 +4724,20 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         Ok(self.end_bands(out))
     }
 
-    // plain-reduction-time.2 cited-checked: martani-2012 §3.5.1.1 -- one axpy adds a row to the two dense arrays temp1 and temp2 at once, by the scalars a1 and a2, each of the row's positions and values fetched once from memory and used twice
     /// Band row j gains `k[j]` times row r, for every j < BAND, in one pass
-    /// over the row. A coefficient 0 leaves its band row as it is. The band
-    /// is first widened where it is empty (`widen_band`). `F::BANDS` holds.
-    /// The pass spends `BAND` times the row's length, counted as added, and
-    /// a stop where the budget's check stops the call.
+    /// over the row (`load_band`). The band is first widened where it is
+    /// empty (`widen_band`). `F::BANDS` holds. The pass spends `BAND` times
+    /// the row's length, counted as added, and a stop where the budget's
+    /// check stops the call.
     pub(crate) fn add_band(
         &mut self,
         r: RowId,
         k: &[F::Coef; BAND],
         budget: &mut Budget,
     ) -> Result<(), Stop> {
-        debug_assert!(F::BANDS, "a field with bands");
-        let (f, matrix) = (self.field, self.matrix);
         self.widen_band(budget)?;
-        let (cols, coefs) = (matrix.row(r), self.coefs(r));
-        let neg = k.map(|c| f.neg(c));
-        // SAFETY: as in `reduce`: the band holds an element per column of
-        // the matrix (`widen_band`).
-        by_width!(cols, |c| unsafe {
-            f.sub_mul_band(&mut self.band, c, coefs, &neg);
-        });
-        // plain-reduction-time.6 design-checked -- each row added to a band spends its length once per band row, BAND times, right after its pass, not its length once per pass (not measured)
-        budget.spend_added(BAND * cols.len(), Site::Row)
+        let row = (self.matrix.row(r), self.coefs(r));
+        load_band(self.field, &mut self.band, row, k, budget)
     }
 
     /// Reduces band rows 0 to n − 1 as loaded, 2 ≤ n ≤ BAND, combinations
@@ -3150,7 +4746,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// hold no entry of the band. Each row's result in band order, as made
     /// from row `r`. A stop where the budget's check stops the call, the
     /// band then not zero.
-    fn reduce_band_loaded(
+    pub(crate) fn reduce_band_loaded(
         &mut self,
         n: usize,
         r: RowId,
@@ -3172,51 +4768,50 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             .collect()
     }
 
-    /// Reduces the rows `rows`, 2 to BAND of them, in one sweep, each by the
-    /// pivots in every column after its leading one: each row's leading
-    /// entry begins its result, and its tail is loaded into the band, before
-    /// the sweep (`sweep_band` with `LED`). Each row's leading column holds
-    /// a pivot, and the sweep starts after the least of them. `F::BANDS`
-    /// holds, and no cofactors are tracked. Each row's result in the rows'
-    /// order, not copied: built in the band rows' work vectors, which
-    /// `end_band` copies out. The sweep is spent at `site`. A stop where the
-    /// budget's check stops the call, the band then not zero.
+    /// Reduces the rows `rows`, 2 to BAND of them, each by its pivot a made
+    /// row or a given row of the matrix, in one sweep, each by the pivots in
+    /// every column after its leading one: each row's leading entry begins
+    /// its result, and its tail is loaded into the band, before the sweep
+    /// (`load_led`, `sweep_band` with `LED`). Each row's leading column
+    /// holds a pivot, and the sweep starts after the least of them.
+    /// `F::BANDS` holds, and no cofactors are tracked. Each row's result in
+    /// the rows' order, not copied: built in the band rows' work vectors,
+    /// which `end_band` copies out. The sweep is spent at `site`. A stop
+    /// where the budget's check stops the call, the band then not zero.
     fn sweep_led(
         &mut self,
-        rows: &[Led],
+        rows: &[Pivot],
         budget: &mut Budget,
         site: Site,
     ) -> Result<Vec<Reduced<F>>, Stop> {
         let n = rows.len();
         debug_assert!((2..=BAND).contains(&n), "a band of {n} rows");
+        debug_assert!(
+            rows.iter().all(|p| !p.is_none()),
+            "a band's rows each a pivot"
+        );
         let f = self.field;
         self.widen_band(budget)?;
-        let mut out: Vec<Reduced<F>> = Vec::with_capacity(n);
+        let mut out: Vec<Reduced<F>> = (0..n).map(|k| self.begin_band(k, RowId::NONE)).collect();
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
         let mut from = MonoId::NONE;
-        for (k, &led) in rows.iter().enumerate() {
-            let (source, cols, coefs) = match led {
-                Led::Made(j) => {
-                    let row = &self.made[j.index()];
-                    (row.row, Row::Wide(&row.cols), row.coefs.as_slice())
-                }
-                Led::Given(r) => (r, self.matrix.row(r), self.coefs(r)),
+        for ((k, &p), row) in rows.iter().enumerate().zip(&mut out) {
+            row.row = match p {
+                Pivot::New(j) => self.made[j.index()].row,
+                Pivot::Row(r) => r,
+                Pivot::None => RowId::NONE,
             };
+            let read = pivots.row(p);
             debug_assert!(
-                !self.pivot[cols.lead().index()].is_none(),
-                "a band row's leading column has a pivot"
+                pivots.at(read.0.lead().index()) == p,
+                "row {p:?} the pivot of its leading column"
             );
-            // back-substitution-time.4 design-checked -- each band row's lead goes to its result and its tail into the band before the sweep, which starts after the band's least leading column, not each row loaded whole and its lead taken by the sweep as a column without a pivot
-            // SAFETY: as in `cancel`, for a made row or a matrix row, and
-            // k < n ≤ BAND.
-            by_width!(cols.tail(), |tail| unsafe {
-                f.load_band(&mut self.band, k, tail, &coefs[1..]);
-            });
-            let (lead, lc) = (cols.lead(), coefs[0]);
-            from = from.min(MonoId::at(lead.index() + 1));
-            let mut row = self.begin_band(k, source);
-            row.cols.push(lead);
-            row.coefs.push(lc);
-            out.push(row);
+            from = from.min(load_led(f, (&mut self.band, k), read, row));
         }
         self.sweep_band::<true>(n, from, out, budget, site)
     }
@@ -3224,24 +4819,19 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// Reduces band rows 0 to n − 1 in one sweep over the columns from
     /// `from` on, each in turn as `cancel` reduces the dense row: by the
     /// pivots set before the band and by the band rows before it, made
-    /// monic. Where `LED` holds, every band row's leading entry is in its
-    /// result already, and each is reduced by the pivots alone: no column
-    /// becomes a band row's lead, and every entry at a column without a
-    /// pivot joins its row's result. The band rows from n on hold zeros.
-    /// `F::BANDS` holds, and no cofactors are tracked. Each pivot row
-    /// subtracted spends its length once per band row it is subtracted
-    /// from, right after it, counted as subtracted, and the sweep `BAND`
-    /// units a column it passed once it ends, each at `site`. `out` holds
-    /// the n rows' results as `begin_band` made them, and where `LED` holds
-    /// with their leading entries. Each row's result in band order, not
-    /// monic, empty where the row reduced to zero, in the band rows' work
+    /// monic (`sweep_band_from`, with `LED` as it states). The band rows
+    /// from n on hold zeros. `F::BANDS` holds, and no cofactors are tracked.
+    /// Each pivot row subtracted spends its length once per band row it is
+    /// subtracted from, right after it, counted as subtracted, and the sweep
+    /// `BAND` units a column it passed once it ends, each at `site`. `out`
+    /// holds the n rows' results as `begin_band` made them, and where `LED`
+    /// holds with their leading entries. Each row's result in band order,
+    /// not monic, empty where the row reduced to zero, in the band rows' work
     /// vectors, not copied. The band is zero after, where every entry lay
-    /// from `from` on. A stop where the budget's check stops the call, the
-    /// band then not zero.
-    #[allow(
-        clippy::many_single_char_names,
-        reason = "n, k, i, a, v are the notation of the comments' formulas, after faugere-2010 §4.4"
-    )]
+    /// from `from` on. Where `LED` does not hold and the reducer shares the
+    /// sweep (`sharing`), the sweep is shared over the call's threads
+    /// (`Share::sweep_band`). A stop where the budget's check stops the
+    /// call, the band then not zero.
     fn sweep_band<const LED: bool>(
         &mut self,
         n: usize,
@@ -3257,109 +4847,31 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             "a sweep from {from} past the band's {len} columns",
             len = self.band.len()
         );
-        let (field, matrix) = (self.field, self.matrix);
-        let zero = F::Coef::default();
-        // Whether band row k has taken its leading column, and the inverse
-        // of its entry there.
-        // back-substitution-time.4 design-checked -- each band row's lead goes to its result and its tail into the band before the sweep, which starts after the band's least leading column, not each row loaded whole and its lead taken by the sweep as a column without a pivot
-        // A made row's leading column is its own pivot, which a whole row
-        // would meet in the sweep.
-        let mut led = [LED; BAND];
-        let mut inv = [zero; BAND];
-        // row-traffic-time.4 cited-checked: faugere-2010 §4.4 -- the row operations done on the blocks are kept in a matrix P, and each later block is updated by a left product by P before it is reduced
-        // Band row k as the one-row reduction holds it is its accumulator
-        // less Σ_{i<k} rel[k][i] times band row i as it holds it: rel[k][i]
-        // is band row k's multiplier of band row i as it holds it, the
-        // multiples of band row i made monic it subtracted times the inverse
-        // of band row i's entry at the column it took as its lead.
-        let mut rel = [[zero; BAND]; BAND];
-        let mut has_rel = [false; BAND];
-        // row-scan-time.7 design-checked -- the back-substitution and the band sweeps keep their dense scans, not the marked scan (log 0072-1)
-        for column in from.index()..self.band.len() {
-            // The accumulator values, zero past n.
-            let mut a = [zero; BAND];
-            let mut nonzero = 0;
-            for (a, entry) in a.iter_mut().zip(&mut self.band[column]) {
-                *a = field.take(entry);
-                nonzero += usize::from(*a != zero);
+        let field = self.field;
+        let pivots = Pivoted {
+            matrix: self.matrix,
+            basis: self.basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        let shared = match self.share.as_deref_mut() {
+            Some(share) if !LED => {
+                let sweep = (&mut self.band[..], n, from);
+                share_band(share, field, &pivots, sweep, &mut out, (&mut *budget, site))?
             }
-            if nonzero == 0 {
-                continue;
-            }
-            // Every pivot is monic, so subtracting a[k] times its tail from
-            // each accumulator clears the column for every band row.
-            let pivot: Option<(Row<'_>, &[F::Coef])> = match self.pivot[column] {
-                Pivot::None => None,
-                Pivot::Row(row) => Some((matrix.row(row), self.coefs(row))),
-                Pivot::New(made_index) => {
-                    let made_row = &self.made[made_index.index()];
-                    Some((Row::Wide(&made_row.cols), &made_row.coefs))
-                }
-            };
-            if let Some((pc, pv)) = pivot {
-                if nonzero == 1
-                    && let Some(k) = a.iter().position(|&v| v != zero)
-                {
-                    // row-traffic-time.5 cited-checked: boyer-2016 §4.2 -- where only one of a multiline's rows has an entry, a specialized AXPY reduces one row, and lightweight tests before the loop run it only on nonzero multipliers
-                    // SAFETY: as in `cancel`, a pivot row's columns lie
-                    // below the matrix's width, the band's length, and
-                    // k < n ≤ BAND.
-                    by_width!(pc.tail(), |tail| unsafe {
-                        field.sub_mul_band_row(&mut self.band, k, tail, &pv[1..], a[k]);
-                    });
-                    // row-traffic-time.12 design-checked -- each pivot row a band subtracts spends its length once per band row it is subtracted from, right after the subtraction, not once per band nor no spend in the sweep (log 0044-1)
-                    budget.spend_subtracted(pc.len(), site)?;
-                } else {
-                    // SAFETY: as above.
-                    by_width!(pc.tail(), |tail| unsafe {
-                        field.sub_mul_band(&mut self.band, tail, &pv[1..], &a);
-                    });
-                    // row-traffic-time.12 design-checked -- each pivot row a band subtracts spends its length once per band row it is subtracted from, right after the subtraction, not once per band nor no spend in the sweep (log 0044-1)
-                    budget.spend_subtracted(pc.len() * nonzero, site)?;
-                }
-                continue;
-            }
-            // No pivot: each band row's value is its accumulator value less
-            // its relations' multiples of the values of the rows before it.
-            let mut values = [zero; BAND];
-            // The band row that took this column as its leading column.
-            let mut claimed: Option<usize> = None;
-            for k in 0..n {
-                let mut v = a[k];
-                if has_rel[k] {
-                    for i in 0..k {
-                        if rel[k][i] != zero && values[i] != zero {
-                            v = field.sub(v, field.mul(rel[k][i], values[i]));
-                        }
-                    }
-                }
-                if v == zero {
-                    continue;
-                }
-                // The one-row reduction subtracts v times band row i made
-                // monic, and the value here becomes zero.
-                if let Some(i) = claimed {
-                    rel[k][i] = field.add(rel[k][i], field.mul(v, inv[i]));
-                    has_rel[k] = true;
-                    continue;
-                }
-                values[k] = v;
-                if !led[k] {
-                    led[k] = true;
-                    #[allow(
-                        clippy::expect_used,
-                        reason = "v is nonzero, and bands run only over fields of one lane, Gf31 and Gf2"
-                    )]
-                    let inverse = field.inv(v).expect("a value is nonzero");
-                    inv[k] = inverse;
-                    claimed = Some(k);
-                }
-                out[k].cols.push(MonoId::at(column));
-                out[k].coefs.push(v);
-            }
+            Some(_) | None => false,
+        };
+        if shared {
+            budget.spend(band_swept(self.band.len(), from), site)?;
+        } else {
+            sweep_band_from::<LED, false, F, _, _>(
+                field,
+                &pivots,
+                (&mut self.band[..], &mut [], n, from),
+                &mut out,
+                (budget, site),
+            )?;
         }
-        // call-stop-latency.51 design-checked -- a band's sweep spends BAND units a column it passes, once it ends, as the band holds BAND entries a column, not a unit a column as a row's scan spends (call-stop-latency.16) (not measured)
-        budget.spend(BAND * (self.band.len() - from.index()), site)?;
         Ok(out)
     }
 
@@ -3383,7 +4895,11 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// reduced on its own. The reduced row echelon form is unique, so each
     /// row comes out as the reduction of one row at a time makes it. Each
     /// group ticks the budget at `Site::BackBands`, and a band's sweep is
-    /// spent there.
+    /// spent there. Where the round's back-substitution runs over the call's
+    /// crew (`back_round`) and the rows with such an entry number `BACK_ROWS`
+    /// or more (`back_spreads`), the groups of two rows or more run in
+    /// batches over the crew instead, a band job each, each batch's rows swept
+    /// by the made rows as they stand (`back_batches`).
     ///
     /// The made rows are sorted by `made_by_lead`, and each row's test for
     /// the leading column of another made row spends the entries it reads
@@ -3410,6 +4926,9 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             if self.needs(k, budget)? {
                 need.push(k);
             }
+        }
+        if let Some(crew) = self.backs.clone().filter(|_| back_spreads(need.len())) {
+            return self.back_batches(&crew, &need, cof, budget);
         }
         // back-substitution-time.2 design-checked -- a band takes BAND consecutive made rows of those that need back-substitution, by decreasing leading column, not bands of rows chosen so that none holds another band row's leading column
         // Which rows meet another's lead shows only as the sweep runs, as a
@@ -3448,11 +4967,14 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
     /// The back-substitution of a round that reduces in packed rows: the
     /// made rows' reduced row echelon form, computed in the packed rows the
     /// round keeps of them (`packed::Rows::back_substitute`), the rows by
-    /// decreasing leading column (`made_by_lead`). A made row whose result
-    /// differs takes it in place of its row, each coefficient 1, and is
-    /// kept again, by decreasing leading column, as `back_substitute_row`
-    /// keeps it; every other made row stays as it is. No cofactors are
-    /// tracked. A stop where the budget's check stops the call.
+    /// decreasing leading column (`made_by_lead`); split over the call's
+    /// crew where the round takes it (`back_round`,
+    /// `packed::Rows::back_substitute_split`), the parts the helpers ran
+    /// counted in `back_fanned`. A made row whose result differs takes it
+    /// in place of its row, each coefficient 1, and is kept again, by
+    /// decreasing leading column, as `back_substitute_row` keeps it; every
+    /// other made row stays as it is. No cofactors are tracked. A stop
+    /// where the budget's check stops the call.
     fn back_substitute_packed(&mut self, budget: &mut Budget) -> Result<(), Stop> {
         let by_lead = self.made_by_lead(budget)?;
         let leads: Vec<MonoId> = by_lead
@@ -3466,20 +4988,32 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
             reason = "`reduce` back-substitutes in packed rows only where the round's packed rows stand"
         )]
         let packed = self.packed.as_ref().expect("the round's packed rows");
+        // Made row by_lead[i] takes its result's columns, its leading column first.
+        let mut change = |i: usize, cols: Vec<MonoId>| {
+            let k = by_lead[i].index();
+            made[k] = Reduced {
+                row: made[k].row,
+                coefs: vec![one; cols.len()],
+                cols,
+                kept: KeepId::at(*kept),
+            };
+            *kept += 1;
+        };
+        if let Some(crew) = &self.backs {
+            let split = packed.back_substitute_split(&leads, crew, budget)?;
+            self.back_fanned += split.helped;
+            for (i, cols) in split.rows {
+                change(i, cols);
+            }
+            return Ok(());
+        }
         packed.back_substitute(
             &leads,
             |i, tail| {
-                let k = by_lead[i].index();
                 let mut cols = Vec::with_capacity(tail.len() + 1);
                 cols.push(leads[i]);
                 cols.extend_from_slice(tail);
-                made[k] = Reduced {
-                    row: made[k].row,
-                    coefs: vec![one; cols.len()],
-                    cols,
-                    kept: KeepId::at(*kept),
-                };
-                *kept += 1;
+                change(i, cols);
             },
             budget,
         )
@@ -3551,10 +5085,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
                     // matrix-stop-latency.3 design-checked -- each row operation spends its row's length right after it, not a spend per reduced row of what it subtracted nor a count kept here and spent once it passes 2^12 (log 0056-1)
                     budget.spend_subtracted(made_row.cols.len(), Site::Row)?;
                 }
-                Pivot::None => {
-                    out.cols.push(MonoId::at(c));
-                    out.coefs.push(v);
-                }
+                Pivot::None => out.push(MonoId::at(c), v)?,
                 #[allow(
                     clippy::unreachable,
                     reason = "`reduce` sets every reducer's pivot before its first made row, and `replay` does where it back-substitutes, as its debug_assert checks"
@@ -3569,7 +5100,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         cof.keep(budget)?;
         out.kept = KeepId::at(self.kept);
         self.kept += 1;
-        self.made[k.index()] = self.end(out);
+        self.made[k.index()] = self.end(out)?;
         Ok(())
     }
 
@@ -3587,7 +5118,7 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         budget: &mut Budget,
     ) -> Result<(), Stop> {
         debug_assert!(!C::TRACKS, "no cofactors of a band");
-        let rows: Vec<Led> = group.iter().map(|&k| Led::Made(k)).collect();
+        let rows: Vec<Pivot> = group.iter().map(|&k| Pivot::New(k)).collect();
         // back-substitution-time.3 design-checked -- a band row's leading column met in another band row is cancelled by that band row as `made` holds it, before its back-substitution, not by relations between the band rows (faugere-2010 §4.4) nor by the band rows back-substituted among themselves after the sweep
         // The sweep cancels every pivot's column after it as well, and the
         // reduced row echelon form is unique (faugere-1999 §2.2): each row
@@ -3605,6 +5136,180 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
         }
         Ok(())
     }
+
+    // backsub-eight-threads.1 cited-checked: martani-2012 §3.8.1 -- the Trsm step, the reduction of the rows by the pivot rows above them, has no dependency between the columns of B and is parallelized over column blocks, faster on more threads
+    /// The back-substitution of the made rows `need`, those that need it by
+    /// decreasing leading column, in batches over `crew` (`back_round`).
+    /// The rows are taken `BAND` at a time in that order, as one thread takes
+    /// them (`back_substitute`), and the groups of two rows or more go T at a
+    /// time into batches (`led_batch`), T the call's thread and the helpers
+    /// of a claim of the crew's taken before the batch is cut, of at most the
+    /// groups left after the first (crew-tasks-at-once.7): each group a
+    /// job of `Load::Led` in a lane of its own, job 0 on the call's thread
+    /// and job i on the claim's helper i, swept by the pivots as `made` holds them, the
+    /// rows of the batches before back-substituted and those of its own
+    /// batch as they were made. After each batch the call's thread moves the
+    /// jobs' results into `made` in the order of `need`, each kept again by
+    /// the cofactor tracking, which tracks none, and taking the source row of
+    /// the row it replaces. A last group of one row is back-substituted on
+    /// its own after the batches (`back_substitute_row`). The reduced row
+    /// echelon form is unique, so each row comes out as one thread makes it.
+    /// Each group ticks the budget at `Site::BackBands` before its batch, job
+    /// 0's sweep is spent there as it runs, and each helper's units after the
+    /// batch (`fanout::Lane::units`). A stop where the budget's check stops
+    /// the call, the lanes' bands then not zero; a stop in a batch returns
+    /// once every helper has left its job.
+    fn back_batches<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        crew: &Crew,
+        need: &[MadeId],
+        cof: &mut C,
+        budget: &mut Budget,
+    ) -> Result<(), Stop> {
+        debug_assert!(!C::TRACKS, "no cofactors of a band");
+        // backsub-eight-threads.3 design-checked -- the batches cut the rows, each job whole rows over every column, not each thread back-substituting every row over a range of the columns, the Trsm over column blocks (faugere-2010 §4.5, martani-2012 §1.5 and §3.8.1) (not measured)
+        // backsub-eight-threads.4 design-checked -- a job is one band, a group of need.chunks(BAND), and a batch takes the next T groups of two rows or more, a last group of one row back-substituted on the call's thread after the batches, not jobs of two bands or more in fewer batches of more rows (log 0206-1)
+        let (banded, last) = if need.len() % BAND == 1 {
+            need.split_at(need.len() - 1)
+        } else {
+            (need, &[][..])
+        };
+        let mut left = banded;
+        while !left.is_empty() {
+            let claim = crew.claim(left.len().div_ceil(BAND) - 1);
+            let (batch, after) = left.split_at(left.len().min((claim.helpers() + 1) * BAND));
+            left = after;
+            // backsub-eight-threads.2 design-checked -- a batch's rows are swept by the made rows as they stand, the rows of the batch as they were made, so that an entry a subtraction leaves at another made row's leading column is cancelled later in the same sweep and no row is finished after the batch, not the rows swept by the rows already back-substituted alone and each finished by the rows of its batch once they are (martani-2012 §2.2, boyer-2016 §5.1) (log 0206-1)
+            let jobs = self.led_batch(claim, batch, Pivot::New, Site::BackBands, budget)?;
+            self.back_fanned += (jobs - 1) as u64;
+            for (i, group) in batch.chunks(BAND).enumerate() {
+                if i > 0 {
+                    self.fanout.lane(i).units().spend(Site::BackBands, budget)?;
+                }
+                // backsub-eight-threads.7 design-checked -- each job copies its results at their length on its own thread, and the call's thread moves them into made after the batch, not the call's thread copying each result out of its lane after the batch, as fan_block takes a job's results and end_band a band's on one thread (not measured)
+                for (b, &k) in group.iter().enumerate() {
+                    cof.keep(budget)?;
+                    let mut row = self.fanout.lane_mut(i).take_copy(b);
+                    row.row = self.made[k.index()].row;
+                    row.kept = KeepId::at(self.kept);
+                    self.kept += 1;
+                    self.made[k.index()] = row;
+                }
+            }
+        }
+        for &k in last {
+            budget.tick(Site::BackBands)?;
+            self.back_substitute_row(k, cof, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Runs `rows`, each the pivot of its leading column by `pivot`, a made
+    /// row or a given row of the matrix, in one batch of band jobs over
+    /// `claim`: each group of `rows.chunks(BAND)`, a group for the call's
+    /// thread and one for each helper of the claim, each of 2 to `BAND` rows,
+    /// a job of `Load::Led` at `site` in a lane of its own (`fanout::run`),
+    /// job 0 on the call's thread and job i on the claim's helper i, swept by
+    /// the pivots as the reducer holds them.
+    /// The budget is ticked at `site` once a job before the batch, and job 0
+    /// spends on it as it runs; each helper's units stand in its lane
+    /// (`fanout::Lane::units`), and each job's results in its lane's copies
+    /// (`fanout::Lane::take_copy`). The jobs. A stop where the budget's
+    /// check stops the call, the lanes' bands then not zero; a stop in the
+    /// batch returns once every helper has left its job.
+    fn led_batch<T: Copy>(
+        &mut self,
+        claim: Claim<'_>,
+        rows: &[T],
+        pivot: impl Fn(T) -> Pivot,
+        site: Site,
+        budget: &mut Budget,
+    ) -> Result<usize, Stop> {
+        let jobs = rows.len().div_ceil(BAND);
+        debug_assert_eq!(
+            jobs,
+            claim.helpers() + 1,
+            "the jobs of a claim's helpers and the call's thread"
+        );
+        let (f, matrix, basis) = (self.field, self.matrix, self.basis);
+        // backsub-eight-threads.8 design-checked -- the call's thread ticks Site::BackBands once a job before the batch, job 0 spends on the call's budget as it runs, and each helper's units are spent at Site::BackBands after the batch, every job's results taken, a stop of job 0 raising the batch's abort flag, not the ticks and spends after the batch, which would check the budget a batch late, nor helpers on budgets of their own (not measured)
+        // final-inter-threads.8 design-checked -- the call's thread ticks the budget at Site::Inter once a group before its batch, job 0 spends on the call's budget as it runs, and each helper's units are spent at Site::Inter after the batch, not the ticks and spends after the batch, nor helpers on budgets of their own (not measured)
+        for _ in 0..jobs {
+            budget.tick(site)?;
+        }
+        self.fanout
+            .ready(jobs, Job::Band, matrix.columns(), budget)?;
+        for (i, group) in rows.chunks(BAND).enumerate() {
+            self.fanout
+                .lane_mut(i)
+                .led(group.iter().map(|&row| pivot(row)));
+        }
+        let source = |r: RowId| (matrix.row(r), row_coefs(matrix, basis, r));
+        let pivoted = Pivoted {
+            matrix,
+            basis,
+            pivot: &self.pivot,
+            made: &self.made,
+        };
+        fanout::run(
+            Some(claim),
+            &mut self.fanout,
+            jobs,
+            (Load::Led(site), false),
+            f,
+            &pivoted,
+            &source,
+            budget,
+        )?;
+        Ok(jobs)
+    }
+
+    // final-inter-threads.1 cited-checked: martani-2012 §2.2 -- the rows from i to i + p can be reduced in parallel by the pivots up to i − 1, since these pivots are only read; boyer-2016 §5.1 -- several rows past the k known pivots are reduced in parallel by them, which are readonly
+    /// The given rows `batch` of the inter-reduction (`inter_reduce`), its
+    /// next rows that need reduction by increasing leading column, in one
+    /// batch over `claim` (`led_batch`): each group of `batch.chunks(BAND)`,
+    /// a group for the call's thread and one for each helper of the claim, two
+    /// or more, each of 2 to `BAND` rows, a band job at `Site::Inter` swept
+    /// by the matrix's rows as they stand, job 0 on the call's thread and job
+    /// i on the claim's helper i. After the batch, group by
+    /// group in order, each helper's units are spent at `Site::Inter`, and
+    /// each band row's result, its source row the given row, is kept by the
+    /// cofactor tracking, which tracks none, pushed onto `out` as the kept
+    /// row of its place there, and counted as one thread counts a band row
+    /// (`count`, from the column after its lead). No given row's reduction
+    /// reads another's result, so each row comes out as one thread makes it.
+    /// The jobs the call's helpers ran. A stop where the budget's check
+    /// stops the call, the lanes' bands then not zero; a stop in the batch
+    /// returns once every helper has left its job.
+    fn inter_batch<M: Format, C: Cofactors<F, M>>(
+        &mut self,
+        claim: Claim<'_>,
+        batch: &[RowId],
+        out: &mut Vec<Reduced<F>>,
+        cof: &mut C,
+        budget: &mut Budget,
+    ) -> Result<u64, Stop> {
+        debug_assert!(!C::TRACKS, "no cofactors of a band");
+        let jobs = self.led_batch(claim, batch, Pivot::Row, Site::Inter, budget)?;
+        debug_assert!(jobs >= 2, "a batch of {jobs} jobs");
+        for (i, group) in batch.chunks(BAND).enumerate() {
+            if i > 0 {
+                self.fanout.lane(i).units().spend(Site::Inter, budget)?;
+            }
+            for (b, &r) in group.iter().enumerate() {
+                cof.keep(budget)?;
+                let row = self.fanout.lane_mut(i).take_copy(b);
+                debug_assert_eq!(row.row, r, "band row {b}'s result of its given row");
+                out.push(Reduced {
+                    kept: KeepId::at(out.len()),
+                    ..row
+                });
+                // back-substitution-time.10 design-checked -- each band row is counted after the sweep, in band order, by the columns from the one after its lead and the entries the budget counted since the last count, not its load's length as well, as `reduce` counts a row's load
+                self.count(MonoId::at(self.matrix.lead(r).index() + 1), budget);
+            }
+        }
+        Ok((jobs - 1) as u64)
+    }
 }
 
 // f4-gfp.6 cited-checked: boyer-2016 §4.3 -- when only the reduction of D is needed, the TRSM step can be omitted, and it is enough to reduce the elements below the pivots
@@ -3614,19 +5319,25 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
 /// decreasing leading column, those of one leading column by decreasing
 /// row index, by the pivots and the new pivots found
 /// before them, each row a tick of the budget. Pivot rows are not reduced.
-/// Where `combine` is Some and p² ≥ 2^31, p ≥ 46341, those rows are
-/// reduced in random
+/// Where `combine` is Some, `C` tracks no cofactors, and p² ≥ 2^31,
+/// p ≥ 46341, those rows are reduced in random
 /// combinations instead (`Reducer::reduce_blocks`), in blocks of
 /// consecutive rows of that
 /// order, the first the rows that lead farthest right, each
 /// combination a tick of the budget, until `ZEROS` of a block's
 /// combinations have reduced to zero or they have made as many pivots as
-/// the block has rows. A block holds `BLOCK` rows, or twice the rows of
-/// the block before it where that block made no pivot, or the rows left
-/// where they are fewer. A block of more than `BLOCK` rows that has made
+/// the block has rows. A block holds `BLOCK` rows, `FAN_BLOCK` where the
+/// round's blocks fan out and `takes_bands` holds (`Reducer::block_rows`),
+/// or twice the rows of the block before it where that block made no
+/// pivot, or the rows left where they are fewer. A block of more rows than
+/// `Reducer::block_rows` gives that has made
 /// more than `GROWN_PIVOTS` pivots stops before its next band or
 /// combination: its pivots stay, and the blocks after it take its rows
-/// again from its first. `C` must track no cofactors then. Where
+/// again from its first. On more than
+/// one thread, where the round takes blocks at once
+/// (`Reducer::at_once_round`), it shares no sweep, and every row to reduce
+/// is reduced in blocks at once over the call's threads instead
+/// (`Reducer::at_once`). Where
 /// `takes_bands` holds, a block of n rows forms its combinations
 /// min(`BAND`, n − pivots) at a time in the band and reduces them in one
 /// sweep (`Reducer::add_band`, `Reducer::reduce_band_loaded`), while none
@@ -3635,24 +5346,32 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
 /// `BLOCK` + `PROBE` rows to reduce or more, the rows after the first
 /// block take the round's mode (`RoundMode`): the blocks' combinations on,
 /// or each row on its own with the tests below, their combinations drawn
-/// by `combine` (`Reducer::reduce_rows_alone`). The mode is the last
+/// by `combine` (`Reducer::reduce_rows_alone`). Where the round's blocks
+/// fan out (`Reducer::fan_round`) the mode is the blocks', with no probe,
+/// and the decision of `modes` stands. Else the mode is the last
 /// decision of `modes`, or where the round probes (`Modes::probes`) the
 /// probe's: the `PROBE` rows of the second block that lead farthest left
 /// are reduced each on its own, counted as the rows' mode counts them, and
 /// `Modes::decide` weighs the entries they subtracted a row against the
 /// first block's a reduction. The rest of the round is then reduced in the
-/// decided mode, those rows left out. Without `modes`, or before any
-/// decision, the mode is the blocks'. In the test profile `MODE_FORCED`
+/// decided mode, those rows left out. Without `modes` the mode is the
+/// blocks'. In the test profile `MODE_FORCED`
 /// stands in for the probe and the decision where it holds a mode.
 /// `Reduction::mode` names the mode. Where the rows are reduced each on
 /// its own, the field packs (`Field::PACKS`), `C` tracks no cofactors, and
 /// the round's rows, entries, columns, and pivots fit (`packed::packs`),
 /// the rows are reduced in packed rows (`Reducer::reduce_packed`), each by the
 /// reduced rows of the pivots set before them and the packed rows of the
-/// rows made since. Where `full` is true the
-/// new rows are then inter-reduced (`Reducer::back_substitute`), in the
-/// round's packed rows where it reduced in them
-/// (`Reducer::back_substitute_packed`), and the
+/// rows made since; on more than one thread, where the rows to reduce
+/// number `packed::BATCH_ROWS` or more, in batches over the call's crew
+/// (`Reducer::batch_round`, `Reducer::cut`). Where `full` is true the
+/// new rows are then inter-reduced (`Reducer::back_substitute`), on more
+/// than one thread in batches over the call's crew where the round made
+/// `BACK_ROWS` rows or more and the rows take bands (`Reducer::back_round`,
+/// `Reducer::back_batches`), in the round's packed rows where it reduced in
+/// them (`Reducer::back_substitute_packed`), on more than one thread split
+/// over the call's crew by ranges of the K columns' words where the round
+/// made `packed::split::SPLIT_ROWS` rows or more, and the
 /// call report's step ends its stage `Reduce` before and `Backsub` after.
 /// The setup spends the matrix's columns once the reducer is made, its
 /// loops over the rows `budget::PROBE` units a row, and the sort of the
@@ -3673,8 +5392,8 @@ impl<'a, F: Field, D: Module> Reducer<'a, F, D> {
 /// and go back to it where the reduction returns its result, a misfit, or
 /// `Halt::Outworked`.
 ///
-/// Where the rows are reduced each on its own, `tests` is Some, `C`
-/// tracks no cofactors, and p > 3, the rows are tested as `reduce_sig`
+/// Where the rows are reduced each on its own, `tests` or else `combine` is
+/// Some, and p > 3, the rows are tested as `reduce_sig`
 /// tests a run's: once `STREAK` rows have reduced to zero one after
 /// another, a test rules a group of the rows after them zero by
 /// s = `zero_combinations(p)` random combinations of the group's rows that
@@ -3702,7 +5421,8 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     tests: Option<&mut Combine>,
     mut modes: Option<&mut Modes>,
 ) -> Result<Reduction<F>, Halt> {
-    let mut red = Reducer::new(field, basis, matrix, bufs, budget);
+    let field = &streamed(field, budget);
+    let mut red = Reducer::new(field, basis, matrix, bufs, budget)?;
     // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
     budget.spend(matrix.columns(), Site::Setup)?;
     // call-stop-latency.54 design-checked -- a reduction's loops over its rows spend as they go, RUN rows at a time: PROBE units a row whose pivot they set or read, a unit a row of the order searched for its first reductant, and PROBE units a row the order passes without reducing it, not the matrix's rows and columns spent once after the setup (matrix-stop-latency.8) (not measured)
@@ -3751,12 +5471,31 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     {
         red.pack(words);
     }
+    let p = field.characteristic();
+    // gfp-unsolved.8 design-checked -- a run that tracks cofactors reduces each row on its own, not combinations with their cofactors tracked through a hook that begins an empty combination and adds its rows (log 0014-1)
+    let combines = combine.is_some() && combines_rows(p) && !C::TRACKS;
+    let takes = takes_bands::<F, M, C>(matrix);
+    // shared-round-setup.1 design-checked -- a plain round whose run combines rows and whose matrix takes bands chooses between its sweeps shared by column ranges and its blocks fanned out by the mean entries a range of its rows, sharing from BLOCK_SHARE_ENTRIES on and fanning out below, not shared wherever the share's own bound allows, nor never shared (log 0203-1)
+    // shared-round-setup.3 design-checked -- a plain round of a run that combines no rows, a plain round whose matrix takes no bands, and the signature run's rounds keep the share's own bound, SHARE_ENTRIES, not BLOCK_SHARE_ENTRIES in every round, as the signature rounds that shared ran slower without the share, a run that combines no rows has no blocks to fan out, and a round without bands may take the rows' mode, which fans nothing out (log 0203-1)
+    // shared-round-setup.5 design-checked -- a round below BLOCK_SHARE_ENTRIES whose matrix holds fewer than FANOUT_ENTRIES entries neither shares nor fans out and reduces on the call's thread alone, not shared by the share's own bound, as a short reduction's share costs more in its setup than its shared sweeps save (log 0203-1)
+    let entries = if combines && takes {
+        BLOCK_SHARE_ENTRIES
+    } else {
+        SHARE_ENTRIES
+    };
+    // blocks-at-once-threads.13 design-checked -- a plain round whose run combines rows and whose rows to reduce take blocks at once takes them in place of a share of its sweeps, not blocks at once in the rounds whose blocks would fan out alone with the share kept where its bound holds, as the rounds that would share ran faster at once (log 0224-4)
+    if combines {
+        red.at_once_round::<M, C>(rest.len(), budget);
+    }
+    // reduce-threads.8 design-checked -- the rounds' reductions share their sweeps, where the call tracks no cofactors and the round does not pack, and the replays, the inter-reduction, the back-substitution, the zero tests, the marked scan, and a job's budget share nothing, not every sweep of the call shared (log 0185-4)
+    red.share_round::<M, C>(None, entries, budget)?;
+    // the plain run's rounds in packed rows batch on the path of reduce_rows_alone, which every round that packs here takes; the signature run's rounds batch by unshared-rounds-eight-threads.10
+    red.batch_round(rest.len(), budget)?;
     let mut tally = Tally {
         zero: Vec::new(),
         reductions: 0,
         zeros: 0,
     };
-    let p = field.characteristic();
     // The rows to reduce, and whether the round probed (`Modes::decide`).
     let to_reduce = rest.len();
     red.start = budget.row_work();
@@ -3765,15 +5504,17 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     let mut bands = false;
     let mut sketched = None;
     let mode = match combine {
-        Some(combine) if combines_rows(p) => {
-            // gfp-unsolved.8 design-checked -- a run that tracks cofactors reduces each row on its own, not combinations with their cofactors tracked through a hook that begins an empty combination and adds its rows (log 0014-1)
+        Some(combine) if combines => {
             debug_assert!(!C::TRACKS, "no cofactors of a combination");
+            // unshared-reduce-threads.4 design-checked -- the plain run's fan-out takes its blocks of combinations alone, in a round that shares no sweep, on more than one thread, not the rows' mode in batches of rows between the zero tests, nor every round, those that share among them; the signature run's runs of reductants fan out by unshared-rounds-eight-threads.1, which supersedes the part of this decision that left them out; a plain round whose matrix takes bands fans out below BLOCK_SHARE_ENTRIES entries a range by shared-round-setup.1, which supersedes the part of this decision that left every round that shares out; the rows' mode, which fans nothing out, is not taken where the blocks fan out, by short-rows-eight-threads.1 (log 0189-1)
+            red.fan_round::<M, C>(budget)?;
             // gfp-unsolved.2 cited-checked: monagan-2017 §2, via berthomieu-2021 §4.2 and demin-2024 §4.2, attributes it to A. Steel's private communication and found it independently -- the rows are partitioned into sets, random linear combinations of a set's rows are reduced, and zero comes by chance with probability about 1/p; berthomieu-2021 §4.2 -- blocks of ℓ rows, a random linear combination reduced until the first reduction to zero or ℓ of them
             // plain-reduction-time.5 design-checked -- a plain run's matrix takes bands for its combinations where its rows hold BAND_ENTRIES entries or more in the mean, as a signature round's, not in every matrix (log 0062-1)
-            bands = takes_bands::<F, M, C>(matrix);
-            // short-row-reduce-time.1 invented-checked -- a plain round whose matrix takes no bands, in a run that combines rows, reduces the rows after its first block either as random combinations of blocks or each on its own with the zero tests, chosen per round, not the blocks' combinations in every such round (berthomieu-2021 §4.2, monagan-2017 §2) nor each row on its own in every such round
-            if bands || rest.len() < BLOCK + PROBE {
-                red.reduce_blocks(&rest, BLOCK, bands, combine, cof, budget, bufs, &mut tally)?;
+            bands = takes;
+            // short-row-reduce-time.1 design-checked -- a plain round whose matrix takes no bands, in a run that combines rows, reduces the rows after its first block either as random combinations of blocks or each on its own with the zero tests, chosen per round, not the blocks' combinations in every such round (berthomieu-2021 §4.2, monagan-2017 §2) nor each row on its own in every such round; a round whose blocks fan out takes the blocks' mode by short-rows-eight-threads.1, which supersedes the part of this decision that chose per round there
+            if bands || red.at_once || rest.len() < BLOCK + PROBE {
+                let size = red.block_rows(bands);
+                red.reduce_blocks(&rest, size, bands, combine, cof, budget, bufs, &mut tally)?;
                 Some(RoundMode::Blocks)
             } else {
                 // The reductions, subtracted entries, and pivots before the
@@ -3791,6 +5532,10 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
                 )?;
                 let mode = if let Some(forced) = forced_mode() {
                     forced
+                } else if red.fans.is_some() {
+                    // short-rows-eight-threads.1 design-checked -- a round whose blocks fan out over the call's crew reduces its rows after the first block in the blocks' mode, as the rows on their own run on the call's thread alone while the crew waits, not the mode the probe chooses by one thread's costs, nor the probe's rule with the combinations' cost scaled by the fan-out's speed (log 0222-1)
+                    // short-rows-eight-threads.2 design-checked -- such a round runs no probe, leaves the run's decision as the last probe left it, and counts in the run's rows and pivots as a round without a probe, not a probe in every such round for the rounds that do not fan out, nor the round left out of the run's counts (log 0222-1)
+                    RoundMode::Blocks
                 } else if let Some(modes) = modes.as_deref_mut().filter(|m| m.probes(to_reduce)) {
                     // short-row-reduce-time.2 design-checked -- the round's first block is reduced as combinations and gives c₆₄, the entries subtracted over its reductions, and its pivots, then PROBE rows of the next block, those leading farthest left, are reduced on their own and give c₁, not the probe's rows from the block's right end, a whole block on its own, nor no probe with the previous round's figures alone
                     let (first_reductions, first_subtracted, first_pivots) = (
@@ -3849,7 +5594,7 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
                 Some(mode)
             }
         }
-        // gf2-forced-zeros-time.11 design-checked -- the sketches run in a plain round whose run may combine rows, no trace or learner listening and no cofactors tracked, over a field that packs, GF(2), not over GF(p) with sketches in GF(p), where the combinations and the tests run, nor in the signature run, whose zero rows are its syzygies (log 0134-2)
+        // gf2-forced-zeros-time.11 design-checked -- the sketches run in a plain round whose run may rule rows zero, no trace or learner listening, over a field that packs, GF(2), not over GF(p) with sketches in GF(p), where the combinations and the tests run, nor in the signature run, whose zero rows are its syzygies (log 0134-2)
         Some(combine) if F::PACKS && sketches(matrix) => {
             sketched = red.reduce_rows_alone(
                 &rest,
@@ -3861,10 +5606,14 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
             )?;
             None
         }
-        Some(_) | None => {
+        // A learn run's tests, or the combinations' draw of a run that
+        // combines no rows here: it tracks, p lies below `COMBINES_FROM`,
+        // or the field packs and the round takes no sketches.
+        unused @ (Some(_) | None) => {
             // learn-zero-time.1 invented-checked -- a learn run's plain run, where no cofactors are tracked, rules its rows zero by signature-zero-time.1's test of random combinations, the rows a test rules zero recorded as rows that reduced to zero, not each row reduced on its own (log 0063-1)
             // learn-zero-time.6 design-checked -- over two lanes a test takes the s of the first lane's prime, the field's characteristic, not the s of the product of the lanes' primes (not measured)
-            let zeros = match tests.filter(|_| !C::TRACKS).zip(zero_combinations(p)) {
+            // derivation.11 design-checked -- a run that tracks rules rows zero by the tests and the sketches as a run that tracks nothing, since a row ruled zero makes no element and no step, and only the random combinations of rows stay off where it tracks (gfp-unsolved.8), not every probabilistic reduction off with the tracking (not measured)
+            let zeros = match tests.or(unused).zip(zero_combinations(p)) {
                 Some((combine, s)) => Zeros::Tests(combine, s),
                 None => Zeros::None,
             };
@@ -3875,17 +5624,21 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     if let Some(modes) = modes {
         modes.ended(to_reduce, red.made.len(), probed);
     }
+    let shared = red.unshare();
     if full {
         budget.mark(Stage::Reduce);
         // gf2-packed-backsub-time.2 design-checked -- a round that reduces in packed rows back-substitutes in the packed rows it keeps of its made rows, and a round in sparse rows in bands, not every round over GF(2) in packed rows of its own over its made rows' columns, which cost more than the round's own on hfe and mqbool and gained sr's wide rounds little (log 0135-1, 0152-1, 0152-2)
-        match red.packed {
-            Some(_) => red.back_substitute_packed(budget)?,
-            None => red.back_substitute(cof, budget)?,
+        red.back_round::<M, C>(budget)?;
+        if red.packed.is_some() {
+            red.back_substitute_packed(budget)?;
+        } else {
+            red.back_substitute(cof, budget)?;
         }
         budget.mark(Stage::Backsub);
     }
     red.give_back(bufs);
     let packed = red.packs.filter(|_| red.packed.is_some());
+    let fanned = red.fanned();
     Ok(Reduction {
         made: red.made,
         zero: tally.zero,
@@ -3897,6 +5650,9 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
         bands,
         packed,
         sketches: sketched,
+        shared,
+        fanned,
+        backsub_fanned: red.back_fanned,
     })
 }
 
@@ -3911,12 +5667,33 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
 /// entries, columns, and reducer rows before its first reductant fit
 /// (`packed::packs`), every row is reduced in packed rows
 /// (`Reducer::reduce_packed`), and a reducer row that sets its pivot after
-/// the first reductant takes its packed row then (`Reducer::set_row`).
-/// Where the round takes no packed
+/// the first reductant takes its packed row then (`Reducer::set_row`). On
+/// more than one thread, where such a round's runs batch
+/// (`Reducer::sig_batch_round`), the rows it reduces are reduced in batches
+/// over the call's crew instead: at the round's first batch every early
+/// pivot's reduced row by the flow, then from the row the order reaches the
+/// run's next `packed::batch_rows()` rows it reduces, the batch ending
+/// before the first reducer row that sets its pivot (`Reducer::cut`), each
+/// reduced by the pivots set before the batch and finished at its turn by
+/// the pivots made since (`Reducer::finish_packed`), the row one thread
+/// makes. Where the round takes no packed
 /// rows and `takes_bands` holds, a run of consecutive reductants is reduced
 /// in bands of up to
 /// `BAND` rows (`band_end`, `Reducer::reduce_band`), each row as it is
-/// reduced alone. Each reduction is a tick of the budget. The sort by
+/// reduced alone. On more than one thread, where `C` tracks no cofactors,
+/// the round takes no packed rows, and its runs batch
+/// (`Reducer::sig_batch_round`), a run's bands and rows reduced alone are
+/// reduced in batches over the call's crew instead: from the band or row
+/// the order reaches, the run's next ones up
+/// to the call's threads, a job each, the batch ending before the first
+/// reducer row that sets its pivot (`Reducer::sig_cut`), each job reduced
+/// by the pivots set before the batch, and each result finished in order
+/// on the call's thread by the pivots the batch has made before it and
+/// then kept (`Reducer::sig_take`, `Reducer::finish`), the row one thread
+/// makes. Where the round also shares its sweeps (`Reducer::share_round`),
+/// a cut of fewer than `SIG_JOBS` jobs runs no batch, and its units are
+/// reduced on the spot, each sweep shared. Each reduction is a tick of the
+/// budget. The sort by
 /// signature spends as `by_signature` does, and at `Site::Setup` the
 /// matrix's columns once the reducer is made, the search for the first
 /// reductant a unit a row, and each row the order passes without reducing
@@ -3928,14 +5705,16 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
 /// new element with their
 /// row's signature, and the rows that reduced to zero are syzygies.
 /// `Halt::Misfit(0)` where a row to keep has no inverse at its leading
-/// entry, as in `reduce`, and a stop where the budget's check stops the
+/// entry, as in `reduce`, `Halt::Outworked` where the field packs
+/// (`Field::PACKS`) and the row work lies past its bound before a unit
+/// (`Budget::outworked`), and a stop where the budget's check stops the
 /// call. The dense row, the band, and the work vectors come from
-/// `bufs`, and go back to it where the reduction returns its result or a
-/// misfit.
+/// `bufs`, and go back to it where the reduction returns its result, a
+/// misfit, or the bound's halt.
 ///
 /// A run is a stretch of the order that no reducer row setting a pivot
-/// interrupts. Where `combine` is Some, the field has one lane, `C` tracks
-/// no cofactors, and p > 3, a run's rows are tested: once `STREAK` rows of
+/// interrupts. Where `combine` is Some, the field has one lane, and p > 3,
+/// a run's rows are tested: once `STREAK` rows of
 /// the run have reduced to zero one after another, alone or in a band, a
 /// test rules a group of the rows after them zero by
 /// s = `zero_combinations(p)` random combinations of the group's rows that
@@ -3947,7 +5726,8 @@ pub(crate) fn reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
 /// group of fewer than 2s rows takes no test. A failed test leaves its
 /// rows to be reduced as the run's other rows are. The scan of the run
 /// for its rest spends `budget::PROBE` units a position, `RUN` positions
-/// at a time, at `Site::SigScan`.
+/// at a time, at `Site::SigScan`. A test drops the jobs of the last batch
+/// not taken yet.
 #[allow(
     clippy::too_many_arguments,
     reason = "the field, table, order, basis, matrix, and signatures, the cofactors, the budget, the buffers, and the combinations, none of which belongs with another"
@@ -3968,8 +5748,9 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
     // The reductants are the given rows, the first: at equal signatures the
     // row decides, and a reductant comes first.
     debug_assert_eq!(sigs.len(), matrix.rows.len());
+    let field = &streamed(field, budget);
     let rows = by_signature(table, order, sigs, budget, Site::SigSort)?;
-    let mut red = Reducer::new(field, basis, matrix, bufs, budget);
+    let mut red = Reducer::new(field, basis, matrix, bufs, budget)?;
     // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
     budget.spend(matrix.columns(), Site::Setup)?;
     // The reducer rows before the first reductant set their pivots before
@@ -3993,6 +5774,10 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
     if let Some(words) = packs {
         red.pack(words);
     }
+    let mass = red.sig_batch_round::<M, C>(budget)?;
+    // reduce-threads.8 design-checked -- the rounds' reductions share their sweeps, where the call tracks no cofactors and the round does not pack, and the replays, the inter-reduction, the back-substitution, the zero tests, the marked scan, and a job's budget share nothing, not every sweep of the call shared (log 0185-4)
+    // shared-round-setup.3 design-checked -- a plain round of a run that combines no rows, a plain round whose matrix takes no bands, and the signature run's rounds keep the share's own bound, SHARE_ENTRIES, not BLOCK_SHARE_ENTRIES in every round, as the signature rounds that shared ran slower without the share, a run that combines no rows has no blocks to fan out, and a round without bands may take the rows' mode, which fans nothing out (log 0203-1)
+    red.share_round::<M, C>(mass, SHARE_ENTRIES, budget)?;
     let mut zero = Vec::new();
     let (mut reductions, mut zeros) = (0, 0);
     // gf2-reduction-time.15 design-checked -- a signature round that reduces in packed rows takes no band, not bands of packed rows (log 0125-3)
@@ -4001,9 +5786,10 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
     // four times.
     let bands = packs.is_none() && takes_bands::<F, M, C>(matrix);
     let p = field.characteristic();
-    // signature-zero-time.10 design-checked -- the tests run where no cofactors are tracked, neither the trace nor the learner listens, and the field has one lane, not in a learn run as well (log 0049-1)
+    // signature-zero-time.10 design-checked -- the tests run where neither the trace nor the learner listens and the field has one lane, not in a learn run as well (log 0049-1)
+    // derivation.11 design-checked -- a run that tracks rules rows zero by the tests and the sketches as a run that tracks nothing, since a row ruled zero makes no element and no step, and only the random combinations of rows stay off where it tracks (gfp-unsolved.8), not every probabilistic reduction off with the tracking (not measured)
     let mut test = combine
-        .filter(|_| !C::TRACKS && tests_rows::<F>(p))
+        .filter(|_| tests_rows::<F>(p))
         .zip(zero_combinations(p));
     // The run's rows reduced to zero one after another, alone or in a
     // band, and whether a test of the run has failed.
@@ -4012,24 +5798,75 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
     let mut rest: Vec<usize> = Vec::new();
     // The rows passed without a reduction and not yet spent (`pass`).
     let mut passed = 0;
+    let order = SigOrder {
+        rows: &rows,
+        sigs,
+        given: matrix.given,
+        bands,
+    };
+    let (fans, batches) = (red.fans.clone(), red.batches.clone());
     let mut next = 0;
     while next < rows.len() {
+        // gf2-bounded-run-losses.2 design-checked -- the signature run under a bound tests it before each unit of a round's reduction, a row or a band, and halts with Halt::Outworked, not at the round's end, where a trial would run a signature round of a call the plain run ends sooner whole (log 0237-1)
+        // gf2-bounded-run-losses.3 design-checked -- the test runs where the field packs, `Field::PACKS`, the one field whose calls take turns, so that the constant compiles it out of the other fields' rounds, not the test in every field's signature rounds (not measured)
+        if F::PACKS && budget.outworked() {
+            red.give_back(bufs);
+            return Err(Halt::Outworked);
+        }
         let start = next;
         let row_id = rows[start];
-        // row-traffic-time.1 cited-checked: martani-2012 §3.5.1, via boyer-2016 §2 and §4.2 -- the multiline row reduction reduces two rows at the same time, each entry of the reducer read once for both
-        let end = if bands && row_id.index() < matrix.given {
-            band_end(&rows, matrix.given, start)
-        } else {
-            start + 1
-        };
+        let end = order.unit_end(start);
         next = end;
-        if end - start >= 2 {
+        let lead = matrix.lead(row_id);
+        match red.turn(order, start) {
+            // call-stop-latency.54 design-checked -- a reduction's loops over its rows spend as they go, RUN rows at a time: PROBE units a row whose pivot they set or read, a unit a row of the order searched for its first reductant, and PROBE units a row the order passes without reducing it, not the matrix's rows and columns spent once after the setup (matrix-stop-latency.8) (not measured)
+            Turn::Sets => {
+                red.set_row(lead.index(), row_id, budget)?;
+                pass(&mut passed, budget)?;
+                // A run starts after the row.
+                (streak, failed) = (0, false);
+                continue;
+            }
+            Turn::Passes => {
+                pass(&mut passed, budget)?;
+                continue;
+            }
+            Turn::Reduces if row_id.index() >= matrix.given => {
+                // gfp-unsolved.12 cited-checked: eder-2017 §13, Algorithm F4-RB -- the row echelon form of M_d computed without row swapping, and every row whose leading term changed joins the basis, or the syzygies where it is zero
+                // Symbolic preprocessing adds one reducer a column, and a
+                // reductant sets no `Row` pivot: the pivot is a row made before.
+                debug_assert!(
+                    matches!(red.pivot[lead.index()], Pivot::New(_)),
+                    "a reducer row is the only one of its column"
+                );
+            }
+            Turn::Reduces => {
+                // The reducer of least signature for the reductant's leading
+                // monomial lies below it: the round took the reductant for that.
+                debug_assert!(
+                    !matches!(red.pivot[lead.index()], Pivot::None),
+                    "a reductant's leading column has a pivot"
+                );
+            }
+        }
+        if end - start >= 2 || fans.is_some() {
             // A bound that stops the call at a band row's tick stops
             // it as at that row's own: the round keeps nothing.
             for _ in start..end {
                 budget.tick(Site::Row)?;
             }
-            for row in red.reduce_band(&rows[start..end], budget)? {
+            // unshared-rounds-eight-threads.1 design-checked -- on more than one thread a signature round's runs reduce their reductants in batches over the crew, each job by the pivots set before the batch, and the call's thread finishes each result in order by the pivots the batch made (martani-2012 §2.2, boyer-2016 §5.1), not each reductant in turn on the call's thread with its sweeps shared, nor results made pivots by compare and swap, which enter past the signature order (log 0195-1, 0195-4)
+            let (unit, made) = match fans.as_deref() {
+                Some(crew) => red.sig_take::<M, C>(crew, order, (start, end), cof, budget)?,
+                None => (red.reduce_band(&rows[start..end], budget)?, None),
+            };
+            for row in unit {
+                // fanned-blocks-eight-threads.9 design-checked -- the signature rounds' batches keep their results finished one at a time, as the item's measurement read the plain rounds' blocks alone and the signature rounds' rows are their own reductants in signature order, not the band finish for their band jobs too (not measured)
+                // unshared-rounds-eight-threads.5 design-checked -- a batch's result is finished as the block's combinations are, taken as it is where none of its columns holds a pivot the batch made, else loaded, marked, and cancelled at those columns in increasing order, its band's earlier rows kept before it, not every result loaded and swept again by the dense scan from its first column (not measured)
+                let row = match made {
+                    Some(made) => red.finish(row, made, budget)?,
+                    None => row,
+                };
                 reductions += 1;
                 if row.cols.is_empty() {
                     zero.push(row.row);
@@ -4044,39 +5881,15 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
                 }
             }
         } else {
-            let lead = matrix.lead(row_id);
-            if row_id.index() >= matrix.given {
-                // call-stop-latency.54 design-checked -- a reduction's loops over its rows spend as they go, RUN rows at a time: PROBE units a row whose pivot they set or read, a unit a row of the order searched for its first reductant, and PROBE units a row the order passes without reducing it, not the matrix's rows and columns spent once after the setup (matrix-stop-latency.8) (not measured)
-                if red.pivot[lead.index()].is_none() {
-                    red.set_row(lead.index(), row_id, budget)?;
-                    pass(&mut passed, budget)?;
-                    // A run starts after the row.
-                    (streak, failed) = (0, false);
-                    continue;
-                }
-                // gfp-unsolved.13 cited-checked: eder-2017 §6.2, Lemma (singular criterion) -- for any signature T exactly one element needs to be handled
-                if start > 0 && sigs[rows[start - 1].index()] == sigs[row_id.index()] {
-                    pass(&mut passed, budget)?;
-                    continue;
-                }
-                // gfp-unsolved.12 cited-checked: eder-2017 §13, Algorithm F4-RB -- the row echelon form of M_d computed without row swapping, and every row whose leading term changed joins the basis, or the syzygies where it is zero
-                // Symbolic preprocessing adds one reducer a column, and a
-                // reductant sets no `Row` pivot: the pivot is a row made before.
-                debug_assert!(
-                    matches!(red.pivot[lead.index()], Pivot::New(_)),
-                    "a reducer row is the only one of its column"
-                );
-            } else {
-                // The reducer of least signature for the reductant's leading
-                // monomial lies below it: the round took the reductant for that.
-                debug_assert!(
-                    !matches!(red.pivot[lead.index()], Pivot::None),
-                    "a reductant's leading column has a pivot"
-                );
-            }
             budget.tick(Site::Row)?;
             // signature-pruning.14 cited-checked: eder-2017 §14.3 (2) -- full s-reductions mostly behave better than only top s-reductions
-            let row = red.reduce(row_id, lead, cof, budget)?;
+            let row = match batches.as_deref() {
+                // unshared-rounds-eight-threads.10 design-checked -- a signature round in packed rows batches where its given rows number BATCH_ROWS or more, as the plain run's do (gf2-packed-reduce-threads.1), not the signature run's rounds in packed rows on one thread, nor a bound of its own beside BATCH_ROWS (log 0195-1, 0195-4)
+                Some(crew) => {
+                    red.reduce_batched(crew, CutFrom::Order(order), start, cof, budget)?
+                }
+                None => red.reduce(row_id, lead, cof, budget)?,
+            };
             reductions += 1;
             if !row.cols.is_empty() {
                 streak = 0;
@@ -4099,6 +5912,8 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
         }
         streak = 0;
         let s = *s;
+        // unshared-rounds-eight-threads.7 design-checked -- the tests of a run's rest count their streak at each take, in order, and where a test starts after a unit, the batch's later jobs are not taken, their work lost, and the test runs as on one thread, not the batch's later results taken past the streak with the test started after the batch, nor no test in a round that batches (not measured)
+        red.sig_cut = None;
         // signature-zero-time.2 design-checked -- a test combines rows of one run, which have the same pivots before them, not rows across a reducer row that sets a pivot (not measured)
         // The rest: the rows from `next` up to the first reducer row that
         // sets a pivot, or the round's end, the rows dropped there left out.
@@ -4109,17 +5924,14 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
         while from < run_end {
             let end = (from + RUN).min(run_end);
             for position in from..end {
-                let row = rows[position];
-                if row.index() >= matrix.given {
-                    if red.pivot[matrix.lead(row).index()].is_none() {
+                match red.turn(order, position) {
+                    Turn::Sets => {
                         run_end = position;
                         break;
                     }
-                    if sigs[rows[position - 1].index()] == sigs[row.index()] {
-                        continue;
-                    }
+                    Turn::Passes => {}
+                    Turn::Reduces => rest.push(position),
                 }
-                rest.push(position);
             }
             budget.spend((end - from) * crate::budget::PROBE, Site::SigScan)?;
             from = end;
@@ -4139,8 +5951,10 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
         next = rest.get(tested).copied().unwrap_or(run_end);
     }
     budget.spend(passed * crate::budget::PROBE, Site::Setup)?;
+    let shared = red.unshare();
     red.give_back(bufs);
     let packed = red.packs.filter(|_| red.packed.is_some());
+    let fanned = red.fanned();
     Ok(Reduction {
         made: red.made,
         zero,
@@ -4152,6 +5966,9 @@ pub(crate) fn reduce_sig<F: Field, M: Format, O: Order<M>, D: Module, C: Cofacto
         bands,
         packed,
         sketches: None,
+        shared,
+        fanned,
+        backsub_fanned: red.back_fanned,
     })
 }
 
@@ -4187,7 +6004,7 @@ pub(crate) fn replay<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     bufs: &mut Buffers<F>,
 ) -> Result<Option<Vec<Reduced<F>>>, Stop> {
     debug_assert!(reductees.is_sorted(), "the counted rows in row order");
-    let mut red = Reducer::new(field, basis, matrix, bufs, budget);
+    let mut red = Reducer::new(field, basis, matrix, bufs, budget)?;
     // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
     budget.spend(matrix.columns(), Site::Setup)?;
     let mut next = reductees.iter().zip(leads).peekable();
@@ -4236,6 +6053,32 @@ pub(crate) fn replay<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     Ok(Some(red.made))
 }
 
+/// What `inter_reduce` made: every given row's result, and the band jobs
+/// the call's helpers ran in its batches.
+pub(crate) struct Inter<F: Field> {
+    /// Every given row's result, in the order taken.
+    pub(crate) made: Vec<Reduced<F>>,
+    /// The band jobs the call's helpers ran (`Reducer::inter_batch`), 0
+    /// where the reduction ran no batch.
+    pub(crate) fanned: u64,
+}
+
+/// The groups and the rows of the inter-reduction's next batch, of the
+/// `left` rows that need reduction left, two or more, on `threads` threads
+/// (`inter_reduce`): groups of `BAND` rows, at most `threads` of them, the
+/// last the rows left where fewer than `BAND` but two or more are left, and
+/// a last row left for the loop's next turn.
+fn batch_rows(left: usize, threads: usize) -> (usize, usize) {
+    debug_assert!(left >= 2, "a batch of {left} rows");
+    debug_assert!(threads >= 1, "a batch on {threads} threads");
+    let (mut groups, mut rows) = (0, 0);
+    while groups < threads && left - rows >= 2 {
+        rows += BAND.min(left - rows);
+        groups += 1;
+    }
+    (groups, rows)
+}
+
 // f4-gfp.21 design-checked -- the reduced basis comes from one more matrix, each element's tail reduced as in a round, not from division by the others one element at a time (not measured)
 /// Reduces the tails of the given rows of a matrix built from `G_min`, each
 /// row the pivot of its leading column. Each given row, in order, ticks the
@@ -4248,18 +6091,33 @@ pub(crate) fn replay<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
 /// for the next row and two rows or more are left, else the next row on
 /// its own; each band row is counted after the sweep, in band order, as a
 /// row of the dense scan from the column after its lead (`Reducer::count`).
+/// Where `spread` holds, the call may use more than one thread, and the
+/// rows that need reduction number `BACK_ROWS` or more (`back_spreads`),
+/// the reduction takes the call's crew (`Budget::crew`) once the given rows
+/// are tested, and the bands go in batches over it instead
+/// (`Reducer::inter_batch`): where the counts choose the dense scan, the
+/// next groups of `BAND` rows, at most the call's threads of them, the last
+/// the rows left where fewer than `BAND` but two or more are left, run as
+/// band jobs over a claim of the crew's helpers taken before the batch is
+/// cut, a group for the call's thread and one for each helper the claim
+/// holds (crew-tasks-at-once.7), and where the claim holds none, or one
+/// group is left, one group is swept on the call's thread as on one thread
+/// (`batch_rows`). Each given row's
+/// result is unique, so each comes out as one thread makes it.
 /// The result holds every given row once, monic as
 /// it was, in the order taken, each kept by the cofactor tracking in that
-/// order. The setup spends the matrix's columns once the reducer is made
+/// order, and the band jobs the call's helpers ran. The setup spends the
+/// matrix's columns once the reducer is made
 /// and the pivots `budget::PROBE` units a row, and the sort of the rows by
 /// increasing leading column as `sort::keys` spends, at `Site::Setup`.
 /// Each given row's test and copy spend its length at `Site::Inter`, where
 /// each reduction, band or row, ticks the budget, and each row operation
 /// spends its row's length (`Reducer::cancel`), in a band once per band
-/// row it is subtracted from, and each scan of a row the columns it passes;
-/// a stop where the budget's check stops the call. The dense row, the
-/// band, and the work vectors come from `bufs`, and go back to it where the
-/// reduction returns its result.
+/// row it is subtracted from, and each scan of a row the columns it passes,
+/// a helper's units after its batch; a stop where the budget's check stops
+/// the call, and `Halt::Threads` where the system refuses a helper. The
+/// dense row, the band, the lanes, and the work vectors come from `bufs`,
+/// and go back to it where the reduction returns its result.
 pub(crate) fn inter_reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     field: &F,
     basis: &Basis<F, D>,
@@ -4267,8 +6125,9 @@ pub(crate) fn inter_reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
     cof: &mut C,
     budget: &mut Budget,
     bufs: &mut Buffers<F>,
-) -> Result<Vec<Reduced<F>>, Stop> {
-    let mut red = Reducer::new(field, basis, matrix, bufs, budget);
+    spread: bool,
+) -> Result<Inter<F>, Halt> {
+    let mut red = Reducer::new(field, basis, matrix, bufs, budget)?;
     // call-stop-latency.53 design-checked -- the reducer's arrays spend once filled, the dense row and the pivot array the matrix's columns and the band BAND units a column, as a row's scan spends its columns once, not unspent (not measured)
     budget.spend(matrix.columns(), Site::Setup)?;
     // call-stop-latency.54 design-checked -- a reduction's loops over its rows spend as they go, RUN rows at a time: PROBE units a row whose pivot they set or read, a unit a row of the order searched for its first reductant, and PROBE units a row the order passes without reducing it, not the matrix's rows and columns spent once after the setup (matrix-stop-latency.8) (not measured)
@@ -4299,6 +6158,9 @@ pub(crate) fn inter_reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
         if reduced {
             cof.start(r);
             cof.keep(budget)?;
+            blocks::room_of::<MonoId>(row.len())?;
+            blocks::room(size_of_val(red.coefs(r)))?;
+            blocks::room_for(&out, 1)?;
             out.push(Reduced {
                 row: r,
                 cols: row.to_wide(),
@@ -4318,34 +6180,61 @@ pub(crate) fn inter_reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
             out.push(row);
         }
         red.give_back(bufs);
-        return Ok(out);
+        return Ok(Inter {
+            made: out,
+            fanned: 0,
+        });
     }
+    // final-inter-threads.4 design-checked -- the last inter-reduction runs batches where its given rows that need reduction number BACK_ROWS, 64, or more (back_spreads), the back-substitution's bound, not a bound of its own chosen among 64, 256, and 1,024 (not measured)
+    // final-inter-threads.6 design-checked -- inter_reduce takes the call's crew itself where its caller passes spread, and returns Halt; the last inter-reduction passes it, the inter-reductions between the rounds do not, not every inter-reduction spread, those between the rounds too, nor the crew taken by the callers (not measured)
+    let crew = if spread && budget.threads().get() > 1 && back_spreads(work.len()) {
+        Some(budget.crew()?)
+    } else {
+        None
+    };
     // back-substitution-time.7 design-checked -- the given rows that need reduction go by increasing leading column, not in the order made
     // Four rows of near leads sweep few columns before the band's later
     // leads.
     // call-stop-latency.18 design-checked -- the rows to reduce, the made rows the back-substitution takes, and the inter-reduction's rows are sorted by sort::keys on their leading columns above their ids, and the signature round's scan of a run spends PROBE units a position, RUN positions at a time, not sort_unstable before one spend (matrix-stop-latency.8) nor the scan unspent (not measured)
     sort::keys(&mut work, false, budget, Site::Setup, no_piece)?;
     let work = keyed_rows(&work, budget, Site::Setup)?;
+    let mut fanned = 0;
     let mut next = 0;
     while next < work.len() {
         let n = BAND.min(work.len() - next);
-        // call-stop-latency.17 design-checked -- the back-substitution's band path ticks each band and each row it takes alone, and the inter-reduction's reductions each row and band, not their ticks spent in a first loop over the rows (back-substitution-time.1) (not measured)
-        budget.tick(Site::Inter)?;
         // back-substitution-time.6 design-checked -- a band where the reducer's counts choose the dense scan for the next row, and the next row alone with the scan they choose where they choose the marked scan, each band row counted as a row of the dense scan, not a band for every four rows, nor bands only in a matrix of BAND_ENTRIES entries a row and a mean row of a 32nd of its width or more
         // A band's sweep reads every column from its least lead on, where
         // the marked scan of a sparse row in a wide matrix reads its marked
         // columns alone; martani-2012 §3.5.2 found the multiline no faster
         // on a matrix of 5 % density.
+        // final-inter-threads.5 design-checked -- the rows the counts send to the marked scan, and a row left alone, are reduced on the call's thread between the batches, not single rows in the marked scan as jobs of the batches (not measured)
         if red.marked || n == 1 {
+            // call-stop-latency.17 design-checked -- the back-substitution's band path ticks each band and each row it takes alone, and the inter-reduction's reductions each row and band, not their ticks spent in a first loop over the rows (back-substitution-time.1) (not measured)
+            budget.tick(Site::Inter)?;
             let row = red.reduce_given(work[next], out.len(), cof, budget)?;
             out.push(row);
             next += 1;
             continue;
         }
-        let band = &work[next..next + n];
-        let rows: Vec<Led> = band.iter().map(|&r| Led::Given(r)).collect();
-        let swept = red.sweep_led(&rows, budget, Site::Inter)?;
-        for (row, &r) in red.end_bands(swept).into_iter().zip(band) {
+        // final-inter-threads.2 design-checked -- a batch is the next T groups of BAND rows of the loop one thread runs, taken where the counts choose the dense scan, their results moved into the output in the order one thread takes them and each band row counted after the batch in band order, not a cursor from which each thread takes its next band, the results put in order after the threads end (pearce-2026 §2.2, as blocks-at-once-threads.5) (not measured)
+        let left = work.len() - next;
+        let claim = crew.as_deref().and_then(|crew| {
+            let (most, _) = batch_rows(left, crew.helpers() + 1);
+            let claim = crew.claim(most - 1);
+            (claim.helpers() > 0).then_some(claim)
+        });
+        let (_, rows) = batch_rows(left, claim.as_ref().map_or(1, |claim| claim.helpers() + 1));
+        let batch = &work[next..next + rows];
+        next += rows;
+        if let Some(claim) = claim {
+            fanned += red.inter_batch(claim, batch, &mut out, cof, budget)?;
+            continue;
+        }
+        // call-stop-latency.17 design-checked -- the back-substitution's band path ticks each band and each row it takes alone, and the inter-reduction's reductions each row and band, not their ticks spent in a first loop over the rows (back-substitution-time.1) (not measured)
+        budget.tick(Site::Inter)?;
+        let led: Vec<Pivot> = batch.iter().map(|&r| Pivot::Row(r)).collect();
+        let swept = red.sweep_led(&led, budget, Site::Inter)?;
+        for (row, &r) in red.end_bands(swept).into_iter().zip(batch) {
             cof.keep(budget)?;
             out.push(Reduced {
                 kept: KeepId::at(out.len()),
@@ -4354,8 +6243,7 @@ pub(crate) fn inter_reduce<F: Field, M: Format, D: Module, C: Cofactors<F, M>>(
             // back-substitution-time.10 design-checked -- each band row is counted after the sweep, in band order, by the columns from the one after its lead and the entries the budget counted since the last count, not its load's length as well, as `reduce` counts a row's load
             red.count(MonoId::at(matrix.lead(r).index() + 1), budget);
         }
-        next += n;
     }
     red.give_back(bufs);
-    Ok(out)
+    Ok(Inter { made: out, fanned })
 }

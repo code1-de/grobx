@@ -16,7 +16,7 @@ use crate::report::{Line, assert_run_counts, of, report as lines_of, run_lines, 
 fn both(text: &str, params: &Params) -> (Outcome, Vec<Line>) {
     let on = grobx::groebner(text, params).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     let mut off = params.clone();
-    off.report = false;
+    off.options.report = false;
     let off = grobx::groebner(text, &off).unwrap_or_else(|e| panic!("{e:?}\n{text}"));
     assert_eq!(
         without_report(&on),
@@ -86,10 +86,7 @@ fn assert_lift(name: &str, lines: &[Line], outcome: &Outcome) {
         .iter()
         .find(|l| l.is("text", &[("kind", "basis")]))
         .expect("the basis text");
-    assert_eq!(
-        basis.num("bytes"),
-        outcome.basis.as_deref().unwrap().len() as u64
-    );
+    assert_eq!(basis.num("bytes"), outcome.basis.len() as u64);
     for combine in of(lines, "combine") {
         for key in ["merge", "reconstruct", "crt"] {
             combine.secs(key);
@@ -98,7 +95,7 @@ fn assert_lift(name: &str, lines: &[Line], outcome: &Outcome) {
         combine.num("attempts");
         combine.num("primes");
     }
-    let basis_text = outcome.basis.as_deref().unwrap();
+    let basis_text = outcome.basis.as_str();
     let elements = if basis_text == "[]:\n" {
         0
     } else {
@@ -125,7 +122,7 @@ fn the_edge_cases() {
         let text = format!("x,y,z\n0\n{generators}\n");
         for signatures in [true, false] {
             let mut p = reported(params(0x9e));
-            p.signatures = signatures;
+            p.options.signatures = signatures;
             let (outcome, lines) = both(&text, &p);
             let name = format!("{case}, signatures {signatures}");
             assert_lift(&name, &lines, &outcome);
@@ -183,10 +180,10 @@ fn generated_systems() {
         );
 
         let mut p = reported(params(0x92));
-        p.cofactors = true;
-        p.checker = Some(CheckerMode::Exact);
+        p.options.cofactors = true;
+        p.options.derivation = true;
+        p.options.checker = Some(CheckerMode::Exact);
         let (outcome, lines) = both(&text, &p);
-        assert_eq!(outcome.certified, Some(true), "{stem}");
         assert_lift(stem, &lines, &outcome);
         assert!(
             lines[2].is("lift", &[("track", "on")]),
@@ -202,13 +199,14 @@ fn generated_systems() {
             assert_eq!(run.value("cofactors"), want, "{stem}: {run:?}");
         }
         let n = lines.len();
-        let tail: Vec<&str> = lines[n - 4..].iter().map(|l| l.kind.as_str()).collect();
-        assert_eq!(tail, ["text", "text", "check", "end"], "{stem}");
-        assert!(lines[n - 3].is("text", &[("kind", "cofactors")]));
+        let tail: Vec<&str> = lines[n - 5..].iter().map(|l| l.kind.as_str()).collect();
+        assert_eq!(tail, ["text", "text", "text", "check", "end"], "{stem}");
+        assert!(lines[n - 4].is("text", &[("kind", "cofactors")]));
         assert_eq!(
-            lines[n - 3].num("bytes"),
+            lines[n - 4].num("bytes"),
             outcome.cofactors.as_deref().unwrap().len() as u64
         );
+        assert!(lines[n - 3].is("text", &[("kind", "derivation")]));
         assert!(lines[n - 2].is("check", &[("mode", "exact"), ("verdict", "certified")]));
     }
 }

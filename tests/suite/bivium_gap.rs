@@ -4,10 +4,8 @@
 //! and the checker (`iterations/0163-bivium-gap/plan.md`, _Test code_, 2
 //! and 3).
 
-use grobx_checker::Mode;
-
 use crate::common::systems::{boolean, placed, random_sparse};
-use crate::common::{EDGE_GENERATORS, P, assert_accepted, params, run, with_cofactors};
+use crate::common::{EDGE_GENERATORS, P, checked, params, run, run_certified};
 
 /// The variables a system is placed on: past 128, where the signatures
 /// hold the inputs' leading monomials by their first variable.
@@ -29,28 +27,16 @@ fn over(text: &str, p: u64) -> String {
 }
 
 /// The call of `text` with signatures and the call without return one
-/// basis, and so does the call with cofactors, which the checker certifies
-/// in its exact mode.
+/// basis, and so does the call with the exact checker, which certifies it.
 fn agree(name: &str, text: &str, seed: u64) {
     let with = params(seed);
     let mut without = params(seed);
-    without.signatures = false;
-    let basis = run(text, &with)
-        .basis
-        .unwrap_or_else(|| panic!("{name}: a basis"));
+    without.options.signatures = false;
+    let basis = run(text, &with).basis;
     let plain = run(text, &without).basis;
-    assert_eq!(
-        plain.as_deref(),
-        Some(basis.as_str()),
-        "{name}: without signatures"
-    );
-    let outcome = run(text, &with_cofactors(seed));
-    assert_accepted(name, text, &outcome, Mode::Exact);
-    assert_eq!(
-        outcome.basis.as_deref(),
-        Some(basis.as_str()),
-        "{name}: with cofactors"
-    );
+    assert_eq!(plain, basis, "{name}: without signatures");
+    let outcome = run_certified(text, &checked(seed));
+    assert_eq!(outcome.basis, basis, "{name}: with the checker");
 }
 
 /// Test 2 (bivium-gap.1 to .6): the edge cases of `OBJECTIVES.md` on x, y,

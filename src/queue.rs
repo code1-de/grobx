@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::Stop;
+use crate::blocks;
 use crate::budget::{Budget, Site};
 use crate::id::MonoId;
 use crate::monomial::Format;
@@ -34,12 +35,19 @@ impl Queue {
     /// stands twice until a round takes it, and `pop_least` drops the
     /// repeat. A pending signature that divides another stays beside it, and
     /// the run drops a multiple of a known syzygy signature when a round
-    /// takes it (gfp-unsolved.14).
-    pub(crate) fn push<M: Format>(&mut self, table: &Table<M>, sig: Sig) {
-        self.by_degree
-            .entry(sig.degree(table))
-            .or_default()
-            .push(sig);
+    /// takes it (gfp-unsolved.14). A stop where `blocks::room` refuses the
+    /// list's growth, or a new degree's list and its entry, the queue then
+    /// as it was.
+    pub(crate) fn push<M: Format>(&mut self, table: &Table<M>, sig: Sig) -> Result<(), Stop> {
+        let degree = sig.degree(table);
+        if let Some(list) = self.by_degree.get_mut(&degree) {
+            blocks::room_for(list, 1)?;
+            list.push(sig);
+        } else {
+            blocks::room(size_of::<Sig>() + size_of::<(u32, Vec<Sig>)>())?;
+            self.by_degree.insert(degree, vec![sig]);
+        }
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -79,6 +87,7 @@ impl Queue {
         let Some((_, taken)) = self.by_degree.pop_first() else {
             return Ok(Vec::new());
         };
+        blocks::room_of::<u128>(taken.len())?;
         let mut ids: Vec<u128> = Vec::with_capacity(taken.len());
         for chunk in taken.chunks(RUN) {
             ids.extend(
@@ -90,6 +99,7 @@ impl Queue {
         }
         drop(taken);
         keys(&mut ids, false, budget, Site::Queue, no_piece)?;
+        blocks::room_of::<Sig>(ids.len())?;
         let mut distinct: Vec<Sig> = Vec::with_capacity(ids.len());
         let mut previous = None;
         for chunk in ids.chunks(RUN) {
@@ -105,6 +115,7 @@ impl Queue {
             budget.spend(chunk.len(), Site::Queue)?;
         }
         let rows = by_signature(table, order, &distinct, budget, Site::Queue)?;
+        blocks::room_of::<Sig>(rows.len())?;
         let mut out = Vec::with_capacity(rows.len());
         for chunk in rows.chunks(RUN) {
             out.extend(chunk.iter().map(|r| distinct[r.index()]));
