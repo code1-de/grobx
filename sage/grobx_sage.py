@@ -12,10 +12,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import grobx
+from sage.misc.lazy_import import lazy_import
 from sage.rings.polynomial.multi_polynomial_ideal import MPolynomialIdeal
 from sage.rings.polynomial.multi_polynomial_ring_base import MPolynomialRing_base
 from sage.rings.polynomial.multi_polynomial_sequence import PolynomialSequence
-from sage.rings.polynomial.pbori.pbori import BooleanPolynomialRing
+
+lazy_import('sage.rings.polynomial.pbori.pbori', 'BooleanPolynomialRing')
 
 if TYPE_CHECKING:
     import os
