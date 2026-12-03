@@ -92,8 +92,81 @@ fn the_header_matches_the_library() {
             offset_of!(grobx_result, error).to_string(),
         ),
         (
+            "grobx_result.report",
+            offset_of!(grobx_result, report).to_string(),
+        ),
+        (
             "grobx_result.flags",
             offset_of!(grobx_result, flags).to_string(),
+        ),
+        ("sizeof grobx_polys", size_of::<grobx_polys>().to_string()),
+        (
+            "grobx_polys.npolys",
+            offset_of!(grobx_polys, npolys).to_string(),
+        ),
+        (
+            "grobx_polys.nvars",
+            offset_of!(grobx_polys, nvars).to_string(),
+        ),
+        (
+            "grobx_polys.ends",
+            offset_of!(grobx_polys, ends).to_string(),
+        ),
+        (
+            "grobx_polys.exponents",
+            offset_of!(grobx_polys, exponents).to_string(),
+        ),
+        (
+            "grobx_polys.sizes",
+            offset_of!(grobx_polys, sizes).to_string(),
+        ),
+        (
+            "grobx_polys.limbs",
+            offset_of!(grobx_polys, limbs).to_string(),
+        ),
+        (
+            "grobx_polys.den_sizes",
+            offset_of!(grobx_polys, den_sizes).to_string(),
+        ),
+        (
+            "grobx_polys.den_limbs",
+            offset_of!(grobx_polys, den_limbs).to_string(),
+        ),
+        (
+            "sizeof grobx_polys_result",
+            size_of::<grobx_polys_result>().to_string(),
+        ),
+        (
+            "grobx_polys_result.basis",
+            offset_of!(grobx_polys_result, basis).to_string(),
+        ),
+        (
+            "grobx_polys_result.cofactors",
+            offset_of!(grobx_polys_result, cofactors).to_string(),
+        ),
+        (
+            "grobx_polys_result.stopped",
+            offset_of!(grobx_polys_result, stopped).to_string(),
+        ),
+        (
+            "grobx_polys_result.flaw",
+            offset_of!(grobx_polys_result, flaw).to_string(),
+        ),
+        (
+            "grobx_polys_result.error",
+            offset_of!(grobx_polys_result, error).to_string(),
+        ),
+        (
+            "grobx_polys_result.report",
+            offset_of!(grobx_polys_result, report).to_string(),
+        ),
+        (
+            "grobx_polys_result.flags",
+            offset_of!(grobx_polys_result, flags).to_string(),
+        ),
+        (
+            "grobx_polys_result.store",
+            offset_of!(grobx_polys_result, store).to_string(),
         ),
         ("GROBX_OK", GROBX_OK.to_string()),
         ("GROBX_SYNTAX", GROBX_SYNTAX.to_string()),

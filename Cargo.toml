@@ -86,7 +86,7 @@ members = ["python", "cli", "c", "wasm"]
 # The engine's, shared by grobx-wasm and the Python binding; step 9 bumps it
 # here (`OBJECTIVES.md`, _Harness_, `[version]`). The checker keeps its own:
 # grobx names it in `[workspace.dependencies]`, which step 9 does not bump.
-version = "0.202.1"
+version = "0.202.2"
 description ="Fast reduced Gröbner (Groebner) bases by F4 over GF(2), GF(p), and the rationals"
 edition = "2024"
 rust-version = "1.97.1"

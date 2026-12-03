@@ -279,6 +279,28 @@ raises(TypeError, lambda: grobx.groebner([1]))
 "#);
 }
 
+/// `groebner` where its input is not SymPy's: it imports no SymPy, a module
+/// named sympy that is not SymPy takes no input from the other paths, and
+/// `gens` and `modulus` are refused. `grobx/python/sympy/test_sympy.py`
+/// tests it on SymPy.
+#[test]
+fn polynomials_without_sympy() {
+    run(r#"
+import sys, types
+text = "x\n7\nx\n"
+raises(grobx.Invalid, lambda: grobx.groebner(text, gens=("x",)))
+raises(grobx.Invalid, lambda: grobx.groebner(text, modulus=7))
+raises(grobx.Invalid, lambda: grobx.groebner([1], gens=("x",)))
+raises(grobx.Invalid, lambda: grobx.groebner([1], modulus=7))
+raises(TypeError, lambda: grobx.groebner([], modulus=7))
+raises(TypeError, lambda: grobx.groebner([1]))
+grobx.groebner(text)
+assert "sympy" not in sys.modules
+sys.modules["sympy"] = types.ModuleType("sympy")
+raises(TypeError, lambda: grobx.groebner([1]))
+"#);
+}
+
 #[test]
 fn the_version_is_the_crates() {
     run(&format!(

@@ -21,6 +21,13 @@ use grobx::bridge::flint::{
 use grobx::terms::{Basis, Cofactors};
 use grobx::{CheckerMode, Error, MonomialOrder, Outcome, Params, Stop, Threads};
 
+mod polys;
+
+pub use polys::{
+    grobx_groebner_polys, grobx_polys, grobx_polys_result, grobx_polys_result_free,
+    grobx_polys_store,
+};
+
 // small-block-time.4 design-checked -- the C library sets the crate's allocator as its global allocator, not the crate setting it for every program that links it (not measured)
 #[global_allocator]
 static GLOBAL: grobx::Allocator = grobx::Allocator;

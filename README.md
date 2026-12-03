@@ -19,29 +19,15 @@ and Intel.
 It also builds for the browser, `wasm32-unknown-unknown`, as the module in `wasm/`, which
 [grobx.com/live.html](https://grobx.com/live.html) runs.
 
-## Rust
-
-```sh
-cargo add grobx
-```
-
-```rust
-let outcome = grobx::groebner("x,y\n7\nx^2+y,\nx*y-1\n", &grobx::Params::default())?;
-assert_eq!(outcome.basis, "[y^2+x,\nx*y+6,\nx^2+y]:\n");
-```
-
-The input is msolve's format: the variables on line 1, the characteristic
-on line 2, a prime below 2^64 for GF(p) or 0 for ℚ, then the generators,
-separated by commas.
-
 ## Python
 
 ```sh
 pip install grobx
 ```
 
-The wheels are for Python 3.12 and later on Linux on x86-64 and aarch64, on Windows on x86-64, and
-on macOS on Apple Silicon and Intel.
+The wheels are for Python 3.12 and later, the free-threaded 3.14t and 3.15t included, on Linux on
+x86-64 and aarch64, with glibc or musl, on Windows on x86-64 and ARM64, and on macOS on Apple
+Silicon and Intel.
 
 ```python
 import grobx
@@ -62,6 +48,33 @@ grobx.groebner([x**2 + y, x*y - 1]).basis
 ```
 
 [python/README.md](python/README.md), _python-flint_, describes the call.
+
+SymPy's `Expr`s and `Poly`s go in, and the basis comes back as `Poly`s:
+
+```python
+from sympy import symbols
+
+x, y = symbols("x y")
+grobx.groebner([x**2 + y, x*y - 1], gens=(x, y), modulus=7).basis
+# [Poly(x + y**2, x, y, modulus=7), Poly(x*y - 1, x, y, modulus=7), Poly(x**2 + y, x, y, modulus=7)]
+```
+
+[python/README.md](python/README.md), _SymPy_, describes the call.
+
+## Rust
+
+```sh
+cargo add grobx
+```
+
+```rust
+let outcome = grobx::groebner("x,y\n7\nx^2+y,\nx*y-1\n", &grobx::Params::default())?;
+assert_eq!(outcome.basis, "[y^2+x,\nx*y+6,\nx^2+y]:\n");
+```
+
+The input is msolve's format: the variables on line 1, the characteristic
+on line 2, a prime below 2^64 for GF(p) or 0 for ℚ, then the generators,
+separated by commas.
 
 ## Sage
 

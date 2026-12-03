@@ -1,5 +1,15 @@
 # What's new in grobx
 
+## 0.202.2
+
+Changes since 0.202.1. The engine is 0.202.1's: the same bases at the same speed.
+
+- **SymPy:** the Python module takes SymPy's `Expr`s and `Poly`s and returns the basis as `Poly`s.
+- **More wheels:** Linux with musl, Windows on ARM64, and the free-threaded CPython 3.14t and 3.15t.
+- **Polynomials as arrays in C:** `grobx_groebner_polys` takes polynomials as exponents and
+  GMP-style integers, and returns the basis and the cofactors the same way, for a computer algebra
+  system that keeps polynomials of its own.
+
 ## 0.202.1
 
 Changes since 0.155.1.

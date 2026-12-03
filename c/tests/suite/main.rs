@@ -35,6 +35,7 @@ mod flint;
 #[cfg(target_os = "linux")]
 mod library_path;
 mod misuse;
+mod polys;
 mod q_zero_denominator;
 #[path = "../../../tests/common/systems.rs"]
 mod systems;

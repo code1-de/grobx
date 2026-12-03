@@ -3,14 +3,15 @@
 grobx computes reduced Gröbner bases of polynomial ideals over prime fields
 GF(p), p a prime below 2^64, and over the rationals ℚ. This is its Python
 module. It takes the ideal's generators as text and returns the basis as text, takes and returns
-python-flint's polynomials, or takes Sage's polynomials and returns the basis as text.
+python-flint's or SymPy's polynomials, or takes Sage's polynomials and returns the basis as text.
 
 Over ℚ, GF(p), and GF(2), grobx is at least 10× faster than any other software.
 [grobx.com/benchmarks.html](https://grobx.com/benchmarks.html) gives the time and memory of every
 instance.
 
-The package is a wheel for CPython 3.12 and later on Linux on x86-64 and aarch64, on Windows on
-x86-64, and on macOS on Apple Silicon and Intel.
+The package is a wheel for CPython 3.12 and later, the free-threaded 3.14t and 3.15t included, on
+Linux on x86-64 and aarch64, with glibc or musl, on Windows on x86-64 and ARM64, and on macOS on
+Apple Silicon and Intel.
 
 ## Install
 
@@ -43,15 +44,19 @@ print(r.basis)
 ## The call
 
 ```python
-grobx.groebner(input, *, order=None, threads=0, seed=None, deadline=None, cancel=None,
-               memory=None, checker=None, cofactors=False, exact_reduction=False, report=False)
+grobx.groebner(input, *, order=None, gens=None, modulus=None, threads=0, seed=None, deadline=None,
+               cancel=None, memory=None, checker=None, cofactors=False, exact_reduction=False,
+               report=False, report_file=None)
 ```
 
-`input` is the instance text, or python-flint's polynomials (_python-flint_ below).
+`input` is the instance text, python-flint's polynomials (_python-flint_ below), or SymPy's (_SymPy_
+below).
 
 | Keyword | Meaning |
 |---|---|
-| `order` | `None` for the input's order, grevlex for a text; or `"grevlex"`, `"deglex"`, `"lex"`, or `"block:k1,…,km"`: grevlex blocks of k1, …, km variables and a last block of the rest |
+| `order` | `None` for the input's order, grevlex for a text and for SymPy's polynomials; or `"grevlex"`, `"deglex"`, `"lex"`, or `"block:k1,…,km"`: grevlex blocks of k1, …, km variables and a last block of the rest |
+| `gens` | The variables of SymPy's polynomials, the largest first (_SymPy_ below) |
+| `modulus` | The prime p of GF(p) for SymPy's polynomials (_SymPy_ below) |
 | `threads` | How many threads the call may use, 0 for all the machine has |
 | `seed` | The one source of every random choice, 0 to 2^64 − 1; `None` draws one |
 | `deadline` | A time limit on the whole call, in milliseconds |
@@ -69,8 +74,8 @@ asked for it:
 
 | Attribute | Meaning |
 |---|---|
-| `basis` | The basis: its text for a text, a list of polynomials for python-flint's |
-| `cofactors` | The cofactor text, or for python-flint's a list per element of a polynomial per generator, where the call asked for them |
+| `basis` | The basis: its text for a text, a list of polynomials for python-flint's, a list of `Poly`s for SymPy's |
+| `cofactors` | The cofactor text, or for polynomials a list per element of a polynomial per generator, where the call asked for them |
 | `report` | The call report, where the call asked for it |
 | `sink_error` | The first error a write to `report_file` met, else `None` |
 | `seed` | The seed the call ran under |
@@ -131,6 +136,51 @@ objects match no offset leaves the call raising `grobx.Error` at every call, wit
 never reads through an offset it has not checked. On Linux and macOS, grobx finds libflint through
 python-flint's own extension module; on Windows it opens the one `flint*.dll` beside python-flint,
 as its wheel or conda installs it.
+
+## SymPy
+
+```python
+from sympy import Poly, symbols
+import grobx
+
+x, y = symbols("x y")
+grobx.groebner([x**2 + y, x*y - 1], gens=(x, y), modulus=7).basis
+# [Poly(x + y**2, x, y, modulus=7), Poly(x*y - 1, x, y, modulus=7), Poly(x**2 + y, x, y, modulus=7)]
+
+grobx.groebner([Poly(2*x**2 + y, x, y), Poly(x*y - 1, x, y)]).basis
+# [Poly(2*x + y**2, x, y, domain='QQ'), Poly(x*y - 1, x, y, domain='QQ'), Poly(x**2 + 1/2*y, x, y, domain='QQ')]
+```
+
+`grobx.groebner` takes the generators as SymPy's `Expr`s or `Poly`s, one kind in a call. Its `basis`
+is the reduced Gröbner basis as a list of monic `Poly`s over `QQ` or `GF(p)`, in increasing order of
+their leading monomials; the zero ideal's basis is `[]`.
+
+| Input | Variables | Field |
+|---|---|---|
+| `Expr`s | `gens`, a list or tuple, the largest first; it must be given | GF(p) for `modulus=p`, else ℚ |
+| `Poly`s | Their gens, the same for all | Theirs: `ZZ` or `QQ` for ℚ, or `GF(p)` |
+
+p is a prime below 2^64. The coefficients of an `Expr` are rationals, which over GF(p) are reduced
+mod p. With `Poly`s, `gens` and `modulus` may be left out, and where given they must be the
+`Poly`s'.
+
+`order=None` is grevlex, whereas `sympy.groebner` defaults to lex and lists a basis in decreasing
+order. `order` takes grobx's names and SymPy's `"grlex"` for `"deglex"`; SymPy's inverse orders are
+not offered. With `cofactors=True`, `cofactors[i][j]` is the cofactor of generator `j` in element
+`i`, a `Poly`: element `i` is the sum over `j` of `cofactors[i][j]` times generator `j`, the
+generators as given.
+
+The polynomials reach grobx as terms in memory, with no text between, through SymPy's public
+interface. grobx does not depend on SymPy, and imports it only where it is given its polynomials;
+SymPy 1.13 and later work. The call's `deadline` and `memory` bound grobx's computation, not the
+conversion of the polynomials in Python.
+
+The call raises `TypeError` for no polynomial, another type, `Expr`s and `Poly`s together, or
+`Poly`s of two sets of gens or two fields; `grobx.Invalid` for another field or a coefficient
+outside it, `Expr`s without `gens`, what is no polynomial in `gens`, a `gens` or `modulus` that is
+not the `Poly`s', and what grobx refuses, such as a modulus that is no prime; and `grobx.Stopped`
+where a bound stopped the call. `gens` or `modulus` with a text or python-flint's polynomials raises
+`grobx.Invalid`. The zero ideal is given as `[sympy.Poly(0, x)]`.
 
 ## Sage
 

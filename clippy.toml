@@ -1,1 +1,3 @@
 too-many-lines-threshold = 200
+# A proper name, which doc_markdown takes for an item; ".." keeps its own list.
+doc-valid-idents = ["SymPy", ".."]

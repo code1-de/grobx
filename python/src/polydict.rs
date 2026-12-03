@@ -5,14 +5,13 @@
 //! negative exponent into that dict, so every term is checked.
 
 use grobx_core::terms::{Coefficient, Instance, TermSource};
-use pyo3::exceptions::PyOverflowError;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::iter::BoundDictIterator;
-use pyo3::types::{PyBytes, PyDict, PyType};
+use pyo3::types::{PyDict, PyType};
 
+use crate::dicts::{Generator, exponents, limbs_of};
 use crate::sage::{characteristic, two_rings};
-use crate::{in_generator, invalid};
 
 const MODULE: &str = "sage.rings.polynomial.multi_polynomial_element";
 const TYPE: &str = "MPolynomial_polydict";
@@ -128,72 +127,5 @@ impl TermSource for PolydictTerms<'_, '_> {
         };
         exponents(&key, out, self.generator)?;
         Ok(Some(read))
-    }
-}
-
-/// A polynomial of the call: its index among the generators, from 0.
-#[derive(Clone, Copy)]
-struct Generator<'a, 'py> {
-    index: usize,
-    poly: &'a Bound<'py, PyAny>,
-}
-
-impl Generator<'_, '_> {
-    /// `grobx.Invalid` with `message`, which this generator causes.
-    fn refused(self, py: Python<'_>, message: &str) -> PyErr {
-        invalid(py, in_generator(message, self.index, self.poly))
-    }
-}
-
-/// Writes the exponents `key`, an `ETuple` of a term of `generator`, into
-/// `out`, one per variable.
-fn exponents(key: &Bound<'_, PyAny>, out: &mut [u64], generator: Generator) -> PyResult<()> {
-    let py = key.py();
-    let len = key.len()?;
-    if len != out.len() {
-        return Err(generator.refused(
-            py,
-            &format!(
-                "a term of {len} exponents in a ring of {n} variables",
-                n = out.len()
-            ),
-        ));
-    }
-    for (o, e) in out.iter_mut().zip(key.try_iter()?) {
-        let e: i64 = e?.extract()?;
-        *o = u64::try_from(e).map_err(|_| {
-            generator.refused(py, &format!("a term holds the negative exponent {e}"))
-        })?;
-    }
-    Ok(())
-}
-
-/// Fills `limbs` with the magnitude of the integer `v`, little-endian 64-bit
-/// limbs, and returns whether `v` is negative.
-fn limbs_of(v: &Bound<'_, PyAny>, limbs: &mut Vec<u64>) -> PyResult<bool> {
-    let py = v.py();
-    limbs.clear();
-    match v.extract::<i64>() {
-        Ok(small) => {
-            limbs.push(small.unsigned_abs());
-            Ok(small < 0)
-        }
-        Err(e) if e.is_instance_of::<PyOverflowError>(py) => {
-            let int = v.call_method0(intern!(py, "__index__"))?;
-            let magnitude = int.call_method0(intern!(py, "__abs__"))?;
-            let bits: usize = magnitude
-                .call_method0(intern!(py, "bit_length"))?
-                .extract()?;
-            let bytes = magnitude
-                .call_method1(
-                    intern!(py, "to_bytes"),
-                    (bits.div_ceil(64) * size_of::<u64>(), intern!(py, "little")),
-                )?
-                .cast_into::<PyBytes>()?;
-            let (chunks, _) = bytes.as_bytes().as_chunks();
-            limbs.extend(chunks.iter().map(|&c| u64::from_le_bytes(c)));
-            int.lt(0)
-        }
-        Err(e) => Err(e),
     }
 }

@@ -7,7 +7,8 @@ requires-python = ">=3.12"
 dependencies = []
 
 [dependency-groups]
-dev = ["pytest>=9.1.1", "python-flint>=0.9"]
+# SymPy for the type check alone: the stub in ../typings/ names its types beside python-flint's.
+dev = ["pytest>=9.1.1", "python-flint>=0.9", "sympy>=1.13"]
 
 [tool.uv]
 package = false
@@ -36,8 +37,8 @@ ignore = [
 typeCheckingMode = "strict"
 venvPath = "."
 venv = ".venv"
-# typings/ holds the type stub of grobx's extension module, which is built from ../: no source stands beside it.
-stubPath = "typings"
+# ../typings/ holds the type stub of grobx's extension module, which is built from ../: no source stands beside it.
+stubPath = "../typings"
 reportMissingModuleSource = "none"
 # ../ holds grobx_probe.py, which layout.py imports; the repo's pyproject.toml checks it.
 extraPaths = [".."]

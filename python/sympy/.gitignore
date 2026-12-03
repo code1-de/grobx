@@ -1,0 +1,2 @@
+# uv sync's lock of the check's environment; the test runs with --no-project, on versions of its own.
+uv.lock

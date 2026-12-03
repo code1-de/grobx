@@ -21,10 +21,12 @@ use pyo3::types::{PyDict, PyList, PyString, PyType};
 use pyo3::{ffi, intern};
 
 use crate::probe::{
-    HEADER, Kind, LayoutModule, basic_size, detect, items, layout_of_type, probe_params, table,
-    type_name, word, word_inside,
+    HEADER, Kind, LayoutModule, basic_size, detect, layout_of_type, probe_params, table, type_name,
+    word, word_inside,
 };
-use crate::{Answer, completed, failure, in_generator, interruptible, invalid, raised, written};
+use crate::{
+    Answer, completed, failure, in_generator, interruptible, invalid, no_cofactors, raised, written,
+};
 
 /// The layout's detection.
 const LAYOUT: LayoutModule = LayoutModule {
@@ -66,15 +68,14 @@ struct Layout {
 /// first call found no layout of the type.
 pub(crate) fn groebner<'py>(
     py: Python<'py>,
-    polys: &Bound<'py, PyAny>,
+    polys: &[Bound<'py, PyAny>],
     order: Option<MonomialOrder>,
     params: impl FnOnce(MonomialOrder) -> PyResult<Params>,
 ) -> PyResult<Answer> {
-    let polys = items(polys).map_err(|_| PyTypeError::new_err(not_flint(&polys.get_type())))?;
     let Some(first) = polys.first() else {
         return Err(PyTypeError::new_err(
-            "groebner takes at least one polynomial, whose context names the ring; the zero \
-             ideal is [ctx.from_dict({})]",
+            "groebner takes at least one polynomial, whose context or gens name the ring; the \
+             zero ideal is [ctx.from_dict({})] for python-flint and [sympy.Poly(0, x)] for SymPy",
         ));
     };
     let ty = first.get_type();
@@ -91,7 +92,7 @@ pub(crate) fn groebner<'py>(
         |reason| failure(py, reason),
     )?
     .ok_or_else(|| PyTypeError::new_err(in_generator(&not_flint(&ty), 0, first)))?;
-    let computed = compute(py, layout, &ty, &polys, |own| {
+    let computed = compute(py, layout, &ty, polys, |own| {
         if let Some(order) = order
             && order != own
         {
@@ -111,10 +112,12 @@ pub(crate) fn groebner<'py>(
     })
 }
 
-/// The message of an input or a generator of the type `ty`.
-fn not_flint(ty: &Bound<'_, PyType>) -> String {
+/// The message of an input or a generator of the type `ty`, which no path of
+/// `grobx.groebner` takes.
+pub(crate) fn not_flint(ty: &Bound<'_, PyType>) -> String {
     format!(
-        "groebner takes an instance text or python-flint's nmod_mpoly or fmpq_mpoly, not {name}",
+        "groebner takes an instance text, python-flint's nmod_mpoly or fmpq_mpoly, or SymPy's \
+         Poly or Expr, not {name}",
         name = type_name(ty)
     )
 }
@@ -264,9 +267,7 @@ fn compute<'py>(
         out.push(b);
     }
     let cofactors = match &outcome.cofactors {
-        None if params.options.cofactors => {
-            return Err(failure(py, "the call returned no cofactors".to_string()));
-        }
+        None if params.options.cofactors => return Err(no_cofactors(py)),
         None => None,
         Some(matrix) => {
             let mut rows = Vec::with_capacity(matrix.rows());

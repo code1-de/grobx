@@ -18,21 +18,22 @@ use std::ffi::{c_int, c_void};
 use std::path::PathBuf;
 use std::ptr;
 
-use grobx_core::terms::{Basis, Coefficient, Cofactors, Element, Instance, TermSink, TermSource};
-use grobx_core::{Error as CoreError, MonomialOrder};
+use grobx_core::MonomialOrder;
+use grobx_core::terms::{Coefficient, Instance, TermSource};
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyTuple, PyType};
+use pyo3::types::{PyDict, PyType};
 use pyo3::{ffi, intern};
 
+use crate::dicts::{elements, int_of};
 use crate::probe::{
     Kind, LayoutModule, WORD, basic_size, detect, items, layout_of_type, probe_params, table,
     type_name, word, word_inside,
 };
 use crate::{
-    Cancel, SageAnswer, call_params, checker_mode, in_generator, interruptible, polydict, raised,
-    sage_answer, written,
+    Cancel, SageAnswer, call_params, characteristic_of, checker_mode, in_generator, interruptible,
+    polydict, raised, sage_answer, written,
 };
 
 /// The layout's detection.
@@ -213,15 +214,7 @@ pub(crate) fn characteristic(ring: &Bound<'_, PyAny>) -> PyResult<u64> {
             "groebner_sage takes polynomials over QQ or GF(p), not over {base}"
         )));
     }
-    let value = base.call_method0(intern!(py, "characteristic"))?;
-    value.extract().map_err(|_| {
-        raised(
-            py,
-            &CoreError::Characteristic {
-                value: value.to_string(),
-            },
-        )
-    })
+    characteristic_of(&base.call_method0(intern!(py, "characteristic"))?)
 }
 
 /// The layout `entry`, a `layout.Layout`, of polynomials of `ty`: its
@@ -297,114 +290,6 @@ fn layout_of(py: Python<'_>, ty: &Bound<'_, PyType>, entry: &Bound<'_, PyAny>) -
         }
     }
     Ok(layout)
-}
-
-/// The elements of `basis` in its order: of each a dict from a term's tuple
-/// of exponents to its coefficient, a residue over GF(p) and an integer
-/// over Q, which Sage's ring takes as a polynomial.
-pub(crate) fn elements<'py>(py: Python<'py>, basis: &Basis) -> PyResult<Bound<'py, PyList>> {
-    dicts(py, basis.elements(), None)
-}
-
-/// The rows of `matrix`: per element of the basis the list of its cofactors,
-/// one per generator, each a dict as `elements` gives an element, a
-/// coefficient over Q a `fractions.Fraction`.
-pub(crate) fn cofactor_rows<'py>(
-    py: Python<'py>,
-    matrix: &Cofactors,
-) -> PyResult<Bound<'py, PyList>> {
-    let fraction = py
-        .import(intern!(py, "fractions"))?
-        .getattr(intern!(py, "Fraction"))?;
-    let rows = PyList::empty(py);
-    for i in 0..matrix.rows() {
-        let row = (0..matrix.columns()).filter_map(|j| matrix.entry(i, j));
-        rows.append(dicts(py, row, Some(&fraction))?)?;
-    }
-    Ok(rows)
-}
-
-/// A dict per polynomial of `polys`, as `DictSink` writes one.
-fn dicts<'py, 'a>(
-    py: Python<'py>,
-    polys: impl Iterator<Item = Element<'a>>,
-    fraction: Option<&Bound<'py, PyAny>>,
-) -> PyResult<Bound<'py, PyList>> {
-    let mut sink = DictSink {
-        py,
-        out: PyList::empty(py),
-        element: PyDict::new(py),
-        fraction: fraction.cloned(),
-    };
-    for poly in polys {
-        poly.write(&mut sink)?;
-    }
-    Ok(sink.out)
-}
-
-/// The list `dicts` fills, and the dict of the polynomial being written.
-struct DictSink<'py> {
-    py: Python<'py>,
-    out: Bound<'py, PyList>,
-    element: Bound<'py, PyDict>,
-    /// `fractions.Fraction` for cofactors; None for a basis, whose
-    /// coefficients are integers.
-    fraction: Option<Bound<'py, PyAny>>,
-}
-
-impl TermSink for DictSink<'_> {
-    type Error = PyErr;
-
-    fn begin(&mut self, _terms: usize) -> PyResult<()> {
-        self.element = PyDict::new(self.py);
-        Ok(())
-    }
-
-    fn term(&mut self, exponents: &[u32], coefficient: Coefficient<'_>) -> PyResult<()> {
-        let py = self.py;
-        let coefficient = match coefficient {
-            Coefficient::Residue(residue) => residue.into_pyobject(py)?.into_any(),
-            Coefficient::Integer {
-                negative,
-                magnitude,
-            } => int_of(py, negative, magnitude)?,
-            Coefficient::Rational {
-                negative,
-                numerator,
-                denominator,
-            } => {
-                let Some(fraction) = &self.fraction else {
-                    return Err(PyRuntimeError::new_err(
-                        "grobx: a basis holds a fraction, where its coefficients are integers",
-                    ));
-                };
-                fraction.call1((
-                    int_of(py, negative, numerator)?,
-                    int_of(py, false, denominator)?,
-                ))?
-            }
-        };
-        self.element
-            .set_item(PyTuple::new(py, exponents)?, coefficient)
-    }
-
-    fn end(&mut self) -> PyResult<()> {
-        self.out.append(&self.element)
-    }
-}
-
-/// The Python int `±magnitude`, little-endian 64-bit limbs.
-fn int_of<'py>(py: Python<'py>, negative: bool, magnitude: &[u64]) -> PyResult<Bound<'py, PyAny>> {
-    let int = if let [limb] = magnitude {
-        limb.into_pyobject(py)?.into_any()
-    } else {
-        let bytes: Vec<u8> = magnitude.iter().flat_map(|l| l.to_le_bytes()).collect();
-        py.get_type::<PyInt>().call_method1(
-            intern!(py, "from_bytes"),
-            (PyBytes::new(py, &bytes), intern!(py, "little")),
-        )?
-    };
-    if negative { int.neg() } else { Ok(int) }
 }
 
 /// The instance of `polys`, at least one, through `layout`, the layout of

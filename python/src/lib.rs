@@ -20,12 +20,15 @@ use pyo3::types::{PyBool, PyList, PyString, PyType};
 use pyo3::{ffi, intern};
 
 use crate::interrupt::interruptible;
+use crate::probe::items;
 
+mod dicts;
 mod flint;
 mod interrupt;
 mod polydict;
 mod probe;
 mod sage;
+mod sympy;
 
 // small-block-time.4 design-checked -- the Python module sets the crate's allocator as its global allocator, not the crate setting it for every program that links it (not measured)
 #[global_allocator]
@@ -75,11 +78,12 @@ impl Cancel {
 #[pyclass(name = "Result", module = "grobx", frozen)]
 struct Answer {
     /// The basis in the input's kind: the canonical basis text for a text,
-    /// a list of polynomials of their context for python-flint's.
+    /// a list of polynomials of their context for python-flint's, a list of
+    /// `Poly`s for SymPy's `Poly`s and `Expr`s.
     // f4-gfp.54 design-checked -- the basis and cofactor texts become Python strings inside the call, and every read returns the same object, not a copy made at each read (not measured)
     #[pyo3(get)]
     basis: Py<PyAny>,
-    /// The cofactors where the call asked for them, in the input's kind: the
+    /// The cofactors where the call asked for them, as the basis comes: the
     /// cofactor text, or a list per element of a polynomial per generator.
     #[pyo3(get)]
     cofactors: Option<Py<PyAny>>,
@@ -99,14 +103,14 @@ struct Answer {
 /// What `grobx.groebner_sage` returns.
 #[pyclass(name = "SageResult", module = "grobx", frozen)]
 struct SageAnswer {
-    /// The basis as `sage::elements` gives it, made inside the call; None
+    /// The basis as `dicts::elements` gives it, made inside the call; None
     /// where a bound stopped the run or the checker rejected the result.
     #[pyo3(get)]
     basis: Option<Py<PyList>>,
     /// "deadline", "cancel", or "memory" where a bound stopped the run.
     #[pyo3(get)]
     stopped: Option<&'static str>,
-    /// The cofactors as `sage::cofactor_rows` gives them where the call
+    /// The cofactors as `dicts::cofactor_rows` gives them where the call
     /// asked for them and holds a basis.
     #[pyo3(get)]
     cofactors: Option<Py<PyList>>,
@@ -128,11 +132,14 @@ struct SageAnswer {
 }
 
 /// The reduced Gröbner basis of `input` (`OBJECTIVES.md`, _Measurement_
-/// and _Call parameters_): an instance text, or python-flint's polynomials
-/// (`flint::groebner`). `order` None is the input's order: grevlex for a
-/// text, the context's for python-flint's polynomials. A text takes
+/// and _Call parameters_): an instance text, python-flint's polynomials
+/// (`flint::groebner`), or SymPy's `Poly`s or `Expr`s (`sympy::groebner`).
+/// `order` None is the input's order: grevlex for a text and for SymPy's,
+/// the context's for python-flint's polynomials. A text takes
 /// "grevlex", "deglex", "lex", or a block order "block:k1,…,km", as the
-/// core's `MonomialOrder::from_str` says. In lex the grevlex basis of a
+/// core's `MonomialOrder::from_str` says, and SymPy's polynomials "grlex"
+/// for "deglex" too. `gens`, the variables, and `modulus`, the prime of
+/// GF(p), are for SymPy's polynomials alone. In lex the grevlex basis of a
 /// zero-dimensional ideal of degree at
 /// most 65535 is changed to lex by FGLM, and otherwise F4 runs in lex. The
 /// characteristic is a prime below 2^64, or 0 for Q, where the basis is
@@ -149,9 +156,9 @@ struct SageAnswer {
 /// or never returns leaves its report so far, a raising call's ending with
 /// its `error` line.
 #[pyfunction]
-#[pyo3(signature = (input, *, order=None, threads=0, seed=None, deadline=None, cancel=None,
-                    memory=None, checker=None, cofactors=false, exact_reduction=false, report=false,
-                    report_file=None))]
+#[pyo3(signature = (input, *, order=None, gens=None, modulus=None, threads=0, seed=None,
+                    deadline=None, cancel=None, memory=None, checker=None, cofactors=false,
+                    exact_reduction=false, report=false, report_file=None))]
 #[allow(
     clippy::too_many_arguments,
     reason = "the keywords of grobx.groebner, which pyo3 takes as one argument each"
@@ -160,6 +167,8 @@ fn groebner(
     py: Python<'_>,
     input: &Bound<'_, PyAny>,
     order: Option<&str>,
+    gens: Option<Bound<'_, PyAny>>,
+    modulus: Option<Bound<'_, PyAny>>,
     threads: usize,
     seed: Option<u64>,
     deadline: Option<u64>,
@@ -171,10 +180,23 @@ fn groebner(
     report: bool,
     report_file: Option<PathBuf>,
 ) -> PyResult<Answer> {
-    let order: Option<MonomialOrder> = order
-        .map(str::parse)
-        .transpose()
-        .map_err(|e| raised(py, &e))?;
+    // SymPy's input alone has `gens` and `modulus`, and an order name of its
+    // own, so every other input's order is read once its kind is known.
+    let parsed = || {
+        order
+            .map(str::parse::<MonomialOrder>)
+            .transpose()
+            .map_err(|e| raised(py, &e))
+    };
+    let sympy_alone = || {
+        if gens.is_none() && modulus.is_none() {
+            return Ok(());
+        }
+        Err(invalid(
+            py,
+            "gens and modulus: for SymPy's polynomials alone".to_string(),
+        ))
+    };
     let checker = checker.map(|c| checker_mode(&c)).transpose()?;
     let params = |order: MonomialOrder| {
         let mut params = call_params(
@@ -193,9 +215,23 @@ fn groebner(
         Ok(params)
     };
     let Ok(text) = input.cast::<PyString>() else {
-        return flint::groebner(py, input, order, params);
+        let polys =
+            items(input).map_err(|_| PyTypeError::new_err(flint::not_flint(&input.get_type())))?;
+        if let Some(first) = polys.first() {
+            if sympy::is_sympy(first)? {
+                let ring = sympy::Keywords {
+                    gens,
+                    modulus,
+                    order,
+                };
+                return sympy::groebner(py, &polys, ring, params);
+            }
+            sympy_alone()?;
+        }
+        return flint::groebner(py, &polys, parsed()?, params);
     };
-    let mut params = params(order.unwrap_or(MonomialOrder::Grevlex))?;
+    sympy_alone()?;
+    let mut params = params(parsed()?.unwrap_or(MonomialOrder::Grevlex))?;
     let text = text.to_str()?;
     // f4-gfp.33 practice-checked: releasing the GIL -- the call releases the GIL while it computes, so another Python thread can raise the flag
     let called = interruptible(py, &mut params, |params| grobx_core::groebner(text, params))?;
@@ -323,10 +359,10 @@ fn sage_answer(
                     ));
                 }
                 None => None,
-                Some(matrix) => Some(sage::cofactor_rows(py, matrix)?.unbind()),
+                Some(matrix) => Some(dicts::cofactor_rows(py, matrix)?.unbind()),
             };
             Ok(SageAnswer {
-                basis: Some(sage::elements(py, &outcome.basis)?.unbind()),
+                basis: Some(dicts::elements(py, &outcome.basis)?.unbind()),
                 cofactors,
                 certified: params.options.checker.map(|_| true),
                 ..without_basis(outcome.report, outcome.sink_error)
@@ -522,6 +558,24 @@ fn raised(py: Python<'_>, e: &CoreError) -> PyErr {
     }
 }
 
+/// The characteristic the Python int `value` names, `grobx.Invalid` past
+/// 2^64, as the core refuses a number that is no prime.
+fn characteristic_of(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    value.extract().map_err(|_| {
+        raised(
+            value.py(),
+            &CoreError::Characteristic {
+                value: value.to_string(),
+            },
+        )
+    })
+}
+
+/// The error of a call that asked for cofactors and got none.
+fn no_cofactors(py: Python<'_>) -> PyErr {
+    failure(py, "the call returned no cofactors".to_string())
+}
+
 /// `grobx.Invalid` with `message`: what the caller passed.
 fn invalid(py: Python<'_>, message: String) -> PyErr {
     match errors_of(py) {
@@ -585,7 +639,9 @@ fn variant(e: &CoreError) -> &'static str {
 }
 
 // trace-replay.14 design-checked -- the wrapper exposes neither grobx::learn nor grobx::replay, not keywords of grobx.groebner for the trace mode (not measured)
-#[pymodule]
+// The module's state is PyOnceLock and frozen classes, and a call computes on a thread of its own and stops by
+// the engine's atomic flag, so a free-threaded CPython keeps its GIL off on import.
+#[pymodule(gil_used = false)]
 fn grobx(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let py = m.py();
     let errors = ERRORS.get_or_try_init(py, || errors(py))?;

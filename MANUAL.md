@@ -7,12 +7,13 @@ interface, the library `grobxc` and its header `grobx.h`. All
 four take the ideal's generators as text and return the basis as text.
 The crate, the Python module, and the C interface take FLINT's polynomials too (_FLINT_ below),
 and the crate the generators as terms (_Terms_ below).
+The Python module takes SymPy's polynomials as well (_SymPy_ below).
 The Maple package `Grobx` runs the command-line program (_Maple_ below).
 The Sage module `grobx_sage` calls the Python module (_Sage_ below).
 The WebAssembly module `grobx-wasm` runs the crate in a web page (_Browser_ below).
 
 grobx runs on Linux on x86-64 and aarch64, on Windows on x86-64, and on macOS on Apple Silicon
-and Intel.
+and Intel; its Python module also on Linux with musl and on Windows on ARM64.
 The call report reads the process's peak from `/proc/self/status` on
 Linux, by `getrusage` on macOS, and as the peak working set on Windows,
 and its `end` line holds no resident-set field where the system gives
@@ -208,16 +209,20 @@ r = grobx.groebner("x,y,z\n0\nx+y+z,\nx*y+y*z+z*x,\nx*y*z-1\n")
 r.basis    # '[x+y+z,\ny^2+y*z+z^2,\nz^3-1]:\n'
 ```
 
-`grobx.groebner(input, *, order=None, threads=0, seed=None, deadline=None, cancel=None,
-memory=None, checker=None, cofactors=False, exact_reduction=False, report=False, report_file=None)`
-takes the instance text, or python-flint's polynomials (_FLINT_ below), and the order and the fields
+`grobx.groebner(input, *, order=None, gens=None, modulus=None, threads=0, seed=None,
+deadline=None, cancel=None, memory=None, checker=None, cofactors=False, exact_reduction=False,
+report=False, report_file=None)`
+takes the instance text, python-flint's polynomials (_FLINT_ below), or SymPy's (_SymPy_ below), and
+the order and the fields
 of `Options` (_Rust_ above) as keywords. Every parameter but `input` is a keyword, and
 `seed=None` draws one, as `Params::default()` does. Where a keyword's type
 differs from the field's:
 
 | Keyword | Type |
 |---|---|
-| `order` | `str`, the order's name (_Monomial orders_ below), or `None` for the input's order: grevlex for a text, the context's for python-flint's polynomials |
+| `order` | `str`, the order's name (_Monomial orders_ below), or `None` for the input's order: grevlex for a text and for SymPy's polynomials, the context's for python-flint's |
+| `gens` | a `list` or `tuple` of SymPy's symbols, or `None`; for SymPy's polynomials alone |
+| `modulus` | a prime as an `int`, or `None`; for SymPy's polynomials alone |
 | `threads` | `int`; 0 is all the machine has |
 | `seed` | `int`, 0 to 2^64 − 1, or `None` |
 | `deadline` | `int` in milliseconds, or `None` |
@@ -238,9 +243,9 @@ raise `cancel`. `grobx.Cancel()` has the methods of `Cancel`.
 
 The call returns a `grobx.Result`, which always holds a basis, one the checker accepted where the
 call asked for it. Its read-only attributes are `basis`, `cofactors`, `report`, and `sink_error`,
-and `seed`, the seed the call ran under. `basis` and `cofactors` are in the input's kind: texts for
-a text, and for python-flint's polynomials a list of polynomials, and for the cofactors a list per
-element of a polynomial per generator.
+and `seed`, the seed the call ran under. `basis` and `cofactors` are texts for a text, and for
+python-flint's and SymPy's polynomials a list of polynomials, for SymPy's `Poly`s, and for the
+cofactors a list per element of a polynomial per generator.
 
 The call makes `basis` and `cofactors` `str`s after the core's call has returned, outside its
 bounds, a long one by `text::hand_over`, so that the call's peak holds each text about once.
@@ -488,6 +493,46 @@ raises it. Each of the three takes NULL and does nothing, and
 
 `grobx_version()` returns the crate version, a static NUL-terminated text.
 
+`grobx_groebner_polys(&gens, characteristic, &params, &result)` computes the basis of
+polynomials a caller holds as flat arrays, with no text between, for a computer algebra
+system that keeps polynomials of its own. A `grobx_polys` holds `npolys` polynomials on `nvars`
+variables, the first the largest in every order, as the instance of terms does (_Terms_
+below). Polynomial k is the terms from `ends[k-1]` (0 for k = 0) up to `ends[k]`; term t's
+exponents are `exponents[t*nvars]`, …, and its coefficient `numerator/denominator`, each
+integer as GMP's `mpz` holds it: `sizes[t]` the numerator's limb count with its sign, 0 for
+zero, and its magnitude the next `|sizes[t]|` 64-bit limbs of `limbs`, little-endian, back to
+back. `den_sizes` and `den_limbs` hold the denominators so; `den_sizes` NULL is 1 for every
+term. A caller on GMP copies `_mp_size` and `_mp_d` as they stand.
+
+`characteristic` is a prime below 2^64 or 0 for ℚ. A coefficient is any integer or fraction in
+either; over GF(p) it is reduced mod p. The order is `params`'s, so giac's double revlex, two
+grevlex blocks, is `GROBX_BLOCK` with `blocks` `{k}`. The call writes a `grobx_polys_result`:
+`basis`, the reduced basis as a `grobx_polys` of the same layout, over GF(p) monic with each
+coefficient its residue, over ℚ integers with no common factor and `den_sizes` NULL; under
+`GROBX_COFACTORS` `cofactors`, a polynomial per generator in each row, row after row, the entry
+of row i and column j at `i*ngens + j`, over ℚ in lowest terms with `den_sizes`; and
+`stopped`, `flaw`, `error`, `report`, and `flags` as `grobx_result`'s. Its arrays are the
+library's until `grobx_polys_result_free(&result)`, which frees them and the texts, sets each
+pointer NULL and each count 0, and frees nothing a second time. The status is
+`grobx_groebner`'s; `GROBX_ARGUMENT` also refuses a NULL array that holds elements, `ends`
+that decrease, a negative denominator size, and counts past `size_t`, a denominator 0 is
+`GROBX_NO_INVERSE`, and a coefficient of the result past `INT32_MAX` limbs `GROBX_SIZE`.
+
+```c
+/* x0^2 - 2 and x0*x1 - 1 over Q */
+const size_t ends[] = {2, 4};
+const uint32_t exponents[] = {2, 0, 0, 0, 1, 1, 0, 0};
+const int32_t sizes[] = {1, -1, 1, -1};
+const uint64_t limbs[] = {1, 2, 1, 1};
+const grobx_polys gens = {2, 2, ends, exponents, sizes, limbs, NULL, NULL};
+grobx_params p = grobx_params_new(GROBX_GREVLEX, 1, 1);
+grobx_polys_result r;
+int status = grobx_groebner_polys(&gens, 0, &p, &r);
+/* status GROBX_OK, r.basis [x0-2*x1, 2*x1^2-1]: r.basis.ends {2, 4},
+   r.basis.sizes {1, -1, 1, -1}, r.basis.limbs {1, 2, 2, 1} */
+grobx_polys_result_free(&r);
+```
+
 `grobx_flint.h` computes the bases of FLINT's polynomials in place of texts (_FLINT_ below).
 
 ### Maple
@@ -622,6 +667,27 @@ beneath, `grobx_groebner_nmod_mpoly`, `grobx_basis_len`, `grobx_basis_write_nmod
 cofactors they write. `c/tests/flint/`'s `make` builds and runs the header's test against the
 system's FLINT.
 
+### SymPy
+
+grobx's Python module takes SymPy's `Expr`s and `Poly`s by `grobx.groebner`, whose `basis` is then a
+list of monic `Poly`s over `QQ` or `GF(p)` in increasing order of their leading monomials, the zero
+ideal's none. It imports SymPy only where it is given its polynomials:
+
+```python
+import grobx
+from sympy import symbols
+x, y = symbols("x y")
+grobx.groebner([x**2 + y, x*y - 1], gens=(x, y), modulus=7).basis
+# [Poly(x + y**2, x, y, modulus=7), Poly(x*y - 1, x, y, modulus=7), Poly(x**2 + y, x, y, modulus=7)]
+```
+
+`python/sympy/terms.py`, which the extension module holds, runs at the first call whose input is
+SymPy's. It reads each generator's terms through SymPy's public interface, and the call reads them
+into a `terms::Instance` (_Terms_ above) with no text between; the basis and the cofactors come back
+as terms, of which it makes the `Poly`s, over ℚ each element divided by its leading integer and its
+cofactors with it. `python/README.md`, _SymPy_, describes the call: its variables, fields, orders,
+and errors. `make test` in `python/sympy/` runs `test_sympy.py` against SymPy.
+
 ### Browser
 
 The workspace member `grobx-wasm`, in `wasm/`, builds the crate for a web page:
@@ -667,7 +733,7 @@ string is the generator's own writing:
   (_Terms_ below); a FLINT polynomial with an exponent past 2^63 − 1, which the call cannot read,
   stands as `(an exponent past 2^63 - 1)`;
 - `grobx::flint` and the Python module's polynomials: the polynomial as `flint-mpoly`, python-flint,
-  or Sage writes it.
+  SymPy, or Sage writes it.
 
 The Python module's own refusals of a generator, such as one of another ring, name it the same way.
 

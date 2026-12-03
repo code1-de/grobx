@@ -1,5 +1,5 @@
-# The types of grobx's Python module, built from ../.., for this directory's type check alone: a stub shipped in
-# grobx's wheel would make the wheel a package around the module.
+# The types of grobx's Python module, built from .., for the type checks of ../flint and ../sympy alone: a stub
+# shipped in grobx's wheel would make the wheel a package around the module.
 
 from collections.abc import Iterable
 from fractions import Fraction
@@ -7,6 +7,7 @@ from os import PathLike
 from typing import overload
 
 from flint import fmpq_mpoly, nmod_mpoly
+from sympy import Basic, Expr, Poly
 
 __version__: str
 
@@ -95,6 +96,24 @@ def groebner[P: (nmod_mpoly, fmpq_mpoly)](
     report: bool = False,
     report_file: str | PathLike[str] | None = None,
 ) -> Result[list[P], list[list[P]]]: ...
+@overload
+def groebner(
+    input: Iterable[Expr | Poly],
+    *,
+    order: str | None = None,
+    gens: list[Basic] | tuple[Basic, ...] | None = None,
+    modulus: int | None = None,
+    threads: int = 0,
+    seed: int | None = None,
+    deadline: int | None = None,
+    cancel: Cancel | None = None,
+    memory: int | None = None,
+    checker: float | None = None,
+    cofactors: bool = False,
+    exact_reduction: bool = False,
+    report: bool = False,
+    report_file: str | PathLike[str] | None = None,
+) -> Result[list[Poly], list[list[Poly]]]: ...
 
 # Sage's MPolynomial_libsingular and MPolynomial_polydict, which this directory's environment does not install.
 def groebner_sage(

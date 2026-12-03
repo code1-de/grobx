@@ -161,6 +161,77 @@ bool grobx_cancel_is_set(const grobx_cancel *cancel);
 /* Frees the flag. NULL frees nothing. */
 void grobx_cancel_free(grobx_cancel *cancel);
 
+/* Polynomials as flat arrays, for a caller that holds its own: npolys
+ * polynomials on nvars variables, variable 0 the largest in every order.
+ * Polynomial k is the terms ends[k-1] (0 for k = 0) up to ends[k], so the
+ * terms are ends[npolys-1] in all. Term t has the exponents
+ * exponents[t*nvars], ..., exponents[t*nvars + nvars-1] and the coefficient
+ * numerator/denominator. Each is an integer as GMP's mpz holds it: sizes[t]
+ * is the numerator's limb count with its sign, 0 for zero, and its
+ * magnitude the next |sizes[t]| limbs of `limbs`, little-endian, the terms'
+ * magnitudes back to back. den_sizes and den_limbs hold the denominators so,
+ * their sign the numerator's and each size 0 or above; den_sizes NULL is the
+ * denominator 1 for every term. A
+ * pointer to no element may be NULL. */
+typedef struct grobx_polys {
+    size_t npolys;
+    size_t nvars;
+    const size_t *ends;
+    const uint32_t *exponents;
+    const int32_t *sizes;
+    const uint64_t *limbs;
+    const int32_t *den_sizes;
+    const uint64_t *den_limbs;
+} grobx_polys;
+
+/* What grobx_polys_result_free frees of a grobx_polys_result. */
+typedef struct grobx_polys_store grobx_polys_store;
+
+/* What grobx_groebner_polys returns. Every pointer is the library's. */
+typedef struct grobx_polys_result {
+    grobx_polys basis;     /* the reduced basis, its elements increasing by
+                              their leading monomials and each one's terms
+                              decreasing: over GF(p) monic, each coefficient
+                              its residue in [1, p); over Q integers with no
+                              common factor, the leading one positive, and
+                              den_sizes NULL. No polynomial where the status
+                              is not GROBX_OK. */
+    grobx_polys cofactors; /* where params->flags holds GROBX_COFACTORS and
+                              the status is GROBX_OK: basis.npolys rows of a
+                              polynomial per generator, row after row, the
+                              entry of row i and column j the cofactor c_ij
+                              of generator j in element i, g_i = sum over j
+                              of c_ij * f_j. Over Q each coefficient is in
+                              lowest terms, and den_sizes is not NULL where
+                              there is a term. Else no polynomial. */
+    int stopped;           /* as grobx_result's fields of the same names */
+    char *flaw;
+    char *error;
+    char *report;
+    uint64_t flags;
+    grobx_polys_store *store; /* the arrays of basis and cofactors */
+} grobx_polys_result;
+
+/* The reduced Groebner basis of the polynomials `gens` over GF(p) for the
+ * prime `characteristic` below 2^64, or over Q for 0, under `params`. The
+ * coefficients may be any integers or fractions in either; over GF(p) they
+ * are reduced mod p. The call writes every field of `*result`. Returns
+ * GROBX_OK with the basis; GROBX_STOPPED where a bound stopped the call,
+ * GROBX_REJECTED where the checker rejected its result; or the status of
+ * the error, whose message result->error holds: GROBX_ARGUMENT for a NULL
+ * pointer to elements there are, ends that decrease, a negative size in
+ * den_sizes, or a count past what size_t holds; GROBX_NO_INVERSE for a
+ * denominator 0, or 0 mod p; GROBX_SIZE for a
+ * coefficient of the result past INT32_MAX limbs. An error that a
+ * generator causes names it by the text of its terms on the variables x0,
+ * x1, .... A NULL `result` returns GROBX_ARGUMENT and writes nothing. */
+int grobx_groebner_polys(const grobx_polys *gens, uint64_t characteristic,
+                         const grobx_params *params, grobx_polys_result *result);
+
+/* Frees what `result` holds and sets each pointer NULL and each count 0, so
+ * that a second call frees nothing. A NULL `result` frees nothing. */
+void grobx_polys_result_free(grobx_polys_result *result);
+
 /* The crate version, a static NUL-terminated text. */
 /* c-interface.13 design-checked -- the version is a function that returns a static text, not a macro of the header (not measured) */
 const char *grobx_version(void);
